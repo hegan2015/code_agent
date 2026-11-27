@@ -1,0 +1,22 @@
+# 密钥与本地配置（仓库外优先：~/.codeagent/pricing.json）
+.apikey
+*.key
+*.pem
+.env
+pricing.json
+
+# 运行产物
+workspace/
+logs/
+target/
+*.log
+
+# 会话轨迹与记忆（用户数据，不入仓库）
+sessions/
+memory/
+
+# 系统与编辑器
+.DS_Store
+.idea/
+*.iml
+.vscode/
