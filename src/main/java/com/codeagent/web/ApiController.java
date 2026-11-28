@@ -83,6 +83,9 @@ public class ApiController {
         for (AgentSession s : sessions.all()) {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("session_id", s.id);
+            m.put("title", s.title);
+            m.put("created_at", s.createdAt);
+            m.put("parent_id", s.parentId);
             m.put("state", s.state.name());
             m.put("mode", s.mode.name());
             m.put("model", s.modelName);
@@ -156,6 +159,86 @@ public class ApiController {
                                        @RequestBody Map<String, Object> body) {
         return sessions.resolveApproval(id, requestId, str(body.get("decision")),
                 str(body.get("scope")), str(body.get("reason")));
+    }
+
+    @PostMapping("/sessions/{id}/title")
+    public Map<String, Object> rename(@PathVariable String id, @RequestBody Map<String, Object> body) {
+        AgentSession s = sessions.get(id);
+        String t = str(body.get("title"));
+        if (t == null || t.isBlank()) {
+            throw new IllegalArgumentException("标题不能为空");
+        }
+        t = t.trim();
+        if (t.length() > 80) {
+            t = t.substring(0, 80);
+        }
+        s.title = t;
+        store.saveTitle(id, t);
+        return Map.of("session_id", id, "title", t);
+    }
+
+    @GetMapping("/sessions/{id}/settings")
+    public Map<String, Object> settings(@PathVariable String id) {
+        AgentSession s = sessions.get(id);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("session_id", s.id);
+        m.put("title", s.title);
+        m.put("mode", s.mode.name());
+        m.put("model", s.modelName);
+        m.put("approval_timeout_ms", s.approvalTimeoutMs != null ? s.approvalTimeoutMs : props.getApprovalTimeoutMs());
+        m.put("approval_timeout_default_ms", props.getApprovalTimeoutMs());
+        m.put("approval_timeout_overridden", s.approvalTimeoutMs != null);
+        m.put("soft_cost", s.softCost);
+        m.put("hard_cost", s.hardCost);
+        m.put("allow_rules", new ArrayList<>(s.allowRules));
+        m.put("ask_rules", new ArrayList<>(s.askRules));
+        m.put("deny_rules", new ArrayList<>(s.denyRules));
+        m.put("headless", props.isHeadless());
+        return m;
+    }
+
+    @PostMapping("/sessions/{id}/settings")
+    public Map<String, Object> updateSettings(@PathVariable String id, @RequestBody Map<String, Object> body) {
+        AgentSession s = sessions.get(id);
+        if (body.containsKey("approval_timeout_ms")) {
+            Object v = body.get("approval_timeout_ms");
+            if (v == null) {
+                s.approvalTimeoutMs = null;
+            } else {
+                long ms = Long.parseLong(String.valueOf(v));
+                if (ms < 1000 || ms > 3_600_000) {
+                    throw new IllegalArgumentException("审批超时需在 1000~3600000ms 之间");
+                }
+                s.approvalTimeoutMs = ms;
+            }
+        }
+        if (body.containsKey("soft_cost")) {
+            s.softCost = Double.parseDouble(String.valueOf(body.get("soft_cost")));
+        }
+        if (body.containsKey("hard_cost")) {
+            s.hardCost = Double.parseDouble(String.valueOf(body.get("hard_cost")));
+        }
+        replaceRules(s.allowRules, body.get("allow_rules"));
+        replaceRules(s.askRules, body.get("ask_rules"));
+        replaceRules(s.denyRules, body.get("deny_rules"));
+        return settings(id);
+    }
+
+    private void replaceRules(List<String> target, Object v) {
+        if (!(v instanceof List<?> l)) {
+            return;
+        }
+        List<String> parsed = new ArrayList<>();
+        for (Object o : l) {
+            String r = str(o);
+            if (r != null && !r.isBlank()) {
+                parsed.add(r.trim());
+            }
+        }
+        synchronized (target) {
+            target.clear();
+            target.addAll(parsed);
+        }
     }
 
     @PostMapping("/sessions/{id}/resume")

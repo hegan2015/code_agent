@@ -3,16 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1017">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%230d1017'/%3E%3Ctext x='8' y='12' font-family='monospace' font-size='10' fill='%234c9ffe' text-anchor='middle'%3E%26gt;_%3C/text%3E%3C/svg%3E">
 <title>code-agent</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header id="bar">
+  <button id="btnSessions" class="ghost icon" title="会话侧栏">☰</button>
   <div class="brand">code-agent</div>
+  <span id="title" class="chip title-chip" title="当前会话标题">新会话</span>
   <div class="meta">
     <span id="sid" class="chip">未连接</span>
-    <span id="mode" class="chip">ASK</span>
-    <span id="model" class="chip">-</span>
     <span id="state" class="chip state-idle">IDLE</span>
   </div>
   <div class="budget">
@@ -28,25 +30,67 @@
   <button id="btnNew" class="ghost">新会话</button>
 </header>
 
-<main id="stream" aria-live="polite"></main>
+<aside id="drawer" class="drawer hidden" aria-label="会话侧栏">
+  <div class="drawer-head">
+    <span>会话</span>
+    <div class="drawer-acts">
+      <button id="btnDrawerNew" class="ghost mini" title="新会话">＋ 新建</button>
+      <button id="btnDrawerClose" class="ghost icon" title="关闭">×</button>
+    </div>
+  </div>
+  <div class="drawer-search">
+    <input id="sessSearch" type="text" placeholder="搜索会话…" spellcheck="false">
+  </div>
+  <div id="sessionList" class="session-list"></div>
+</aside>
+<div id="scrim" class="scrim hidden"></div>
+
+<main id="stream" aria-live="polite">
+  <div id="welcome" class="welcome hidden">
+    <div class="welcome-title">code-agent</div>
+    <div class="welcome-sub">输入消息开始对话，或试试下面的示例</div>
+    <div class="starters">
+      <button class="starter" data-text="/help">/help<span>查看可用命令</span></button>
+      <button class="starter" data-text="列出当前工作区的文件">列出工作区文件<span>只读探查</span></button>
+      <button class="starter" data-text="/cost">/cost<span>查看用量与金额</span></button>
+      <button class="starter" data-text="/model">/model<span>查看模型目录</span></button>
+    </div>
+  </div>
+</main>
 
 <section id="approvals"></section>
 
 <footer id="composer">
   <div id="suggest" class="suggest hidden"></div>
   <div id="pendingPaste" class="paste hidden"></div>
+  <div id="pendingImages" class="images hidden"></div>
   <div class="input-row">
     <span class="prompt">&gt;</span>
     <textarea id="input" rows="1" placeholder="输入消息，/ 触发命令，@ 引用文件；Enter 发送，Shift+Enter 换行，Esc 中断" spellcheck="false"></textarea>
+    <button id="btnAttach" class="ghost icon" title="附加图片（需视觉模型）">图片</button>
     <button id="btnSend">发送</button>
   </div>
-  <div class="hints">
-    <span id="queueHint"></span>
+  <input type="file" id="fileInput" accept="image/*" multiple class="hidden">
+  <div class="composer-tools">
+    <div class="picker">
+      <button id="modelBtn" class="pick-btn" title="切换当前会话模型"><span id="modelLabel">local-stub</span><span class="chev">▾</span></button>
+      <div id="modelMenu" class="pick-menu hidden"></div>
+    </div>
+    <div class="picker">
+      <button id="modeBtn" class="pick-btn" title="切换当前会话权限模式"><span id="modeLabel">ASK</span><span class="chev">▾</span></button>
+      <div id="modeMenu" class="pick-menu hidden"></div>
+    </div>
+    <div class="picker">
+      <button id="btnGear" class="pick-btn" title="设置">⚙ 设置<span class="chev">▾</span></button>
+      <div id="gearMenu" class="gear-menu hidden"></div>
+    </div>
+    <span id="queueHint" class="queue-hint"></span>
     <span class="right">运行中输入默认排队；勾选「插话」在轮次边界抢占</span>
     <label class="steer"><input type="checkbox" id="steer">插话</label>
   </div>
 </footer>
 
+<script src="md.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

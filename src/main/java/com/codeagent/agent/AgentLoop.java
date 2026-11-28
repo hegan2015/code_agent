@@ -84,6 +84,7 @@ public class AgentLoop {
         List<Map<String, Object>> schemas = s.toolsWithdrawn ? List.of() : registry.schemas(ctx);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("session_id", s.id);
+        m.put("title", s.title);
         m.put("state", s.state.name());
         m.put("mode", s.mode.name());
         m.put("model", s.modelName);

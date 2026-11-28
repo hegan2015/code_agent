@@ -47,10 +47,16 @@ if [[ "$need_build" == 1 ]]; then
   ./mvnw -o -q -DskipTests package
 fi
 
+MODEL_ARGS=()
+if [[ -n "${CODEAGENT_MODEL:-}" ]]; then
+  MODEL_ARGS+=(--codeagent.model="$CODEAGENT_MODEL")
+fi
+
 nohup "$JAVA_HOME/bin/java" -jar "$JAR" \
   --server.port="$PORT" \
   --codeagent.home="$HOME_DIR" \
   --codeagent.workspace="$PWD/workspace" \
+  "${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"}" \
   > "$LOG_DIR/app.log" 2>&1 &
 echo $! > "$LOG_DIR/app.pid"
 

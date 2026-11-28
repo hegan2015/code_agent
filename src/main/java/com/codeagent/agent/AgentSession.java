@@ -24,6 +24,8 @@ public class AgentSession {
     public volatile Path workspace;
     public volatile PermissionMode mode = PermissionMode.ASK;
     public volatile String modelName;
+    public volatile String title = "新会话";
+    public volatile Long approvalTimeoutMs = null;
     public volatile SessionState state = SessionState.IDLE;
 
     public final List<ChatMessage> history = Collections.synchronizedList(new ArrayList<>());

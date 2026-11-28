@@ -43,6 +43,37 @@ public class SessionStore {
         return dir().resolve(sessionId + ".jsonl");
     }
 
+    public Path titleFile(String sessionId) {
+        // 防目录遍历:标题侧车只接受内部生成的字母数字_- id(saveTitle/readTitle 对非法 id 静默不落盘)
+        if (sessionId == null || !sessionId.matches("[A-Za-z0-9_-]+")) {
+            throw new IllegalArgumentException("非法会话 id:" + sessionId);
+        }
+        return dir().resolve(sessionId + ".title");
+    }
+
+    public void saveTitle(String sessionId, String title) {
+        try {
+            Files.createDirectories(dir());
+            Files.writeString(titleFile(sessionId), title,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        } catch (Exception ignored) {
+            // 标题落盘失败不影响会话运行
+        }
+    }
+
+    public String readTitle(String sessionId) {
+        try {
+            Path f = titleFile(sessionId);
+            if (Files.exists(f)) {
+                String t = Files.readString(f).trim();
+                return t.isBlank() ? null : t;
+            }
+        } catch (Exception ignored) {
+            // 读不到标题回退默认
+        }
+        return null;
+    }
+
     public void append(AgentSession session, String event, Map<String, Object> payload) {
         if ("token".equals(event) || "thinking".equals(event)) {
             if ("token".equals(event)) {
@@ -267,7 +298,12 @@ public class SessionStore {
             st.filter(p -> p.toString().endsWith(".jsonl")).forEach(p -> {
                 Map<String, Object> m = new LinkedHashMap<>();
                 String name = p.getFileName().toString();
-                m.put("session_id", name.substring(0, name.length() - 6));
+                String sid = name.substring(0, name.length() - 6);
+                m.put("session_id", sid);
+                String title = readTitle(sid);
+                if (title != null) {
+                    m.put("title", title);
+                }
                 try {
                     m.put("bytes", Files.size(p));
                     m.put("modified", Files.getLastModifiedTime(p).toInstant().toString());

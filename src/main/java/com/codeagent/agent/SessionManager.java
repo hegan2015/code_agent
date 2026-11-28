@@ -149,6 +149,14 @@ public class SessionManager {
         if (text == null || text.isBlank()) {
             throw new IllegalArgumentException("空输入不提交");
         }
+        if ("新会话".equals(s.title) && !text.startsWith("/")) {
+            String auto = text.trim().replaceAll("\\s+", " ");
+            if (auto.length() > 30) {
+                auto = auto.substring(0, 30) + "…";
+            }
+            s.title = auto;
+            store.saveTitle(s.id, auto);
+        }
         if (images != null && !images.isEmpty()) {
             ChatModel m = models.get(s.modelName);
             if (!m.supportsVision()) {
@@ -357,6 +365,11 @@ public class SessionManager {
         target.loadedSkills.addAll(r.loadedSkills());
         if (r.mode() != null) {
             target.mode = PermissionMode.parse(r.mode());
+        }
+        String sourceTitle = store.readTitle(sourceId);
+        if (sourceTitle != null) {
+            target.title = sourceTitle;
+            store.saveTitle(target.id, sourceTitle);
         }
         target.state = SessionState.IDLE;
         store.resetSeq(target.id);

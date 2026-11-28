@@ -41,13 +41,14 @@ public class SessionApprovalHost implements ApprovalHost {
     }
 
     private Outcome ask(AgentSession session, String tool, Map<String, Object> args, String reason, String detail) {
+        long timeoutMs = session.approvalTimeoutMs != null ? session.approvalTimeoutMs : props.getApprovalTimeoutMs();
         AgentSession.ApprovalRequest req = new AgentSession.ApprovalRequest();
         req.requestId = "ap_" + UUID.randomUUID().toString().substring(0, 8);
         req.tool = tool;
         req.args = args;
         req.reason = reason;
         req.detail = detail;
-        req.expiresAt = req.requestedAt + props.getApprovalTimeoutMs();
+        req.expiresAt = req.requestedAt + timeoutMs;
         session.approvals.put(req.requestId, req);
         session.extra.put("last_approval_id", req.requestId);
 
@@ -57,7 +58,7 @@ public class SessionApprovalHost implements ApprovalHost {
         payload.put("args", args);
         payload.put("reason", reason);
         payload.put("detail", detail);
-        payload.put("timeout_ms", props.getApprovalTimeoutMs());
+        payload.put("timeout_ms", timeoutMs);
         session.leaveRunning(SessionState.AWAITING_APPROVAL);
         bus.emit(session.id, "phase", Map.of("state", SessionState.AWAITING_APPROVAL.name()));
         bus.emit(session.id, "permission_ask", payload);
@@ -78,7 +79,7 @@ public class SessionApprovalHost implements ApprovalHost {
             req.by = "timeout";
             session.enterRunning();
             bus.emit(session.id, "phase", Map.of("state", SessionState.RUNNING.name()));
-            return new Outcome("deny", "timeout", "once", "审批超时（" + props.getApprovalTimeoutMs() + "ms）转拒绝");
+            return new Outcome("deny", "timeout", "once", "审批超时（" + timeoutMs + "ms）转拒绝");
         } catch (Exception e) {
             req.status = "error";
             session.enterRunning();
