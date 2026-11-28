@@ -1,5 +1,7 @@
 server:
   port: 8104
+  # 本地单用户工具:默认仅回环,杜绝 LAN 暴露;确有跨机需求时 CODEAGENT_BIND 显式覆盖
+  address: ${CODEAGENT_BIND:127.0.0.1}
 
 spring:
   application:
