@@ -1,0 +1,69 @@
+{
+  "_readme": [
+    "复制到 ~/.codeagent/settings.json（用户级）或 <workspace>/.codeagent/settings.json（项目级）。",
+    "项目级同名 key 整体覆盖用户级，不做深合并。",
+    "本文件只是示例，不含任何真实凭据；密钥放 ~/.config/code-agent/<模型名>.key（chmod 600）或环境变量。",
+    "mcpServers 只在进程启动时加载：改完必须重启，会话内 /mcp 可看状态，重连用 POST /api/mcp/{server}/reconnect。"
+  ],
+
+  "models": {
+    "my-model": {
+      "base_url": "https://api.example.com/v1",
+      "api_key_env": "MY_MODEL_API_KEY",
+      "context_window": 128000,
+      "vision": false
+    }
+  },
+
+  "permissions": {
+    "mode": "ASK",
+    "allow": [
+      "ReadFile",
+      "Glob",
+      "Grep",
+      "Bash(git status:*)",
+      "Bash(git diff:*)"
+    ],
+    "ask": [
+      "WriteFile",
+      "EditFile"
+    ],
+    "deny": [
+      "Bash(rm -rf:*)",
+      "Bash(git push --force:*)",
+      "ReadFile(**/.env)",
+      "mcp__untrusted__*"
+    ],
+    "additionalDirectories": []
+  },
+
+  "mcpServers": {
+    "local-stdio": {
+      "command": "python3",
+      "args": ["/absolute/path/to/server.py"],
+      "env": { "LOG_LEVEL": "warn" },
+      "cwd": "/absolute/path/to"
+    },
+    "remote-http": {
+      "url": "http://127.0.0.1:9000/mcp",
+      "transport": "streamable-http"
+    }
+  },
+
+  "hooks": [
+    {
+      "event": "PreToolUse",
+      "type": "command",
+      "matcher": "^Bash$",
+      "command": "python3 ~/.codeagent/hooks/guard.py",
+      "timeout_ms": 5000
+    },
+    {
+      "event": "PostToolUse",
+      "type": "command",
+      "matcher": "^(WriteFile|EditFile)$",
+      "command": "sh -c 'cat >/dev/null'",
+      "timeout_ms": 3000
+    }
+  ]
+}

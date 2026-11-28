@@ -1,0 +1,249 @@
+package com.codeagent.context;
+
+import com.codeagent.agent.AgentSession;
+import com.codeagent.config.AppProps;
+import com.codeagent.hook.HookBus;
+import com.codeagent.hook.HookEvent;
+import com.codeagent.llm.ChatMessage;
+import com.codeagent.llm.ChatModel;
+import com.codeagent.llm.ChatResponse;
+import com.codeagent.tool.ToolContext;
+import com.codeagent.tool.builtin.TodoListTool;
+import com.codeagent.util.Json;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 上下文预算、分级淘汰与 LLM 摘要压缩。
+ * 保住 assistant(tool_calls) 与 tool 的配对（红线 7）。
+ */
+@Component
+public class ContextManager {
+
+    private static final String SUMMARY_PROMPT = """
+            你是编码会话压缩器。把下面的会话历史压缩成一段摘要，必须保留：
+            1. 任务需求与硬约束（含用户明确的验收标准）
+            2. 已读/已改文件的完整相对路径清单，以及每个文件改了什么
+            3. 已做的技术决策及理由（尤其是被否决的方案）
+            4. 用户明确的否决意见与纠正
+            5. 未完成待办与下一步
+            6. 已验证的结论（测试是否通过、命令实际输出）
+            丢弃：工具原始输出、过程性试错、已被覆盖的中间版本、寒暄。
+            不要臆造未出现的信息。直接输出摘要正文。""";
+
+    private final AppProps props;
+    private final HookBus hooks;
+    private final CostAccountant cost;
+
+    public ContextManager(AppProps props, HookBus hooks, CostAccountant cost) {
+        this.props = props;
+        this.hooks = hooks;
+        this.cost = cost;
+    }
+
+    public BudgetBreakdown budget(AgentSession s, String systemPrompt, List<Map<String, Object>> toolSchemas,
+                                  String skillMeta, String memory) {
+        int sysChars = len(systemPrompt);
+        int toolChars = toolSchemas == null ? 0 : Json.write(toolSchemas).length();
+        int skillChars = len(skillMeta);
+        int memChars = len(memory);
+        int msgChars;
+        synchronized (s.history) {
+            msgChars = s.history.stream().mapToInt(ChatMessage::chars).sum();
+        }
+        int totalChars = sysChars + toolChars + skillChars + memChars + msgChars;
+        double ratio = s.charToTokenRatio;
+        int sys = (int) (sysChars * ratio);
+        int tools = (int) (toolChars * ratio);
+        int skills = (int) (skillChars * ratio);
+        int mem = (int) (memChars * ratio);
+        int msgs = (int) (msgChars * ratio);
+        int total = sys + tools + skills + mem + msgs;
+        int window = props.getContextWindow();
+        s.lastTotalChars = totalChars;
+        return new BudgetBreakdown(sys, tools, skills, mem, msgs, total, window,
+                window <= 0 ? 0 : (double) total / window,
+                s.lastPromptTokens > 0 ? "EMA 校准（实测 usage / 全口径字符）" : "保守初值（未校准）");
+    }
+
+    /** 用真实 usage 校准系数，分母必须是全口径字符数。 */
+    public void calibrate(AgentSession s, int promptTokens) {
+        if (promptTokens <= 0 || s.lastTotalChars <= 0) {
+            return;
+        }
+        double observed = (double) promptTokens / s.lastTotalChars;
+        s.charToTokenRatio = 0.3 * observed + 0.7 * s.charToTokenRatio;
+        s.lastPromptTokens = promptTokens;
+    }
+
+    public record CompressResult(boolean rejected, boolean changed, String kind, int before, int after,
+                                 String summary, List<String> warnings) {
+    }
+
+    public CompressResult compressIfNeeded(AgentSession s, ToolContext ctx, ChatModel model,
+                                           String systemPrompt, List<Map<String, Object>> toolSchemas,
+                                           String skillMeta, String memory) {
+        return compress(s, ctx, model, systemPrompt, toolSchemas, skillMeta, memory, false, null);
+    }
+
+    /** /compact：跳过阈值判断立即压缩，可带聚焦指示。 */
+    public CompressResult compressNow(AgentSession s, ToolContext ctx, ChatModel model,
+                                      String systemPrompt, List<Map<String, Object>> toolSchemas,
+                                      String skillMeta, String memory, String focus) {
+        return compress(s, ctx, model, systemPrompt, toolSchemas, skillMeta, memory, true, focus);
+    }
+
+    private CompressResult compress(AgentSession s, ToolContext ctx, ChatModel model,
+                                    String systemPrompt, List<Map<String, Object>> toolSchemas,
+                                    String skillMeta, String memory, boolean force, String focus) {
+        List<String> warnings = new ArrayList<>();
+        BudgetBreakdown b = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
+        int before = b.total();
+        if (!force && b.ratio() < props.getCompactEvictRatio()) {
+            return new CompressResult(false, false, null, before, before, null, warnings);
+        }
+        synchronized (s.history) {
+            if (s.history.size() <= props.getKeepRecent() + 2) {
+                warnings.add("历史仅 " + s.history.size() + " 条，不足可压缩量（保留最近 "
+                        + props.getKeepRecent() + " 条），未做摘要");
+                if (b.ratio() >= props.getCompactRejectRatio()) {
+                    return new CompressResult(true, false, null, before, before, null, warnings);
+                }
+                return new CompressResult(false, false, null, before, before, null, warnings);
+            }
+        }
+
+        Map<String, Object> prePayload = new LinkedHashMap<>();
+        prePayload.put("before_tokens", before);
+        prePayload.put("trigger", b.ratio() >= props.getCompactSummaryRatio() ? "summary" : "evict");
+        HookBus.Result pre = hooks.fire(HookEvent.PRE_COMPACT, s, prePayload);
+        warnings.addAll(pre.warnings());
+        if (pre.blocked()) {
+            warnings.add("压缩被 Hook 阻断：" + pre.reason());
+            return new CompressResult(false, false, null, before, before, null, warnings);
+        }
+
+        boolean evicted = evict(s);
+        BudgetBreakdown afterEvict = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
+        if (!force && afterEvict.ratio() < props.getCompactSummaryRatio()) {
+            if (afterEvict.ratio() >= props.getCompactRejectRatio()) {
+                return new CompressResult(true, evicted, "evict", before, afterEvict.total(), null, warnings);
+            }
+            return new CompressResult(false, evicted, evicted ? "evict" : null, before, afterEvict.total(), null, warnings);
+        }
+
+        int cut;
+        synchronized (s.history) {
+            cut = s.history.size() - props.getKeepRecent();
+            while (cut > 0 && "tool".equals(s.history.get(cut).role)) {
+                cut--;
+            }
+        }
+        if (cut <= 0) {
+            return new CompressResult(afterEvict.ratio() >= props.getCompactRejectRatio(), evicted,
+                    "evict", before, afterEvict.total(), null, warnings);
+        }
+        List<ChatMessage> old;
+        synchronized (s.history) {
+            old = new ArrayList<>(s.history.subList(0, cut));
+        }
+        StringBuilder render = new StringBuilder();
+        for (ChatMessage m : old) {
+            String text = m.content == null ? "" : m.content;
+            if (text.length() > 1500) {
+                text = text.substring(0, 1500) + "…";
+            }
+            render.append('[').append(m.role).append("] ").append(text).append('\n');
+        }
+        String summary;
+        try {
+            ChatResponse resp = model.complete(
+                    focus == null || focus.isBlank() ? SUMMARY_PROMPT
+                            : SUMMARY_PROMPT + "\n本次压缩的聚焦指示（用户指定，优先保留相关内容）：" + focus,
+                    render.toString(), 800);
+            summary = resp.text;
+            s.compactionCalls++;
+            cost.record(s, model.name(), resp.usage, "compaction");
+        } catch (Exception e) {
+            warnings.add("摘要压缩失败，保留分级淘汰结果：" + e.getMessage());
+            return new CompressResult(false, evicted, "evict", before, afterEvict.total(), null, warnings);
+        }
+        synchronized (s.history) {
+            s.history.subList(0, cut).clear();
+            s.history.add(0, ChatMessage.user("[早前会话摘要] " + summary));
+        }
+        BudgetBreakdown after = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
+        return new CompressResult(after.ratio() >= props.getCompactRejectRatio(), true, "summary",
+                before, after.total(), summary, warnings);
+    }
+
+    /** 分级淘汰（§4.4）。用户消息与 assistant 结论永不淘汰；失败 Bash 输出不淘汰。 */
+    private boolean evict(AgentSession s) {
+        boolean changed = false;
+        synchronized (s.history) {
+            for (int i = 0; i < s.history.size(); i++) {
+                ChatMessage m = s.history.get(i);
+                if (!"tool".equals(m.role) || m.content == null || m.content.startsWith("[已读取")) {
+                    continue;
+                }
+                String toolName = toolNameFor(s, i);
+                String text = m.content;
+                if (List.of("ReadFile", "Glob", "Grep").contains(toolName)) {
+                    m.content = "[已读取 " + firstLine(text) + "，内容省略，需要时重读]";
+                    changed = true;
+                } else if ("Bash".equals(toolName)) {
+                    boolean failed = text.contains("exit_code=") && !text.contains("exit_code=0");
+                    if (!failed && text.length() > 1200) {
+                        String[] lines = text.split("\n");
+                        StringBuilder sb = new StringBuilder();
+                        for (int j = 0; j < Math.min(20, lines.length); j++) {
+                            sb.append(lines[j]).append('\n');
+                        }
+                        sb.append("[中间省略 ").append(Math.max(0, lines.length - 40)).append(" 行]\n");
+                        for (int j = Math.max(20, lines.length - 20); j < lines.length; j++) {
+                            sb.append(lines[j]).append('\n');
+                        }
+                        m.content = sb.toString();
+                        changed = true;
+                    }
+                } else if (List.of("WriteFile", "EditFile").contains(toolName) && text.length() > 300) {
+                    m.content = firstLine(text);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private String toolNameFor(AgentSession s, int toolIndex) {
+        ChatMessage tm = s.history.get(toolIndex);
+        for (int i = toolIndex - 1; i >= 0; i--) {
+            ChatMessage m = s.history.get(i);
+            if (m.hasToolCalls()) {
+                return m.toolCalls.stream()
+                        .filter(tc -> tc.id.equals(tm.toolUseId))
+                        .map(tc -> tc.name).findFirst().orElse("");
+            }
+        }
+        return "";
+    }
+
+    private String firstLine(String s) {
+        int i = s.indexOf('\n');
+        String line = i < 0 ? s : s.substring(0, i);
+        return line.length() > 160 ? line.substring(0, 160) : line;
+    }
+
+    private int len(String s) {
+        return s == null ? 0 : s.length();
+    }
+
+    /** 待办每轮重新注入，不受压缩影响。 */
+    public String todos(ToolContext ctx) {
+        return TodoListTool.render(TodoListTool.todoFile(ctx));
+    }
+}

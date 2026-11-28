@@ -1,0 +1,489 @@
+package com.codeagent.command;
+
+import com.codeagent.agent.AgentSession;
+import com.codeagent.agent.SessionManager;
+import com.codeagent.agent.SystemPrompts;
+import com.codeagent.config.AppProps;
+import com.codeagent.context.BudgetBreakdown;
+import com.codeagent.context.ContextManager;
+import com.codeagent.context.CostAccountant;
+import com.codeagent.context.PricingTable;
+import com.codeagent.context.ResourceGuard;
+import com.codeagent.llm.ChatModel;
+import com.codeagent.llm.ModelCatalog;
+import com.codeagent.memory.MemoryService;
+import com.codeagent.permission.ApprovalHost;
+import com.codeagent.permission.PermissionMode;
+import com.codeagent.skill.SkillMeta;
+import com.codeagent.skill.SkillsLoader;
+import com.codeagent.store.SessionStore;
+import com.codeagent.tool.Tool;
+import com.codeagent.tool.ToolContext;
+import com.codeagent.tool.ToolRegistry;
+import com.codeagent.tool.builtin.TodoListTool;
+import com.codeagent.util.Json;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.stereotype.Component;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** 13 个内置控制命令（详细设计 §7.4）。全部由宿主执行，零模型请求。 */
+@Component
+public class BuiltinCommands {
+
+    private final AppProps props;
+    private final SessionManager sessions;
+    private final ContextManager context;
+    private final CostAccountant cost;
+    private final ResourceGuard guard;
+    private final PricingTable pricing;
+    private final SkillsLoader skills;
+    private final MemoryService memory;
+    private final SessionStore store;
+    private final ToolRegistry registry;
+    private final ModelCatalog models;
+    private final ApprovalHost approvals;
+    private final ObjectProvider<com.codeagent.mcp.McpManager> mcp;
+    private final ObjectProvider<com.codeagent.subagent.WorktreeManager> worktrees;
+    private CommandRegistry commands;
+
+    public BuiltinCommands(AppProps props, SessionManager sessions, ContextManager context, CostAccountant cost,
+                           ResourceGuard guard, PricingTable pricing, SkillsLoader skills, MemoryService memory,
+                           SessionStore store, ToolRegistry registry, ModelCatalog models, ApprovalHost approvals,
+                           ObjectProvider<com.codeagent.mcp.McpManager> mcp,
+                           ObjectProvider<com.codeagent.subagent.WorktreeManager> worktrees) {
+        this.props = props;
+        this.sessions = sessions;
+        this.context = context;
+        this.cost = cost;
+        this.guard = guard;
+        this.pricing = pricing;
+        this.skills = skills;
+        this.memory = memory;
+        this.store = store;
+        this.registry = registry;
+        this.models = models;
+        this.approvals = approvals;
+        this.mcp = mcp;
+        this.worktrees = worktrees;
+    }
+
+    public List<Command> list() {
+        List<Command> out = new ArrayList<>();
+        out.add(Command.control("help", "命令目录与当前能力概览", "[命令名]", true, false, this::help));
+        out.add(Command.control("clear", "清空上下文与待办（保留记忆/技能/模式/模型，磁盘轨迹不删）", "", false, true, this::clear));
+        out.add(Command.control("compact", "立即压缩上下文", "[聚焦指示]", false, false, this::compact));
+        out.add(Command.control("model", "查看或切换模型（下一轮生效）", "[模型名]", true, false, this::model));
+        out.add(Command.control("mode", "查看或切换权限模式（升权需审批）", "[ASK|AUTO|READ_ONLY|PLAN]", false, false, this::mode));
+        out.add(Command.control("memory", "显示记忆索引全文与路径（只读）", "[user|project]", true, false, this::memoryCmd));
+        out.add(Command.control("skills", "列出技能与加载状态", "", true, false, this::skillsCmd));
+        out.add(Command.control("mcp", "MCP server 状态与重连", "[reconnect <server>]", true, false, this::mcpCmd));
+        out.add(Command.control("resume", "列出或恢复历史会话", "[会话id]", false, true, this::resume));
+        out.add(Command.control("cost", "本会话 token/金额/时长/磁盘全口径账单", "", true, false, this::costCmd));
+        out.add(Command.control("todo", "渲染当前待办", "", true, false, this::todo));
+        out.add(Command.control("export", "导出会话轨迹", "[md|jsonl]", true, false, this::export));
+        out.add(Command.control("clean", "清理过期 exports 与会话轨迹（先出清单再确认；memory/todos 永不删）",
+                "[exports|sessions]", false, true, this::clean));
+        return out;
+    }
+
+    private Command.Result clean(AgentSession s, String args, boolean confirmed) {
+        String scope = args == null || args.isBlank() ? "all" : args.trim();
+        if (!List.of("all", "exports", "sessions").contains(scope)) {
+            return Command.Result.fail("范围只能 exports / sessions / 留空（两者），收到 " + scope);
+        }
+        List<Map<String, Object>> items = new ArrayList<>();
+        if (!"sessions".equals(scope)) {
+            items.addAll(guard.expiredExports(s.workspace.resolve(".codeagent/exports")));
+        }
+        if (!"exports".equals(scope)) {
+            java.util.Set<String> live = new java.util.HashSet<>();
+            for (AgentSession a : sessions.all()) {
+                live.add(store.file(a.id).toString());
+            }
+            for (Map<String, Object> e : guard.expiredSessions(store.dir())) {
+                if (!live.contains(String.valueOf(e.get("path")))) {
+                    items.add(e);
+                }
+            }
+        }
+        if (items.isEmpty()) {
+            return Command.Result.ok("没有到期产物，无需清理。memory / todos / 技能 / 命令本就不在清理范围内。",
+                    Map.of("candidates", List.of(), "deleted", List.of()));
+        }
+        StringBuilder sb = new StringBuilder();
+        long total = 0;
+        for (Map<String, Object> e : items) {
+            long bytes = e.get("bytes") instanceof Number n ? n.longValue() : 0;
+            total += bytes;
+            sb.append("- ").append(e.get("path")).append("  ").append(bytes).append(" 字节（")
+                    .append(e.get("basis")).append("）\n");
+        }
+        String manifest = "待清理 " + items.size() + " 项，合计 " + total + " 字节：\n" + sb
+                + "memory / todos / 技能 / 命令与用户未提交改动不在其中。";
+        if (!confirmed) {
+            return Command.Result.needConfirm(manifest + "确认删除？");
+        }
+        Map<String, Object> r = guard.clean(items);
+        r.put("candidates", items);
+        return Command.Result.ok(manifest + "\n已删除 " + ((List<?>) r.get("deleted")).size()
+                + " 项，释放 " + r.get("freed_bytes") + " 字节；失败 "
+                + ((List<?>) r.get("failed")).size() + " 项。", r);
+    }
+
+    private Command.Result help(AgentSession s, String args, boolean confirmed) {
+        Map<String, Command> cat = commands.catalog(s);
+        StringBuilder sb = new StringBuilder();
+        ToolContext ctx = sessions.context(s);
+        if (args != null && !args.isBlank()) {
+            Command c = cat.get(args.trim().replaceFirst("^/", ""));
+            if (c == null) {
+                return Command.Result.fail("无此命令：" + args + "。用 /help 看目录。");
+            }
+            sb.append(c.catalogLine()).append('\n');
+            sb.append("运行中可执行：").append(c.allowedWhileRunning() ? "是" : "否（需先中断或等本轮结束）").append('\n');
+            sb.append("需确认：").append(c.needsConfirm() ? "是" : "否").append('\n');
+            if (c.kind() == Command.Kind.PROMPT) {
+                sb.append("展开正文：\n").append(c.body());
+            }
+        } else {
+            for (Command c : cat.values()) {
+                sb.append(c.catalogLine()).append('\n');
+            }
+            sb.append("\n当前可用工具 ").append(registry.visible(ctx).size()).append(" 个：");
+            sb.append(registry.visible(ctx).stream().map(Tool::name).toList()).append('\n');
+            sb.append("技能 ").append(skills.scan(s).size()).append(" 个，已加载 ").append(s.loadedSkills).append('\n');
+            for (String w : commands.warnings()) {
+                sb.append("[告警] ").append(w).append('\n');
+            }
+        }
+        return Command.Result.ok(sb.toString(), Map.of("commands", cat.keySet()));
+    }
+
+    private Command.Result clear(AgentSession s, String args, boolean confirmed) {
+        if (!confirmed) {
+            return Command.Result.needConfirm("将清空上下文与待办（记忆、技能、权限模式、模型保留；磁盘轨迹不删，仍可 /resume 找回）。确认？");
+        }
+        int beforeMsgs;
+        synchronized (s.history) {
+            beforeMsgs = s.history.size();
+        }
+        int beforeTokens = context.budget(s, "", List.of(), "", "").total();
+        sessions.clear(s);
+        try {
+            Files.deleteIfExists(TodoListTool.todoFile(sessions.context(s)));
+        } catch (Exception e) {
+            return Command.Result.fail("待办清理失败：" + e.getMessage());
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("messages_before", beforeMsgs);
+        data.put("messages_after", 0);
+        data.put("tokens_before", beforeTokens);
+        data.put("tokens_after", context.budget(s, "", List.of(), "", "").total());
+        data.put("kept", List.of("memory", "loaded_skills", "permission_mode", "model", "disk_trace"));
+        return Command.Result.ok("已清空上下文：消息 " + beforeMsgs + " → 0，估算 token " + beforeTokens
+                + " → " + data.get("tokens_after") + "。记忆与技能未动，磁盘轨迹保留。", data);
+    }
+
+    private Command.Result compact(AgentSession s, String args, boolean confirmed) {
+        ToolContext ctx = sessions.context(s);
+        ChatModel model = models.get(s.modelName);
+        String system = SystemPrompts.main(s, ctx, skills.l1(s), memory.inject(s));
+        List<Map<String, Object>> schemas = registry.schemas(ctx);
+        ContextManager.CompressResult r = context.compressNow(s, ctx, model, system, schemas,
+                skills.l1(s), memory.inject(s), args);
+        BudgetBreakdown b = context.budget(s, system, schemas, skills.l1(s), memory.inject(s));
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("before_tokens", r.before());
+        data.put("after_tokens", r.after());
+        data.put("kind", r.kind());
+        data.put("breakdown", Map.of("system", b.system(), "tools", b.tools(), "skills", b.skills(),
+                "memory", b.memory(), "messages", b.messages()));
+        data.put("warnings", r.warnings());
+        if (r.rejected()) {
+            return new Command.Result(false, "压缩后仍占 " + String.format("%.1f%%", b.percent())
+                    + "，无法再压。请用 /clear，或把关键契约落盘后新开会话。", data);
+        }
+        return Command.Result.ok("压缩完成（" + r.kind() + "）：" + r.before() + " → " + r.after()
+                + " tokens，当前占用 " + String.format("%.1f%%", b.percent())
+                + (r.warnings().isEmpty() ? "" : "\n告警：" + r.warnings()), data);
+    }
+
+    private Command.Result model(AgentSession s, String args, boolean confirmed) {
+        if (args == null || args.isBlank()) {
+            return Command.Result.ok("当前模型：" + s.modelName + "\n可选：\n"
+                    + Json.write(models.describe()), Map.of("models", models.describe()));
+        }
+        String name = args.trim();
+        ChatModel target = models.get(name);
+        ToolContext ctx = sessions.context(s);
+        BudgetBreakdown b = context.budget(s, SystemPrompts.main(s, ctx, "", ""), registry.schemas(ctx), "", "");
+        double newRatio = target.contextWindow() <= 0 ? 0 : (double) b.total() / target.contextWindow();
+        if (newRatio >= 0.85) {
+            ContextManager.CompressResult r = context.compressNow(s, ctx, models.get(s.modelName),
+                    SystemPrompts.main(s, ctx, "", ""), registry.schemas(ctx), "", "", null);
+            double after = target.contextWindow() <= 0 ? 0 : (double) r.after() / target.contextWindow();
+            if (after >= 0.85) {
+                return Command.Result.fail("切到 " + name + "（窗口 " + target.contextWindow()
+                        + "）后占用仍达 " + String.format("%.1f%%", after * 100) + "，已拒绝切换。请先 /clear。");
+            }
+        }
+        s.modelName = name;
+        return Command.Result.ok("已切换模型：" + name + "，上下文窗口 " + target.contextWindow()
+                + "，视觉能力 " + target.supportsVision() + "。下一轮生效，当前轮流式不中断。",
+                Map.of("model", name, "context_window", target.contextWindow()));
+    }
+
+    private Command.Result mode(AgentSession s, String args, boolean confirmed) {
+        if (args == null || args.isBlank()) {
+            return Command.Result.ok("当前权限模式：" + s.mode + "。可选 ASK / AUTO / READ_ONLY / PLAN。"
+                    + "升权需审批，降权立即生效。", Map.of("mode", s.mode.name()));
+        }
+        PermissionMode target;
+        try {
+            target = PermissionMode.valueOf(args.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return Command.Result.fail("未知模式：" + args + "。可选 ASK / AUTO / READ_ONLY / PLAN。");
+        }
+        if (target.isEscalationFrom(s.mode)) {
+            ApprovalHost.Outcome o = approvals.request(s, "/mode", Map.of("from", s.mode.name(), "to", target.name()),
+                    "权限模式升权：" + s.mode + " → " + target, "扩大 Agent 行动能力，需显式批准");
+            if (!o.allowed()) {
+                return Command.Result.fail("升权未获批准（" + o.by() + "）：" + o.reason() + "。模式仍为 " + s.mode);
+            }
+        }
+        PermissionMode before = s.mode;
+        s.mode = target;
+        return Command.Result.ok("权限模式：" + before + " → " + target
+                + "。只影响后续工具判定，不追溯已执行操作；deny 规则与高危识别不受模式影响。",
+                Map.of("from", before.name(), "to", target.name()));
+    }
+
+    private Command.Result memoryCmd(AgentSession s, String args, boolean confirmed) {
+        String scope = args == null || args.isBlank() ? "both" : args.trim();
+        StringBuilder sb = new StringBuilder();
+        if (!"project".equals(scope)) {
+            sb.append("== 用户级 ").append(memory.userDir()).append(" ==\n")
+                    .append(readMasked(memory.userDir().resolve("MEMORY.md"))).append('\n');
+        }
+        if (!"user".equals(scope)) {
+            sb.append("== 项目级 ").append(memory.projectDir(s)).append(" ==\n")
+                    .append(readMasked(memory.projectDir(s).resolve("MEMORY.md"))).append('\n');
+        }
+        sb.append("只读展示。写入走 Remember 工具；要手工改直接编辑上述文件。");
+        return Command.Result.ok(sb.toString(), Map.of("entries", memory.list(s)));
+    }
+
+    private String readMasked(Path f) {
+        if (!Files.exists(f)) {
+            return "（文件不存在）";
+        }
+        try {
+            String text = Files.readString(f);
+            return text.replaceAll("(?i)(sk-[A-Za-z0-9_\\-]{6,}|AKIA[A-Z0-9]{10,}|Bearer\\s+[A-Za-z0-9._\\-]{10,})",
+                    "***已打码***");
+        } catch (Exception e) {
+            return "（读取失败：" + e.getMessage() + "）";
+        }
+    }
+
+    private Command.Result skillsCmd(AgentSession s, String args, boolean confirmed) {
+        Map<String, SkillMeta> all = skills.scan(s);
+        StringBuilder sb = new StringBuilder("技能 " + all.size() + " 个：\n");
+        List<Map<String, Object>> data = new ArrayList<>();
+        for (SkillMeta m : all.values()) {
+            int tools = 0;
+            if (m.providesTools()) {
+                try (var st = Files.list(m.dir().resolve("tools"))) {
+                    tools = (int) st.filter(x -> x.toString().endsWith(".json")).count();
+                } catch (Exception ignored) {
+                    tools = 0;
+                }
+            }
+            boolean loaded = s.loadedSkills.contains(m.name());
+            sb.append("- ").append(m.name()).append("（").append(m.scope()).append("）")
+                    .append(m.description()).append("｜自带工具 ").append(tools)
+                    .append("｜").append(loaded ? "已加载" : "未加载").append('\n');
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", m.name());
+            row.put("scope", m.scope());
+            row.put("loaded", loaded);
+            row.put("tools", tools);
+            data.add(row);
+        }
+        return Command.Result.ok(sb.toString(), Map.of("skills", data));
+    }
+
+    private Command.Result mcpCmd(AgentSession s, String args, boolean confirmed) {
+        com.codeagent.mcp.McpManager mgr = mcp.getIfAvailable();
+        if (mgr == null) {
+            return Command.Result.ok("MCP 未装配。", Map.of());
+        }
+        if (args != null && args.startsWith("reconnect ")) {
+            String server = args.substring("reconnect ".length()).trim();
+            String r = mgr.reconnect(server);
+            return Command.Result.ok(r + "\n重连不中断当前轮，新工具下一轮才进 schema。", Map.of("server", server));
+        }
+        List<Map<String, Object>> status = mgr.status();
+        StringBuilder sb = new StringBuilder("MCP server " + status.size() + " 个：\n");
+        for (Map<String, Object> st : status) {
+            sb.append("- ").append(st.get("name")).append("：").append(st.get("state"))
+                    .append("，工具 ").append(st.get("tools")).append("，传输 ").append(st.get("transport"));
+            if (st.get("error") != null) {
+                sb.append("，最近错误：").append(st.get("error"));
+            }
+            sb.append('\n');
+        }
+        sb.append("注入策略：工具总数 ≤ ").append(mgr.lazyThreshold()).append(" 全量注入，超出只注入三元工具。当前 ")
+                .append(mgr.toolCount()).append(" 个。");
+        return Command.Result.ok(sb.toString(), Map.of("servers", status));
+    }
+
+    private Command.Result resume(AgentSession s, String args, boolean confirmed) {
+        if (args == null || args.isBlank()) {
+            List<Map<String, Object>> all = store.list();
+            List<Map<String, Object>> recent = all.subList(0, Math.min(20, all.size()));
+            StringBuilder sb = new StringBuilder("最近 " + recent.size() + " 个会话：\n");
+            for (Map<String, Object> r : recent) {
+                sb.append("- ").append(r.get("session_id")).append("  ").append(r.get("modified"))
+                        .append("  ").append(r.get("bytes")).append(" 字节\n");
+            }
+            sb.append("用 /resume <id> 恢复（会替换当前上下文，需确认）。");
+            return Command.Result.ok(sb.toString(), Map.of("sessions", recent));
+        }
+        if (!confirmed) {
+            return Command.Result.needConfirm("恢复 " + args.trim() + " 会替换当前会话上下文，确认？");
+        }
+        Map<String, Object> r = sessions.resume(args.trim(), s);
+        StringBuilder sb = new StringBuilder("已恢复：" + args.trim() + "\n");
+        sb.append("消息 ").append(r.get("messages")).append(" 条，累计输入 ").append(r.get("prompt_tokens"))
+                .append(" / 输出 ").append(r.get("completion_tokens"))
+                .append(" tokens，累计金额 ").append(r.get("cost_total"))
+                .append("，活跃时长 ").append(r.get("active_ms")).append("ms（额度已重建，重启不能绕过闸门）\n");
+        for (Object w : (List<?>) r.get("warnings")) {
+            sb.append("[告警] ").append(w).append('\n');
+        }
+        sb.append(r.get("pending_approvals")).append('\n').append(r.get("background_tasks"));
+        if (Boolean.TRUE.equals(r.get("cross_workspace"))) {
+            sb.append("\n[注意] 跨工作区恢复：工具权限边界随当前工作区，不是原工作区。");
+        }
+        return Command.Result.ok(sb.toString(), r);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Command.Result costCmd(AgentSession s, String args, boolean confirmed) {
+        ToolContext ctx = sessions.context(s);
+        String system = SystemPrompts.main(s, ctx, skills.l1(s), memory.inject(s));
+        BudgetBreakdown b = context.budget(s, system, registry.schemas(ctx), skills.l1(s), memory.inject(s));
+        Map<String, Object> m = new LinkedHashMap<>(cost.summary(s));
+        m.put("rounds", s.rounds.get() + " / " + props.getMaxRounds());
+        m.put("estimated_tokens", b.total());
+        m.put("estimated_basis", b.basis());
+        m.put("by_category", Map.of("system", b.system(), "tools", b.tools(), "skills", b.skills(),
+                "memory", b.memory(), "messages", b.messages()));
+        m.put("window_percent", String.format("%.1f%%", b.percent()));
+        List<Map<String, Object>> ledger = (List<Map<String, Object>>) s.extra.getOrDefault("cost_ledger", List.of());
+        double compactionCost = 0;
+        double turnCost = 0;
+        synchronized (ledger) {
+            for (Map<String, Object> e : ledger) {
+                double v = e.get("cost") instanceof Number n ? n.doubleValue() : 0;
+                if ("compaction".equals(e.get("kind"))) {
+                    compactionCost += v;
+                } else {
+                    turnCost += v;
+                }
+            }
+        }
+        PricingTable.Lookup l = pricing.lookup(s.modelName);
+        Map<String, Object> breakdown = new LinkedHashMap<>();
+        breakdown.put("turn_calls", turnCost);
+        breakdown.put("compaction_calls_cost", compactionCost);
+        breakdown.put("children_rolled_up", s.childCost);
+        breakdown.put("currency", l.currency());
+        m.put("cost_breakdown", breakdown);
+        m.put("cost_basis", pricing.describe(s.modelName));
+        m.put("subagent_tokens", s.extra.getOrDefault("subagent_tokens", "无子会话"));
+        Map<String, Object> gate = new LinkedHashMap<>();
+        gate.put("soft", s.softCost);
+        gate.put("hard", s.hardCost);
+        gate.put("effective", l.price() != null && s.hardCost > 0);
+        gate.put("reason", l.price() == null ? "无单价，金额闸未生效" : s.hardCost <= 0 ? "未配置硬闸阈值" : "生效");
+        gate.put("headroom", s.hardCost > 0 ? s.hardCost - s.totalCost() : null);
+        m.put("cost_gate", gate);
+        m.put("active_time", guard.timeReport(s));
+        m.put("elapsed_time_ms", s.elapsedMillis());
+        m.put("disk", guard.diskReport(s));
+        com.codeagent.subagent.WorktreeManager wm = worktrees.getIfAvailable();
+        if (wm != null) {
+            m.put("worktrees", wm.report(s));
+        }
+        m.put("expired_exports", guard.expiredExports(s.workspace.resolve(".codeagent/exports")));
+        StringBuilder sb = new StringBuilder();
+        sb.append("轮次 ").append(m.get("rounds")).append('\n');
+        sb.append("实测累加：输入 ").append(s.promptTokens).append(" / 输出 ").append(s.completionTokens)
+                .append("（来源：").append(m.get("usage_basis")).append("）\n");
+        sb.append("当前估算占用 ").append(b.total()).append(" tokens（").append(m.get("window_percent"))
+                .append("，").append(b.basis()).append("）——估算与实测并列，不混为一谈\n");
+        sb.append("金额：").append(l.price() == null ? "未配置单价，无法折算（不是 0）"
+                : s.totalCost() + " " + l.currency() + "（含子会话归集 " + s.childCost + "）").append('\n');
+        sb.append("活跃时长 ").append(s.activeMillis()).append("ms ／ 自然经过 ").append(s.elapsedMillis())
+                .append("ms（活跃不含审批等待与空闲）\n");
+        if (l.warning() != null) {
+            sb.append("[告警] ").append(l.warning()).append('\n');
+        }
+        return Command.Result.ok(sb.toString(), m);
+    }
+
+    private Command.Result todo(AgentSession s, String args, boolean confirmed) {
+        String rendered = TodoListTool.render(TodoListTool.todoFile(sessions.context(s)));
+        return Command.Result.ok(rendered.isBlank() ? "当前无待办。写入走 TodoList 工具。" : rendered, Map.of());
+    }
+
+    private Command.Result export(AgentSession s, String args, boolean confirmed) {
+        String fmt = args == null || args.isBlank() ? "jsonl" : args.trim();
+        if (!List.of("jsonl", "md").contains(fmt)) {
+            return Command.Result.fail("格式只能 md / jsonl，收到 " + fmt);
+        }
+        Path dir = s.workspace.resolve(".codeagent/exports");
+        try {
+            if ("jsonl".equals(fmt)) {
+                String path = store.export(s, dir);
+                long size = Files.size(Path.of(path));
+                return Command.Result.ok("已导出：" + path + "（" + size + " 字节）\n"
+                        + "[提示] 含工具结果原文，可能有敏感内容；导出目录已在 .gitignore。",
+                        Map.of("path", path, "bytes", size));
+            }
+            Files.createDirectories(dir);
+            Path target = dir.resolve("export-" + s.id + "-" + System.currentTimeMillis() + ".md");
+            StringBuilder sb = new StringBuilder("# 会话 ").append(s.id).append("\n\n");
+            sb.append("工作区：").append(s.workspace).append("　模式：").append(s.mode)
+                    .append("　模型：").append(s.modelName).append("\n\n");
+            synchronized (s.history) {
+                for (var msg : s.history) {
+                    sb.append("## ").append(msg.role).append("\n\n");
+                    if (msg.hasToolCalls()) {
+                        sb.append("```\n").append(Json.write(msg.toolCalls)).append("\n```\n\n");
+                    }
+                    String text = msg.content == null ? "" : msg.content;
+                    sb.append(text.length() > 4000 ? text.substring(0, 4000) + "\n…（摘要截断，全文见 jsonl）" : text)
+                            .append("\n\n");
+                }
+            }
+            Files.writeString(target, sb.toString());
+            return Command.Result.ok("已导出：" + target + "（" + Files.size(target) + " 字节，不含 thinking 增量）\n"
+                    + "[提示] 含工具结果原文，可能有敏感内容。", Map.of("path", target.toString()));
+        } catch (Exception e) {
+            return Command.Result.fail("导出失败：" + e.getMessage());
+        }
+    }
+
+    void bind(CommandRegistry registry) {
+        this.commands = registry;
+    }
+}

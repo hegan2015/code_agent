@@ -1,0 +1,38 @@
+server:
+  port: 8104
+
+spring:
+  application:
+    name: code-agent
+  mvc:
+    async:
+      request-timeout: -1
+  jackson:
+    default-property-inclusion: non_null
+
+codeagent:
+  home: ${user.home}/.codeagent
+  workspace: ${user.dir}/workspace
+  model: local-stub
+  max-rounds: 50
+  context-window: 128000
+  keep-recent: 6
+  compact-evict-ratio: 0.70
+  compact-summary-ratio: 0.85
+  compact-reject-ratio: 0.95
+  approval-timeout-ms: 300000
+  bash-timeout-ms: 120000
+  active-soft-ms: 1800000
+  active-hard-ms: 3600000
+  max-worktrees: 5
+  max-subagents: 5
+  max-subagent-depth: 2
+  session-soft-cost: -1
+  session-hard-cost: -1
+  headless: false
+  pricing-file: ${user.home}/.config/code-agent/pricing.json
+
+logging:
+  level:
+    root: INFO
+    com.codeagent: INFO

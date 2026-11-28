@@ -1,0 +1,145 @@
+package com.codeagent.tool.builtin;
+
+import com.codeagent.agent.AgentSession;
+import com.codeagent.tool.Schemas;
+import com.codeagent.tool.Tool;
+import com.codeagent.tool.ToolContext;
+import com.codeagent.tool.ToolResult;
+import org.springframework.stereotype.Component;
+
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+
+@Component
+public class ReadFileTool implements Tool {
+
+    @Override
+    public String name() {
+        return "ReadFile";
+    }
+
+    @Override
+    public Map<String, Object> spec() {
+        return Schemas.spec(name(),
+                "读取工作区内的文件。涉及已有文件的内容必须先读，禁止凭记忆复述。大文件用 offset/limit 分段读。",
+                Schemas.props(
+                        "path", Schemas.prop("string", "相对工作区路径"),
+                        "offset", Schemas.prop("integer", "起始行号，从 1 开始，默认 1"),
+                        "limit", Schemas.prop("integer", "读取行数，默认 2000")),
+                List.of("path"));
+    }
+
+    @Override
+    public boolean readOnly() {
+        return true;
+    }
+
+    @Override
+    public ToolResult execute(ToolContext ctx, Map<String, Object> args) {
+        Object p = args.get("path");
+        if (!(p instanceof String path) || path.isBlank()) {
+            return ToolResult.fail("缺少参数 path（string，相对工作区路径）。示例：{\"path\":\"src/A.java\"}");
+        }
+        Path file = ctx.resolve(path);
+        if (Files.isDirectory(file)) {
+            return ToolResult.fail("这是目录，不是文件：" + path + "。用 Glob 列举目录内容。");
+        }
+        if (!Files.exists(file)) {
+            return ToolResult.fail("文件不存在：" + path + "。当前目录文件：" + siblings(file)
+                    + "。如需新建请用 WriteFile。");
+        }
+        try {
+            byte[] bytes = Files.readAllBytes(file);
+            for (int i = 0; i < Math.min(bytes.length, 8000); i++) {
+                if (bytes[i] == 0) {
+                    return ToolResult.fail("二进制文件，无法按文本读取：" + path + "。请用 Bash 配合专用工具处理。");
+                }
+            }
+            String text;
+            try {
+                text = StandardCharsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+            } catch (CharacterCodingException e) {
+                return ToolResult.fail("UTF-8 解码失败：" + path + "。该文件可能是 GBK 等其他编码，请用 Bash iconv 转码后再读。");
+            }
+            recordRead(ctx.session, path, file, bytes);
+            if (text.isEmpty()) {
+                return ToolResult.ok("[文件为空] " + path);
+            }
+            String[] lines = text.split("\n", -1);
+            int offset = Math.max(1, intArg(args, "offset", 1));
+            int limit = Math.max(1, intArg(args, "limit", 2000));
+            int from = Math.min(offset - 1, lines.length);
+            int to = Math.min(from + limit, lines.length);
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i < to; i++) {
+                String line = lines[i];
+                if (line.length() > 2000) {
+                    line = line.substring(0, 2000) + "[行内截断]";
+                }
+                sb.append(i + 1).append('\t').append(line).append('\n');
+            }
+            if (to < lines.length) {
+                sb.append("[已读 ").append(from + 1).append('-').append(to).append(" 行，共 ").append(lines.length)
+                        .append(" 行，用 offset=").append(to + 1).append(" 继续]");
+                return new ToolResult(true, sb.toString()).truncated();
+            }
+            return ToolResult.ok(sb.toString());
+        } catch (Exception e) {
+            return ToolResult.fail("读取失败：" + path + "，原因 " + e.getMessage() + "。请确认路径与权限后重试。");
+        }
+    }
+
+    static void recordRead(AgentSession s, String path, Path file, byte[] bytes) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        String hash = java.util.HexFormat.of().formatHex(md.digest(bytes));
+        s.readState.put(path, new AgentSession.ReadState(Files.getLastModifiedTime(file).toMillis(), hash));
+    }
+
+    private String siblings(Path file) {
+        Path dir = file.getParent();
+        if (dir == null || !Files.isDirectory(dir)) {
+            return "（目录不存在）";
+        }
+        try (Stream<Path> st = Files.list(dir)) {
+            return st.limit(20).map(x -> x.getFileName().toString()).reduce((a, b) -> a + ", " + b).orElse("（空目录）");
+        } catch (Exception e) {
+            return "（列举失败：" + e.getMessage() + "）";
+        }
+    }
+
+    static int intArg(Map<String, Object> args, String key, int def) {
+        Object v = args.get(key);
+        if (v instanceof Number n) {
+            return n.intValue();
+        }
+        if (v instanceof String s && !s.isBlank()) {
+            try {
+                return Integer.parseInt(s.trim());
+            } catch (NumberFormatException ignored) {
+                return def;
+            }
+        }
+        return def;
+    }
+
+    static boolean boolArg(Map<String, Object> args, String key, boolean def) {
+        Object v = args.get(key);
+        if (v instanceof Boolean b) {
+            return b;
+        }
+        if (v instanceof String s) {
+            return Boolean.parseBoolean(s);
+        }
+        return def;
+    }
+}

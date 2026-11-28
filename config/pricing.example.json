@@ -1,0 +1,20 @@
+{
+  "_readme": [
+    "复制到 ~/.config/code-agent/pricing.json（仓库外）。也可用 --codeagent.pricing-file=/绝对路径 覆盖。",
+    "unit 只支持 per_million_tokens；写别的量纲会被判非法并声明金额闸未生效。",
+    "取不到单价时系统只报 token 并明确声明「无法折算金额、金额闸未生效」，绝不猜价。",
+    "fetched_at 超过 30 天会标记过期；缺 source 会标记来源不可复核。",
+    "下面的数字是占位示例，不是任何厂商的真实报价，使用前请自行核对官方价目。"
+  ],
+  "currency": "CNY",
+  "unit": "per_million_tokens",
+  "source": "https://example.com/pricing",
+  "fetched_at": "2026-11-28",
+  "models": {
+    "my-model": {
+      "input": 0.0,
+      "input_cache_hit": 0.0,
+      "output": 0.0
+    }
+  }
+}

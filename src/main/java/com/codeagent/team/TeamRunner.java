@@ -1,0 +1,258 @@
+package com.codeagent.team;
+
+import com.codeagent.agent.AgentSession;
+import com.codeagent.agent.SessionEventBus;
+import com.codeagent.agent.SessionManager;
+import com.codeagent.agent.SessionState;
+import com.codeagent.agent.StopReason;
+import com.codeagent.llm.ModelCatalog;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * 团队运行态与消息总线（详细设计 §12.4 / §12.6）。
+ * 消息在轮次边界注入；同指纹往返 > 3 次阻断；总预算超限 lead 汇总后终止。
+ */
+@Component
+public class TeamRunner {
+
+    private final TeamLoader loader;
+    private final TeamOwnership ownership;
+    private final SessionManager sessions;
+    private final SessionEventBus bus;
+    private final ModelCatalog models;
+    private final ObjectProvider<com.codeagent.agent.AgentLoop> loop;
+    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+
+    private final Map<String, TeamLoader.Team> teams = new ConcurrentHashMap<>();
+    private final Map<String, Map<String, AgentSession>> members = new ConcurrentHashMap<>();
+    private final Map<String, String> parentOf = new ConcurrentHashMap<>();
+    private final Map<String, Integer> sentCount = new ConcurrentHashMap<>();
+    private final Map<String, Integer> fingerprints = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> terminated = new ConcurrentHashMap<>();
+
+    public TeamRunner(TeamLoader loader, TeamOwnership ownership, SessionManager sessions,
+                      SessionEventBus bus, ModelCatalog models,
+                      ObjectProvider<com.codeagent.agent.AgentLoop> loop) {
+        this.loader = loader;
+        this.ownership = ownership;
+        this.sessions = sessions;
+        this.bus = bus;
+        this.models = models;
+        this.loop = loop;
+    }
+
+    public record Started(String teamId, List<String> members, List<String> warnings, String error) {
+    }
+
+    public Started start(AgentSession parent, String teamName, String goal) {
+        TeamLoader.Loaded l = loader.load(parent, teamName, sessions.context(parent));
+        if (l.error() != null) {
+            return new Started(null, List.of(), List.of(), l.error());
+        }
+        TeamLoader.Team def = l.team();
+        String teamId = "team_" + UUID.randomUUID().toString().substring(0, 8);
+        teams.put(teamId, def);
+        parentOf.put(teamId, parent.id);
+        Map<String, List<String>> owns = new LinkedHashMap<>();
+        Map<String, AgentSession> roster = new LinkedHashMap<>();
+        for (TeamLoader.Member m : def.members()) {
+            AgentSession ms = new AgentSession(teamId + "_" + m.name(), parent.workspace,
+                    "default".equals(m.model()) ? parent.modelName : m.model());
+            ms.teamId = teamId;
+            ms.memberName = m.name();
+            ms.owns.addAll(m.owns());
+            ms.mode = parent.mode;
+            ms.allowRules.addAll(parent.allowRules);
+            ms.denyRules.addAll(parent.denyRules);
+            ms.askRules.addAll(parent.askRules);
+            ms.depth = parent.depth;
+            ms.extra.put("role_prompt", m.rolePrompt());
+            ms.extra.put("tool_narrowing", new ArrayList<Object>(List.of(m.tools())));
+            ms.extra.put("readonly_memory", true);
+            ms.extra.put("max_rounds", 30);
+            sessions.register(ms);
+            roster.put(m.name(), ms);
+            owns.put(m.name(), m.owns());
+        }
+        members.put(teamId, roster);
+        ownership.register(teamId, def.lead(), owns);
+        deliver(teamId, def.lead(), "[团队总目标]\n" + goal
+                + "\n\n你是 lead。按 owns 边界拆解任务，用 TeamMessage 分派并写明验收判据；"
+                + "收齐回执后校验再汇总，最后用 TeamClose 终止团队。你不亲自改代码。");
+        return new Started(teamId, new ArrayList<>(roster.keySet()), def.warnings(), null);
+    }
+
+    public String teamIdOf(AgentSession s) {
+        return s.teamId;
+    }
+
+    public TeamLoader.Team definition(String teamId) {
+        return teams.get(teamId);
+    }
+
+    public Map<String, AgentSession> roster(String teamId) {
+        return members.getOrDefault(teamId, Map.of());
+    }
+
+    /** 投递：写收件箱，在目标成员的下一个轮次边界注入。 */
+    public String send(AgentSession from, String to, String subject, String body, boolean expectsReply) {
+        String teamId = from.teamId;
+        TeamLoader.Team def = teams.get(teamId);
+        if (def == null) {
+            return "团队已解散：" + teamId;
+        }
+        if (Boolean.TRUE.equals(terminated.get(teamId))) {
+            return "团队已终止，不再投递消息";
+        }
+        Map<String, AgentSession> roster = members.get(teamId);
+        List<String> targets = new ArrayList<>();
+        if ("all".equals(to)) {
+            for (String n : roster.keySet()) {
+                if (!n.equals(from.memberName)) {
+                    targets.add(n);
+                }
+            }
+        } else if (roster.containsKey(to)) {
+            targets.add(to);
+        } else {
+            return "无此成员：" + to + "。成员：" + roster.keySet();
+        }
+        String fp = teamId + "|" + from.memberName + "|" + to + "|" + subject;
+        int round = fingerprints.merge(fp, 1, Integer::sum);
+        if (round > 3) {
+            return "环路防护触发：同指纹（" + from.memberName + "→" + to + "，主题 " + subject
+                    + "）已往返 " + round + " 次，已阻断并上报 lead。请收敛讨论，不要互相客套刷屏。";
+        }
+        int sent = sentCount.merge(teamId + "|" + from.memberName, 1, Integer::sum);
+        if (sent > def.limits().maxMessagesPerMember()) {
+            return "成员 " + from.memberName + " 消息数已达上限 " + def.limits().maxMessagesPerMember()
+                    + "，拒绝发送。请 lead 收敛讨论。";
+        }
+        String text = "[来自 " + from.memberName + " 的团队消息] 主题：" + subject + "\n" + body
+                + (expectsReply ? "\n（对方期望回复）" : "");
+        for (String t : targets) {
+            deliver(teamId, t, text);
+        }
+        return "已投递给 " + targets + "（在各自轮次边界注入）"
+                + (expectsReply ? "。expects_reply 有 120s 超时，超时回 fail 而非死等。" : "");
+    }
+
+    private void deliver(String teamId, String member, String text) {
+        AgentSession target = members.get(teamId).get(member);
+        if (target == null) {
+            return;
+        }
+        if (target.state == SessionState.RUNNING || target.state == SessionState.AWAITING_APPROVAL) {
+            target.queue.add(new AgentSession.UserInput(text, true, List.of()));
+            return;
+        }
+        pool.submit(() -> {
+            loop.getObject().run(target, text);
+            checkBudget(teamId);
+        });
+    }
+
+    /** 团队总量硬闸：token / 金额 / 活跃时长，谁先触谁生效。 */
+    public void checkBudget(String teamId) {
+        TeamLoader.Team def = teams.get(teamId);
+        if (def == null || Boolean.TRUE.equals(terminated.get(teamId))) {
+            return;
+        }
+        long tokens = 0;
+        double money = 0;
+        long active = 0;
+        for (AgentSession s : members.get(teamId).values()) {
+            tokens += s.promptTokens + s.completionTokens;
+            money += s.totalCost();
+            active += s.activeMillis();
+        }
+        String why = null;
+        if (def.limits().totalTokenBudget() > 0 && tokens >= def.limits().totalTokenBudget()) {
+            why = "团队总 token " + tokens + " 触硬闸 " + def.limits().totalTokenBudget();
+        } else if (def.limits().totalCostBudget() > 0 && money >= def.limits().totalCostBudget()) {
+            why = "团队总金额 " + money + " 触硬闸 " + def.limits().totalCostBudget();
+        } else if (def.limits().totalWallClockMinutes() > 0
+                && active >= def.limits().totalWallClockMinutes() * 60_000L) {
+            why = "团队活跃时长 " + active + "ms 触硬闸 " + def.limits().totalWallClockMinutes() + " 分钟";
+        }
+        if (why != null) {
+            close(teamId, why);
+        }
+    }
+
+    public Map<String, Object> close(String teamId, String reason) {
+        TeamLoader.Team def = teams.get(teamId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("team_id", teamId);
+        out.put("reason", reason);
+        if (def == null) {
+            out.put("error", "团队不存在或已解散");
+            return out;
+        }
+        terminated.put(teamId, true);
+        List<Map<String, Object>> summary = new ArrayList<>();
+        long tokens = 0;
+        double money = 0;
+        for (Map.Entry<String, AgentSession> e : members.get(teamId).entrySet()) {
+            AgentSession s = e.getValue();
+            s.interruptRequested.set(true);
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("member", e.getKey());
+            row.put("rounds", s.rounds.get());
+            row.put("prompt_tokens", s.promptTokens);
+            row.put("completion_tokens", s.completionTokens);
+            row.put("cost", s.totalCost());
+            row.put("owns", s.owns);
+            summary.add(row);
+            tokens += s.promptTokens + s.completionTokens;
+            money += s.totalCost();
+        }
+        out.put("members", summary);
+        out.put("total_tokens", tokens);
+        out.put("total_cost", money);
+        out.put("stop_reason", StopReason.team_terminated.name());
+        out.put("status", StopReason.team_terminated.status().name());
+        String parentId = parentOf.get(teamId);
+        if (parentId != null) {
+            bus.emit(parentId, "result", Map.of("status", StopReason.team_terminated.status().name(),
+                    "stop_reason", StopReason.team_terminated.name(), "team_summary", out));
+            AgentSession parent = sessions.all().stream().filter(x -> x.id.equals(parentId)).findFirst().orElse(null);
+            if (parent != null) {
+                parent.childCost += money;
+                parent.queue.add(new AgentSession.UserInput(
+                        "[团队 " + teamId + " 汇总]\n" + com.codeagent.util.Json.write(out), true, List.of()));
+            }
+        }
+        ownership.drop(teamId);
+        return out;
+    }
+
+    public boolean isLead(AgentSession s) {
+        TeamLoader.Team def = teams.get(s.teamId);
+        return def != null && def.lead().equals(s.memberName);
+    }
+
+    public List<Map<String, Object>> status() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map.Entry<String, TeamLoader.Team> e : teams.entrySet()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("team_id", e.getKey());
+            m.put("name", e.getValue().name());
+            m.put("lead", e.getValue().lead());
+            m.put("members", new ArrayList<>(roster(e.getKey()).keySet()));
+            m.put("terminated", Boolean.TRUE.equals(terminated.get(e.getKey())));
+            out.add(m);
+        }
+        return out;
+    }
+}

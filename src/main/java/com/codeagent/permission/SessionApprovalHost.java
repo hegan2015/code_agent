@@ -1,0 +1,88 @@
+package com.codeagent.permission;
+
+import com.codeagent.agent.AgentSession;
+import com.codeagent.agent.SessionEventBus;
+import com.codeagent.agent.SessionState;
+import com.codeagent.config.AppProps;
+import org.springframework.stereotype.Component;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/**
+ * 审批宿主。超时转 deny，Headless 转 deny（红线 3）。
+ * 与 Hook 超时转通过方向相反，是刻意设计。
+ */
+@Component
+public class SessionApprovalHost implements ApprovalHost {
+
+    private final AppProps props;
+    private final SessionEventBus bus;
+    private final com.codeagent.hook.HookBus hooks;
+
+    public SessionApprovalHost(AppProps props, SessionEventBus bus, com.codeagent.hook.HookBus hooks) {
+        this.props = props;
+        this.bus = bus;
+        this.hooks = hooks;
+    }
+
+    @Override
+    public Outcome request(AgentSession session, String tool, Map<String, Object> args, String reason, String detail) {
+        if (props.isHeadless()) {
+            return new Outcome("deny", "headless", "once", "无审批宿主（Headless），按拒绝处理");
+        }
+        // 并行只读工具可能同时触发 ask；活跃时钟的进出必须串行，否则时长统计失真
+        synchronized (session.fileLock("__approval__")) {
+            return ask(session, tool, args, reason, detail);
+        }
+    }
+
+    private Outcome ask(AgentSession session, String tool, Map<String, Object> args, String reason, String detail) {
+        AgentSession.ApprovalRequest req = new AgentSession.ApprovalRequest();
+        req.requestId = "ap_" + UUID.randomUUID().toString().substring(0, 8);
+        req.tool = tool;
+        req.args = args;
+        req.reason = reason;
+        req.detail = detail;
+        req.expiresAt = req.requestedAt + props.getApprovalTimeoutMs();
+        session.approvals.put(req.requestId, req);
+        session.extra.put("last_approval_id", req.requestId);
+
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("request_id", req.requestId);
+        payload.put("tool", tool);
+        payload.put("args", args);
+        payload.put("reason", reason);
+        payload.put("detail", detail);
+        payload.put("timeout_ms", props.getApprovalTimeoutMs());
+        session.leaveRunning(SessionState.AWAITING_APPROVAL);
+        bus.emit(session.id, "phase", Map.of("state", SessionState.AWAITING_APPROVAL.name()));
+        bus.emit(session.id, "permission_ask", payload);
+        hooks.fire(com.codeagent.hook.HookEvent.PERMISSION_REQUEST, session, payload);
+
+        try {
+            long wait = Math.max(1, req.expiresAt - System.currentTimeMillis());
+            boolean allowed = req.future.get(wait, TimeUnit.MILLISECONDS);
+            session.enterRunning();
+            bus.emit(session.id, "phase", Map.of("state", SessionState.RUNNING.name()));
+            return new Outcome(allowed ? "allow" : "deny",
+                    req.by == null ? "user" : req.by,
+                    req.scope == null ? "once" : req.scope,
+                    req.userReason);
+        } catch (TimeoutException e) {
+            req.status = "timeout";
+            req.decision = "deny";
+            req.by = "timeout";
+            session.enterRunning();
+            bus.emit(session.id, "phase", Map.of("state", SessionState.RUNNING.name()));
+            return new Outcome("deny", "timeout", "once", "审批超时（" + props.getApprovalTimeoutMs() + "ms）转拒绝");
+        } catch (Exception e) {
+            req.status = "error";
+            session.enterRunning();
+            return new Outcome("deny", "headless", "once", "审批通道异常，按拒绝处理：" + e.getMessage());
+        }
+    }
+}

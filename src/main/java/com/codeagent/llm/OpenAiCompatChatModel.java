@@ -1,0 +1,266 @@
+package com.codeagent.llm;
+
+import com.codeagent.error.ErrorCode;
+import com.codeagent.util.Json;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.stream.Stream;
+
+/**
+ * OpenAI 兼容协议客户端。只做协议，不做工具自动执行——循环仍由 AgentLoop 自持。
+ * 默认不启用；配置了 base_url 与仓库外密钥才可用。
+ */
+public class OpenAiCompatChatModel implements ChatModel {
+
+    private final String name;
+    private final String baseUrl;
+    private final String apiKey;
+    private final int window;
+    private final boolean vision;
+    private final HttpClient http = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(15)).build();
+
+    public OpenAiCompatChatModel(String name, String baseUrl, String apiKey, int window, boolean vision) {
+        this.name = name;
+        this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
+        this.apiKey = apiKey;
+        this.window = window;
+        this.vision = vision;
+    }
+
+    @Override
+    public String name() {
+        return name;
+    }
+
+    @Override
+    public boolean supportsVision() {
+        return vision;
+    }
+
+    @Override
+    public int contextWindow() {
+        return window;
+    }
+
+    @Override
+    public ChatResponse call(List<ChatMessage> messages, List<Map<String, Object>> toolSchemas, DeltaSink sink)
+            throws ModelException {
+        Map<String, Object> body = baseBody(messages, toolSchemas);
+        body.put("stream", true);
+        body.put("stream_options", Map.of("include_usage", true));
+        HttpResponse<Stream<String>> resp;
+        try {
+            resp = http.send(request(body), HttpResponse.BodyHandlers.ofLines());
+        } catch (Exception e) {
+            throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "模型请求失败：" + e.getMessage());
+        }
+        if (resp.statusCode() == 401 || resp.statusCode() == 403) {
+            throw new ModelException(ErrorCode.E_MODEL_AUTH,
+                    "模型鉴权失败（HTTP " + resp.statusCode() + "）。请检查仓库外密钥文件，日志不回显密钥。");
+        }
+        if (resp.statusCode() == 429) {
+            throw new ModelException(ErrorCode.E_MODEL_RATE_LIMIT, "模型限流（HTTP 429），请退避后重试");
+        }
+        if (resp.statusCode() >= 400) {
+            String err = resp.body().reduce("", (a, b) -> a + b);
+            throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
+                    "模型返回 HTTP " + resp.statusCode() + "：" + cap(err));
+        }
+        ChatResponse out = new ChatResponse();
+        Map<Integer, ToolCall> partial = new TreeMap<>();
+        Map<Integer, StringBuilder> argBuf = new LinkedHashMap<>();
+        try (Stream<String> lines = resp.body()) {
+            for (String line : (Iterable<String>) lines::iterator) {
+                if (!line.startsWith("data:")) {
+                    continue;
+                }
+                String data = line.substring(5).trim();
+                if ("[DONE]".equals(data)) {
+                    break;
+                }
+                Map<String, Object> chunk;
+                try {
+                    chunk = Json.readMap(data);
+                } catch (RuntimeException e) {
+                    continue;
+                }
+                readUsage(chunk, out.usage);
+                Object choices = chunk.get("choices");
+                if (!(choices instanceof List<?> cs) || cs.isEmpty()) {
+                    continue;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> choice = (Map<String, Object>) cs.get(0);
+                Object delta = choice.get("delta");
+                if (!(delta instanceof Map<?, ?> dm)) {
+                    continue;
+                }
+                if (dm.get("content") instanceof String text && !text.isEmpty()) {
+                    out.text += text;
+                    if (sink != null) {
+                        sink.onToken(text);
+                    }
+                }
+                if (dm.get("reasoning_content") instanceof String think && !think.isEmpty()) {
+                    out.thinking += think;
+                    if (sink != null) {
+                        sink.onThinking(think);
+                    }
+                }
+                if (dm.get("tool_calls") instanceof List<?> tcs) {
+                    for (Object o : tcs) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> tc = (Map<String, Object>) o;
+                        int idx = tc.get("index") instanceof Number n ? n.intValue() : 0;
+                        ToolCall cur = partial.computeIfAbsent(idx, k -> new ToolCall());
+                        if (tc.get("id") instanceof String id) {
+                            cur.id = id;
+                        }
+                        if (tc.get("function") instanceof Map<?, ?> fm) {
+                            if (fm.get("name") instanceof String fn) {
+                                cur.name = (cur.name == null ? "" : cur.name) + fn;
+                            }
+                            if (fm.get("arguments") instanceof String fa) {
+                                argBuf.computeIfAbsent(idx, k -> new StringBuilder()).append(fa);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (Map.Entry<Integer, ToolCall> e : partial.entrySet()) {
+            ToolCall tc = e.getValue();
+            String raw = argBuf.getOrDefault(e.getKey(), new StringBuilder()).toString();
+            if (tc.name != null && !tc.name.isBlank()) {
+                tc.arguments = parseArgs(raw);
+                if (tc.id == null) {
+                    tc.id = "tu_" + e.getKey();
+                }
+                out.toolCalls.add(tc);
+            }
+        }
+        out.usage.measured = out.usage.promptTokens > 0 || out.usage.completionTokens > 0;
+        if (!out.usage.measured) {
+            throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
+                    "模型未返回 usage，无法计费与校准；请确认服务端支持 stream_options.include_usage");
+        }
+        return out;
+    }
+
+    @Override
+    public ChatResponse complete(String systemPrompt, String bodyText, int maxTokens) throws ModelException {
+        List<ChatMessage> msgs = List.of(ChatMessage.system(systemPrompt), ChatMessage.user(bodyText));
+        Map<String, Object> body = baseBody(msgs, null);
+        body.put("max_tokens", maxTokens);
+        HttpResponse<String> resp;
+        try {
+            resp = http.send(request(body), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "摘要请求失败：" + e.getMessage());
+        }
+        if (resp.statusCode() >= 400) {
+            throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
+                    "摘要请求 HTTP " + resp.statusCode() + "：" + cap(resp.body()));
+        }
+        Map<String, Object> root = Json.readMap(resp.body());
+        ChatResponse out = new ChatResponse();
+        readUsage(root, out.usage);
+        out.usage.measured = true;
+        if (root.get("choices") instanceof List<?> cs && !cs.isEmpty()) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> c = (Map<String, Object>) cs.get(0);
+            if (c.get("message") instanceof Map<?, ?> mm && mm.get("content") instanceof String s) {
+                out.text = s;
+            }
+        }
+        return out;
+    }
+
+    private HttpRequest request(Map<String, Object> body) {
+        return HttpRequest.newBuilder(URI.create(baseUrl + "/chat/completions"))
+                .timeout(Duration.ofSeconds(180))
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + apiKey)
+                .POST(HttpRequest.BodyPublishers.ofString(Json.write(body), StandardCharsets.UTF_8))
+                .build();
+    }
+
+    private Map<String, Object> baseBody(List<ChatMessage> messages, List<Map<String, Object>> toolSchemas) {
+        List<Map<String, Object>> msgs = new ArrayList<>();
+        for (ChatMessage m : messages) {
+            Map<String, Object> o = new LinkedHashMap<>();
+            o.put("role", m.role);
+            o.put("content", m.content == null ? "" : m.content);
+            if ("tool".equals(m.role)) {
+                o.put("tool_call_id", m.toolUseId);
+            }
+            if (m.hasToolCalls()) {
+                List<Map<String, Object>> calls = new ArrayList<>();
+                for (ToolCall tc : m.toolCalls) {
+                    calls.add(Map.of("id", tc.id, "type", "function",
+                            "function", Map.of("name", tc.name, "arguments", Json.write(tc.arguments))));
+                }
+                o.put("tool_calls", calls);
+            }
+            msgs.add(o);
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", name);
+        body.put("messages", msgs);
+        if (toolSchemas != null && !toolSchemas.isEmpty()) {
+            List<Map<String, Object>> tools = new ArrayList<>();
+            for (Map<String, Object> s : toolSchemas) {
+                tools.add(Map.of("type", "function", "function", s));
+            }
+            body.put("tools", tools);
+        }
+        return body;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void readUsage(Map<String, Object> chunk, Usage usage) {
+        if (!(chunk.get("usage") instanceof Map<?, ?> um)) {
+            return;
+        }
+        Map<String, Object> u = (Map<String, Object>) um;
+        usage.promptTokens = intOf(u.get("prompt_tokens"));
+        usage.completionTokens = intOf(u.get("completion_tokens"));
+        if (u.get("prompt_tokens_details") instanceof Map<?, ?> dm) {
+            usage.cacheHitTokens = intOf(((Map<String, Object>) dm).get("cached_tokens"));
+        }
+        usage.cacheMissTokens = Math.max(0, usage.promptTokens - usage.cacheHitTokens);
+    }
+
+    private int intOf(Object o) {
+        return o instanceof Number n ? n.intValue() : 0;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseArgs(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return new LinkedHashMap<>();
+        }
+        try {
+            return Json.readMap(raw);
+        } catch (RuntimeException e) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("__unparsed_arguments__", raw);
+            return m;
+        }
+    }
+
+    private String cap(String s) {
+        return s == null ? "" : s.length() <= 800 ? s : s.substring(0, 800) + "…";
+    }
+}

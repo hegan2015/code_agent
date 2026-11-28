@@ -1,0 +1,235 @@
+package com.codeagent.tool;
+
+import com.codeagent.agent.AgentEventListener;
+import com.codeagent.agent.AgentSession;
+import com.codeagent.error.ErrorCode;
+import com.codeagent.hook.HookBus;
+import com.codeagent.hook.HookEvent;
+import com.codeagent.llm.ToolCall;
+import com.codeagent.permission.ApprovalHost;
+import com.codeagent.permission.PermissionChain;
+import com.codeagent.permission.PermissionDecision;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/**
+ * 唯一执行入口（红线 1）。权限与 Hook 都在这里，不存在第二条路径。
+ */
+@Component
+public class ToolExecutor {
+
+    private final ToolRegistry registry;
+    private final PermissionChain chain;
+    private final ApprovalHost approvalHost;
+    private final HookBus hooks;
+    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+
+    public ToolExecutor(ToolRegistry registry, PermissionChain chain, ApprovalHost approvalHost, HookBus hooks) {
+        this.registry = registry;
+        this.chain = chain;
+        this.approvalHost = approvalHost;
+        this.hooks = hooks;
+    }
+
+    public ToolResult execute(AgentSession session, ToolContext ctx, ToolCall call, int round,
+                              AgentEventListener listener) {
+        long start = System.nanoTime();
+        Tool tool = registry.find(ctx, call.name);
+        if (tool == null) {
+            String available = registry.visible(ctx).stream().map(Tool::name).reduce((a, b) -> a + ", " + b).orElse("");
+            return fail(session, listener, call, round, start, ErrorCode.E_TOOL_UNKNOWN,
+                    "未知工具：" + call.name + "。当前可用工具：" + available);
+        }
+        String argError = validateArgs(tool, call.arguments);
+        if (argError != null) {
+            return fail(session, listener, call, round, start, ErrorCode.E_TOOL_ARGS, argError);
+        }
+
+        Map<String, Object> prePayload = payload(call, round);
+        HookBus.Result pre = hooks.fire(HookEvent.PRE_TOOL_USE, session, prePayload);
+        List<String> warnings = new ArrayList<>(pre.warnings());
+        if (pre.blocked()) {
+            return fail(session, listener, call, round, start, ErrorCode.E_HOOK_BLOCKED,
+                    "Hook 阻断（" + pre.source() + "）：" + pre.reason());
+        }
+
+        PermissionDecision decision = chain.evaluate(tool, call.arguments, ctx);
+        if (decision.verdict == PermissionDecision.Verdict.DENY) {
+            ErrorCode denyCode = decision.code == null ? ErrorCode.E_PERM_DENIED : decision.code;
+            return fail(session, listener, call, round, start, denyCode,
+                    "权限链第 " + decision.layer + " 层拒绝：" + decision.reason);
+        }
+        if (decision.verdict == PermissionDecision.Verdict.ASK) {
+            ApprovalHost.Outcome outcome = approvalHost.request(session, tool.name(), call.arguments,
+                    decision.reason, "第 " + decision.layer + " 层判定需审批");
+            Map<String, Object> pr = new LinkedHashMap<>();
+            pr.put("request_id", session.extra.get("last_approval_id"));
+            pr.put("tool", tool.name());
+            pr.put("decision", outcome.decision());
+            pr.put("by", outcome.by());
+            pr.put("scope", outcome.scope());
+            pr.put("layer", decision.layer);
+            pr.put("reason", outcome.reason() == null ? decision.reason : outcome.reason());
+            emit(listener, "permission_result", pr);
+            if (!outcome.allowed()) {
+                ErrorCode code = "timeout".equals(outcome.by()) ? ErrorCode.E_PERM_ASK_TIMEOUT
+                        : "headless".equals(outcome.by()) ? ErrorCode.E_PERM_NO_HOST : ErrorCode.E_PERM_DENIED;
+                String why = outcome.reason() == null ? decision.reason : outcome.reason();
+                return fail(session, listener, call, round, start, code, "审批未通过（" + outcome.by() + "）：" + why);
+            }
+            if ("session".equals(outcome.scope())) {
+                session.sessionAllows.put(call.signature(), "user_session");
+            }
+        }
+
+        ToolResult result;
+        try {
+            long timeout = tool.timeoutMs() > 0 ? tool.timeoutMs() : 120_000L;
+            Callable<ToolResult> task = () -> tool.execute(ctx, call.arguments);
+            Future<ToolResult> future = pool.submit(task);
+            try {
+                result = future.get(timeout, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                future.cancel(true);
+                return fail(session, listener, call, round, start, ErrorCode.E_TOOL_TIMEOUT,
+                        "工具执行超时（" + timeout + "ms）：" + tool.name() + "。长任务请改后台执行。");
+            }
+        } catch (Exception e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            return fail(session, listener, call, round, start, ErrorCode.E_TOOL_EXEC,
+                    "工具执行异常：" + cause.getMessage() + "。请检查参数与现状后重试，或换方案。");
+        }
+        if (result == null) {
+            result = ToolResult.fail("工具未返回结果：" + tool.name());
+        }
+
+        Integer seen = session.signatureCounts.merge(call.signature(), 1, Integer::sum);
+        if (seen != null && seen > 1) {
+            result.text = result.text + "\n[提醒：同工具同参数已第 " + seen + " 次调用，若结果未变请换方案，不要原地打转]";
+        }
+        if (result.text != null && result.text.length() > tool.resultLimit()) {
+            int limit = tool.resultLimit();
+            result.text = result.text.substring(0, limit)
+                    + "\n[结果超上限已截断，原长度 " + result.text.length() + " 字符；请用分页参数或收窄查询获取余量]";
+            result.truncated = true;
+        }
+
+        long duration = (System.nanoTime() - start) / 1_000_000L;
+        Map<String, Object> postPayload = payload(call, round);
+        postPayload.put("ok", result.ok);
+        postPayload.put("result", result.text);
+        postPayload.put("duration_ms", duration);
+        HookBus.Result post = hooks.fire(HookEvent.POST_TOOL_USE, session, postPayload);
+        warnings.addAll(post.warnings());
+        for (String extra : post.additionalContext()) {
+            result.text = result.text + "\n[Hook 附加上下文] " + extra;
+        }
+        for (String w : warnings) {
+            result.text = result.text + "\n[Hook 告警] " + w;
+        }
+
+        Map<String, Object> tr = new LinkedHashMap<>();
+        tr.put("round", round);
+        tr.put("tool_use_id", call.id);
+        tr.put("ok", result.ok);
+        tr.put("text", result.text);
+        tr.put("duration_ms", duration);
+        tr.put("truncated", result.truncated);
+        tr.put("warnings", warnings);
+        emit(listener, "tool_result", tr);
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private String validateArgs(Tool tool, Map<String, Object> args) {
+        Map<String, Object> spec = tool.spec();
+        Object params = spec.get("parameters");
+        if (!(params instanceof Map<?, ?> pm)) {
+            return null;
+        }
+        Object required = ((Map<String, Object>) pm).get("required");
+        Object properties = ((Map<String, Object>) pm).get("properties");
+        List<String> missing = new ArrayList<>();
+        if (required instanceof List<?> req) {
+            for (Object r : req) {
+                Object v = args.get(String.valueOf(r));
+                if (v == null || (v instanceof String s && s.isEmpty())) {
+                    missing.add(String.valueOf(r));
+                }
+            }
+        }
+        if (!missing.isEmpty()) {
+            return "缺少必填参数 " + missing + "。schema：" + com.codeagent.util.Json.write(spec.get("parameters"));
+        }
+        if (properties instanceof Map<?, ?> props) {
+            for (Map.Entry<String, Object> e : args.entrySet()) {
+                Object def = ((Map<String, Object>) props).get(e.getKey());
+                if (!(def instanceof Map<?, ?> d)) {
+                    continue;
+                }
+                String type = String.valueOf(d.get("type"));
+                Object v = e.getValue();
+                if (v == null) {
+                    continue;
+                }
+                boolean ok = switch (type) {
+                    case "string" -> v instanceof String;
+                    case "integer" -> v instanceof Number || v instanceof String;
+                    case "boolean" -> v instanceof Boolean || v instanceof String;
+                    case "array" -> v instanceof List;
+                    case "object" -> v instanceof Map;
+                    default -> true;
+                };
+                if (!ok) {
+                    return "参数 " + e.getKey() + " 类型应为 " + type + "，实际 " + v.getClass().getSimpleName()
+                            + "。schema：" + com.codeagent.util.Json.write(d);
+                }
+            }
+        }
+        return null;
+    }
+
+    private ToolResult fail(AgentSession session, AgentEventListener listener, ToolCall call, int round,
+                            long start, ErrorCode code, String message) {
+        Map<String, Object> err = new LinkedHashMap<>();
+        err.put("code", code.name());
+        err.put("message", message);
+        err.put("recoverable", code.recoverable());
+        emit(listener, "error", err);
+        ToolResult r = ToolResult.fail(message);
+        Map<String, Object> tr = new LinkedHashMap<>();
+        tr.put("round", round);
+        tr.put("tool_use_id", call.id);
+        tr.put("ok", false);
+        tr.put("text", message);
+        tr.put("duration_ms", (System.nanoTime() - start) / 1_000_000L);
+        tr.put("truncated", false);
+        emit(listener, "tool_result", tr);
+        return r;
+    }
+
+    private Map<String, Object> payload(ToolCall call, int round) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("tool_name", call.name);
+        m.put("args", call.arguments);
+        m.put("tool_use_id", call.id);
+        m.put("round", round);
+        return m;
+    }
+
+    private void emit(AgentEventListener listener, String event, Map<String, Object> payload) {
+        if (listener != null) {
+            listener.onEvent(event, payload);
+        }
+    }
+}

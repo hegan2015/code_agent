@@ -1,0 +1,92 @@
+package com.codeagent.context;
+
+import com.codeagent.agent.AgentSession;
+import com.codeagent.llm.Usage;
+import org.springframework.stereotype.Component;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 金额累计。只用实测 usage 折算；子会话金额归集父，token 不混入（红线 16）。
+ */
+@Component
+public class CostAccountant {
+
+    private final PricingTable pricing;
+
+    public CostAccountant(PricingTable pricing) {
+        this.pricing = pricing;
+    }
+
+    public record Recorded(double delta, String currency, String warning, boolean priced) {
+    }
+
+    public Recorded record(AgentSession s, String model, Usage usage, String kind) {
+        s.promptTokens += usage.promptTokens;
+        s.completionTokens += usage.completionTokens;
+        s.cacheHitTokens += usage.cacheHitTokens;
+        s.cacheMissTokens += usage.cacheMissTokens;
+        s.usageMeasured |= usage.measured;
+
+        PricingTable.Lookup l = pricing.lookup(model);
+        if (l.price() == null) {
+            return new Recorded(0, l.currency(), l.warning(), false);
+        }
+        int miss = usage.cacheMissTokens > 0 ? usage.cacheMissTokens
+                : Math.max(0, usage.promptTokens - usage.cacheHitTokens);
+        int hit = usage.cacheHitTokens;
+        double delta = (miss * l.price().input() + hit * l.price().inputCacheHit()
+                + usage.completionTokens * l.price().output()) / 1_000_000d;
+        s.cost += delta;
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> ledger = (List<Map<String, Object>>) s.extra.computeIfAbsent(
+                "cost_ledger", k -> new ArrayList<Map<String, Object>>());
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("kind", kind);
+        entry.put("model", model);
+        entry.put("prompt_tokens", usage.promptTokens);
+        entry.put("completion_tokens", usage.completionTokens);
+        entry.put("cache_hit_tokens", hit);
+        entry.put("cache_miss_tokens", miss);
+        entry.put("measured", usage.measured);
+        entry.put("cost", delta);
+        entry.put("currency", l.currency());
+        synchronized (ledger) {
+            ledger.add(entry);
+        }
+        return new Recorded(delta, l.currency(), l.warning(), true);
+    }
+
+    /** 子会话金额归集父。token 不归集——窗口是瞬时占用，钱是累计支出。 */
+    public void rollUpToParent(AgentSession child, AgentSession parent) {
+        if (parent == null) {
+            return;
+        }
+        parent.childCost += child.totalCost();
+    }
+
+    public Map<String, Object> summary(AgentSession s) {
+        PricingTable.Lookup l = pricing.lookup(s.modelName);
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("model", s.modelName);
+        m.put("prompt_tokens", s.promptTokens);
+        m.put("completion_tokens", s.completionTokens);
+        m.put("cache_hit_tokens", s.cacheHitTokens);
+        m.put("cache_miss_tokens", s.cacheMissTokens);
+        m.put("compaction_calls", s.compactionCalls);
+        m.put("usage_basis", s.usageMeasured ? "API 实测 usage" : "本地确定性计数（非 API 实测）");
+        m.put("cost_total", s.totalCost());
+        m.put("cost_self", s.cost);
+        m.put("cost_children", s.childCost);
+        m.put("currency", l.currency());
+        m.put("priced", l.price() != null);
+        m.put("cost_gate_effective", l.price() != null);
+        m.put("warning", l.warning());
+        m.put("soft_gate", s.softCost);
+        m.put("hard_gate", s.hardCost);
+        return m;
+    }
+}

@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>code-agent</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header id="bar">
+  <div class="brand">code-agent</div>
+  <div class="meta">
+    <span id="sid" class="chip">未连接</span>
+    <span id="mode" class="chip">ASK</span>
+    <span id="model" class="chip">-</span>
+    <span id="state" class="chip state-idle">IDLE</span>
+  </div>
+  <div class="budget">
+    <div class="track"><div id="fill" class="fill"></div><div id="mark80" class="mark"></div></div>
+    <div id="budgetText" class="budget-text">窗口 0 / 0（0.0%）</div>
+  </div>
+  <div class="cost">
+    <span id="costText">¥0.0000</span>
+    <span id="timeText">活跃 0s</span>
+    <span id="roundText">轮 0</span>
+  </div>
+  <button id="btnInterrupt" class="ghost" title="Esc">中断</button>
+  <button id="btnNew" class="ghost">新会话</button>
+</header>
+
+<main id="stream" aria-live="polite"></main>
+
+<section id="approvals"></section>
+
+<footer id="composer">
+  <div id="suggest" class="suggest hidden"></div>
+  <div id="pendingPaste" class="paste hidden"></div>
+  <div class="input-row">
+    <span class="prompt">&gt;</span>
+    <textarea id="input" rows="1" placeholder="输入消息，/ 触发命令，@ 引用文件；Enter 发送，Shift+Enter 换行，Esc 中断" spellcheck="false"></textarea>
+    <button id="btnSend">发送</button>
+  </div>
+  <div class="hints">
+    <span id="queueHint"></span>
+    <span class="right">运行中输入默认排队；勾选「插话」在轮次边界抢占</span>
+    <label class="steer"><input type="checkbox" id="steer">插话</label>
+  </div>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

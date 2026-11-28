@@ -1,4 +1,4 @@
-# 密钥与本地配置（仓库外优先：~/.codeagent/pricing.json）
+# 密钥与本地配置（仓库外优先：~/.config/code-agent/）
 .apikey
 *.key
 *.pem
