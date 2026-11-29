@@ -263,7 +263,8 @@ public class SessionManager {
         }
     }
 
-    public void cancel(String id) {
+    /** 删除=归档：结束在册会话并把轨迹移入归档区（无历史区语义），返回是否已归档。 */
+    public boolean cancel(String id) {
         AgentSession s = get(id);
         s.cancelled.set(true);
         s.interruptRequested.set(true);
@@ -277,6 +278,12 @@ public class SessionManager {
         }
         bus.emit(id, "phase", Map.of("state", SessionState.IDLE.name()));
         sessions.remove(id);
+        try {
+            store.archive(id);
+            return true;
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            return false;
+        }
     }
 
     public Map<String, Object> resolveApproval(String id, String requestId, String decision, String scope,

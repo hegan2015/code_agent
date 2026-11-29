@@ -4,6 +4,7 @@
 真实执行、真实断言：每项打印 PASS/FAIL/SKIP 与证据。SKIP 必须写明原因，不计入通过。
 """
 import json
+import hashlib
 import os
 import re
 import shutil
@@ -35,6 +36,8 @@ COMPACT = int(os.environ.get("COMPACT_PORT", "8108"))
 COMPACT_HOME = ROOT / "target" / "verify-compact-home"
 COMPACT_PROC = None
 COMPACT_WINDOW = 6000
+STRAY = int(os.environ.get("STRAY_PORT", "8110"))
+STRAY_HOME = ROOT / "target" / "verify-stray-home"
 WS = ROOT / "workspace"
 
 RESULTS = []
@@ -1837,6 +1840,7 @@ def cap_new_features(ws):
             if not any(s["session_id"] == sid for s in lst["live"]):
                 break
             time.sleep(0.3)
+        # 删除即归档：DELETE 已移入 archive/，再 POST archive 属重复归档 409
         st_arch, _ = req(AUX, "POST", f"/sessions/{sid}/archive")
         moved = (adir / f"{sid}.jsonl").exists() and not (sdir / f"{sid}.jsonl").exists()
         _, lst = req(AUX, "GET", "/sessions")
@@ -1855,10 +1859,10 @@ def cap_new_features(ws):
         st_del, _ = req(AUX, "DELETE", f"/archive/{sid}")
         gone = not (adir / f"{sid}.jsonl").exists()
         st_del2, _ = req(AUX, "DELETE", f"/archive/{sid}")
-        ok = (st_live == 409 and st_arch == 200 and moved and in_archived and not_persisted
+        ok = (st_live == 409 and st_arch == 409 and moved and in_archived and not_persisted
               and st_dup == 409 and st_un == 200 and back and st_res == 200 and resumed_rounds >= 1
               and st_del == 200 and gone and st_del2 == 400)
-        return ok, (f"在册归档={st_live}(期望409) 归档={st_arch} 移入archive={moved} 分组正确={in_archived and not_persisted} "
+        return ok, (f"在册归档={st_live}(期望409) 删除即归档后重复归档={st_arch}(期望409) 移入archive={moved} 分组正确={in_archived and not_persisted} "
                     f"重复归档={st_dup}(期望409) 恢复={st_un} 回迁={back} 归档态resume={st_res}/轮{resumed_rounds} "
                     f"永久删除={st_del} 文件已删={gone} 再删={st_del2}(期望400)")
 
@@ -2011,13 +2015,106 @@ def cap_eight_blocks(ws):
         st3, _ = req(AUX, "POST", "/sessions/no-such/meta", {"pinned": True})
         req(AUX, "DELETE", f"/sessions/{sid}")
         _, lst2 = req(AUX, "GET", "/sessions")
-        prow = next((s for s in lst2["persisted"] if s["session_id"] == sid), {})
+        prow = next((s for s in lst2["archived"] if s["session_id"] == sid), {})
         pm = prow.get("meta", {})
         ok = (st1 == 200 and m.get("pinned") is True and m.get("group") == "验收"
               and m.get("unread") is True and st2 == 400 and st3 == 400 and pm.get("pinned") is True)
-        return ok, f"live meta={m} 超长分组={st2}(期望400) 不存在={st3}(期望400) 历史列表随迁={pm}"
+        return ok, f"live meta={m} 超长分组={st2}(期望400) 不存在={st3}(期望400) 归档列表随迁={pm}"
 
-    check("置顶/分组/未读标记写侧车并随迁历史列表", meta_marks)
+    check("置顶/分组/未读标记写侧车并随迁归档列表", meta_marks)
+
+    def stray_boot_archive():
+        # 无历史区：顶层残留轨迹（上轮在册/崩溃残留）启动自动归档，且仍可就地加载
+        aws = STRAY_HOME / "workspace"
+        aws.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256(str(aws).encode()).hexdigest()[:12]
+        pdir = STRAY_HOME / "sessions" / "p" / h
+        pdir.mkdir(parents=True, exist_ok=True)
+        sid = "s_stray0001"
+        for f in (pdir / f"{sid}.jsonl", pdir / f"{sid}.title",
+                  pdir / "archive" / f"{sid}.jsonl", pdir / "archive" / f"{sid}.title"):
+            f.unlink(missing_ok=True)
+        (pdir / f"{sid}.jsonl").write_text(json.dumps({
+            "event": "session_start", "seq": 1, "session_id": sid,
+            "workspace": str(aws), "mode": "AUTO", "model": "local-stub"}) + "\n")
+        (pdir / f"{sid}.title").write_text("残留轨迹")
+        jar = ROOT / "target" / "code-agent-1.0.0.jar"
+        java = os.environ.get("JAVA_HOME", "")
+        exe = str(Path(java) / "bin" / "java") if java else "java"
+        log = open(ROOT / "target" / "verify-stray.log", "w")
+        proc = subprocess.Popen([
+            exe, "-jar", str(jar),
+            f"--server.port={STRAY}",
+            f"--codeagent.home={STRAY_HOME}",
+            f"--codeagent.workspace={aws}",
+            "--codeagent.model=local-stub",
+        ], stdout=log, stderr=log)
+        try:
+            if not wait_health(STRAY, 90):
+                return False, "stray 实例启动失败"
+            _, lst = req(STRAY, "GET", "/sessions")
+            in_arch = any(s["session_id"] == sid for s in lst["archived"])
+            not_top = not (pdir / f"{sid}.jsonl").exists()
+            arch_file = (pdir / "archive" / f"{sid}.jsonl").exists()
+            st, _ = req(STRAY, "POST", f"/sessions/{sid}/reload")
+            back = (pdir / f"{sid}.jsonl").exists()
+            ok = in_arch and not_top and arch_file and st == 200 and back
+            return ok, (f"启动自动归档={in_arch} 顶层已移走={not_top} 归档文件={arch_file} "
+                        f"归档态reload={st} 回迁={back}")
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            log.close()
+
+    check("无历史区：启动残留轨迹自动归档且可就地加载", stray_boot_archive)
+
+    def cancel_running_tail():
+        # 删除运行中会话：归档移动与循环线程收尾 result 追写须串行，尾部落归档轨迹且不重建顶层残留
+        aws = AUX_HOME / "workspace"
+        sid = new_session(port=AUX, workspace=aws, mode="AUTO")
+        st, _ = req(AUX, "POST", f"/sessions/{sid}/message",
+                    {"text": script(("Bash", {"command": "sleep 3 && echo cancel-tail"}))})
+        deadline = time.time() + 15
+        running = False
+        while time.time() < deadline:
+            _, snap = req(AUX, "GET", f"/sessions/{sid}")
+            if snap.get("state") == "RUNNING":
+                running = True
+                break
+            time.sleep(0.2)
+        st_del, rdel = req(AUX, "DELETE", f"/sessions/{sid}")
+        pdir = proj_dir(AUX_HOME, aws)
+        top = pdir / f"{sid}.jsonl"
+        arch = pdir / "archive" / f"{sid}.jsonl"
+        # 前台 Bash 不被 cancel 强杀（仅后台任务在册），sleep 跑完后收尾 result 才落盘：轮询等终态
+        deadline = time.time() + 20
+        has_result = False
+        top_ever = False
+        ev = []
+        while time.time() < deadline:
+            if top.exists():
+                top_ever = True
+            if arch.exists():
+                ev = []
+                for line in arch.read_text(errors="replace").splitlines():
+                    if line.strip():
+                        try:
+                            ev.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            pass
+                if any(e.get("event") == "result" for e in ev):
+                    has_result = True
+                    break
+            time.sleep(0.3)
+        ok = (st == 200 and running and st_del == 200 and rdel.get("archived") is True
+              and arch.exists() and not top_ever and not top.exists() and has_result)
+        return ok, (f"提交={st} 删除前RUNNING={running} DELETE={st_del}/archived={rdel.get('archived')} "
+                    f"归档轨迹存在={arch.exists()} 顶层无残留={not top_ever and not top.exists()} 收尾result落归档={has_result}")
+
+    check("删除运行中会话：收尾 result 追写归档轨迹且顶层无残留", cancel_running_tail)
 
     def files_browse():
         d = ws / "verify-tree-fixture"

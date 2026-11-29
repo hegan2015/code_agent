@@ -170,9 +170,9 @@ public class ApiController {
 
     @DeleteMapping("/sessions/{id}")
     public Map<String, Object> cancel(@PathVariable String id) {
-        sessions.cancel(id);
+        boolean archived = sessions.cancel(id);
         hub.detach(id);
-        return Map.of("session_id", id, "cancelled", true);
+        return Map.of("session_id", id, "cancelled", true, "archived", archived);
     }
 
     /** 归档：轨迹移入 sessions/archive/。仍在册的会话须先 DELETE 结束，避免运行中轨迹被移走。 */

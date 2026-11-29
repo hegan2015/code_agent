@@ -35,6 +35,39 @@ public class SessionStore {
     public SessionStore(AppProps props) {
         this.props = props;
         migrateLegacy();
+        archiveStray();
+    }
+
+    /** 无历史区：启动时把各项目顶层残留轨迹（上轮在册/崩溃残留）全部归档；顶层只留在册活跃会话。 */
+    private synchronized void archiveStray() {
+        Path pRoot = dir().resolve("p");
+        if (!Files.isDirectory(pRoot)) {
+            return;
+        }
+        try (var st = Files.list(pRoot)) {
+            for (Path base : st.toList()) {
+                if (!Files.isDirectory(base)) {
+                    continue;
+                }
+                try (var fs = Files.list(base)) {
+                    for (Path f : fs.toList()) {
+                        String n = f.getFileName().toString();
+                        if (!n.endsWith(".jsonl")) {
+                            continue;
+                        }
+                        try {
+                            archive(n.substring(0, n.length() - 6));
+                        } catch (Exception ignored) {
+                            // 单条残留归档失败不阻断启动
+                        }
+                    }
+                } catch (Exception ignored) {
+                    // 单项目列举失败不阻断启动
+                }
+            }
+        } catch (Exception ignored) {
+            // p/ 列举失败不阻断启动
+        }
     }
 
     public Path dir() {
@@ -194,51 +227,56 @@ public class SessionStore {
     /** 归档：轨迹与标题侧车整体移入本项目 archive/。只接受不在册的会话（调用方校验）。 */
     public synchronized void archive(String sessionId) {
         checkId(sessionId);
-        if (isArchived(sessionId)) {
-            throw new IllegalStateException("会话已归档：" + sessionId);
-        }
-        Path src = file(sessionId);
-        if (!Files.exists(src)) {
-            throw new IllegalArgumentException("会话轨迹不存在，无法归档：" + sessionId);
-        }
-        Path base = baseOf(sessionId);
-        try {
-            move(src, base.resolve("archive").resolve(sessionId + ".jsonl"));
-            Path t = titleFile(sessionId);
-            if (Files.exists(t)) {
-                move(t, base.resolve("archive").resolve(sessionId + ".title"));
+        // 与 write() 共用每会话锁：移动与追写串行化，避免收尾写入重建顶层文件
+        synchronized (writeLocks.computeIfAbsent(sessionId, k -> new Object())) {
+            if (isArchived(sessionId)) {
+                throw new IllegalStateException("会话已归档：" + sessionId);
             }
-            Path meta = base.resolve(sessionId + ".meta.json");
-            if (Files.exists(meta)) {
-                move(meta, base.resolve("archive").resolve(sessionId + ".meta.json"));
+            Path src = file(sessionId);
+            if (!Files.exists(src)) {
+                throw new IllegalArgumentException("会话轨迹不存在，无法归档：" + sessionId);
             }
-        } catch (Exception e) {
-            throw new IllegalStateException("归档失败：" + e.getMessage(), e);
+            Path base = baseOf(sessionId);
+            try {
+                move(src, base.resolve("archive").resolve(sessionId + ".jsonl"));
+                Path t = titleFile(sessionId);
+                if (Files.exists(t)) {
+                    move(t, base.resolve("archive").resolve(sessionId + ".title"));
+                }
+                Path meta = base.resolve(sessionId + ".meta.json");
+                if (Files.exists(meta)) {
+                    move(meta, base.resolve("archive").resolve(sessionId + ".meta.json"));
+                }
+            } catch (Exception e) {
+                throw new IllegalStateException("归档失败：" + e.getMessage(), e);
+            }
         }
     }
 
     public synchronized void unarchive(String sessionId) {
         checkId(sessionId);
-        Path base = baseOf(sessionId);
-        Path src = base.resolve("archive").resolve(sessionId + ".jsonl");
-        if (!Files.exists(src)) {
-            throw new IllegalArgumentException("归档轨迹不存在：" + sessionId);
-        }
-        if (Files.exists(base.resolve(sessionId + ".jsonl"))) {
-            throw new IllegalStateException("活跃目录已存在同名会话：" + sessionId);
-        }
-        try {
-            move(src, base.resolve(sessionId + ".jsonl"));
-            Path t = base.resolve("archive").resolve(sessionId + ".title");
-            if (Files.exists(t)) {
-                move(t, base.resolve(sessionId + ".title"));
+        synchronized (writeLocks.computeIfAbsent(sessionId, k -> new Object())) {
+            Path base = baseOf(sessionId);
+            Path src = base.resolve("archive").resolve(sessionId + ".jsonl");
+            if (!Files.exists(src)) {
+                throw new IllegalArgumentException("归档轨迹不存在：" + sessionId);
             }
-            Path meta = base.resolve("archive").resolve(sessionId + ".meta.json");
-            if (Files.exists(meta)) {
-                move(meta, base.resolve(sessionId + ".meta.json"));
+            if (Files.exists(base.resolve(sessionId + ".jsonl"))) {
+                throw new IllegalStateException("活跃目录已存在同名会话：" + sessionId);
             }
-        } catch (Exception e) {
-            throw new IllegalStateException("恢复归档失败：" + e.getMessage(), e);
+            try {
+                move(src, base.resolve(sessionId + ".jsonl"));
+                Path t = base.resolve("archive").resolve(sessionId + ".title");
+                if (Files.exists(t)) {
+                    move(t, base.resolve(sessionId + ".title"));
+                }
+                Path meta = base.resolve("archive").resolve(sessionId + ".meta.json");
+                if (Files.exists(meta)) {
+                    move(meta, base.resolve(sessionId + ".meta.json"));
+                }
+            } catch (Exception e) {
+                throw new IllegalStateException("恢复归档失败：" + e.getMessage(), e);
+            }
         }
     }
 
@@ -323,6 +361,15 @@ public class SessionStore {
                 locations.put(session.id, base);
                 Files.createDirectories(base);
                 Path f = base.resolve(session.id + ".jsonl");
+                if (!Files.exists(f)) {
+                    Path archived = base.resolve("archive").resolve(session.id + ".jsonl");
+                    if (Files.exists(archived)) {
+                        // 删除=归档后循环线程的收尾 result 仍要落盘：追写归档轨迹，不重建顶层残留
+                        f = archived;
+                    } else if (session.cancelled.get()) {
+                        return; // 轨迹已被永久删除，不复活
+                    }
+                }
                 if (Files.exists(f) && Files.size(f) > props.getSessionFileMaxBytes()) {
                     session.extra.put("store_oversize", true);
                 }

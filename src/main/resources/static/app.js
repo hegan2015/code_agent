@@ -633,10 +633,8 @@ function renderSessionList() {
   const match = (s) => !q || [s.title, s.session_id, s.model, s.mode].join(' ').toLowerCase().includes(q);
   const meta = (s) => s.meta || {};
   const live = S.sessData.live.filter(match);
-  const persisted = S.sessData.persisted.filter(match);
   const archived = S.sessData.archived.filter(match);
   const all = live.map((s) => [s, 'live'])
-    .concat(persisted.map((s) => [s, 'persisted']))
     .concat(archived.map((s) => [s, 'archived']));
 
   const needs = live.filter((s) => s.pending_approvals > 0);
@@ -660,15 +658,10 @@ function renderSessionList() {
   });
   const rest = all.filter(([s]) => !meta(s).pinned && !meta(s).group);
   const restLive = rest.filter(([, k]) => k === 'live');
-  const restPersisted = rest.filter(([, k]) => k === 'persisted');
   const restArchived = rest.filter(([, k]) => k === 'archived');
   if (restLive.length) {
     list.appendChild(el('div', 'sess-group', '进行中 · ' + restLive.length));
     restLive.forEach(([s]) => list.appendChild(sessionItem(s, 'live')));
-  }
-  if (restPersisted.length) {
-    list.appendChild(el('div', 'sess-group', '历史轨迹'));
-    restPersisted.slice(0, 80).forEach(([s]) => list.appendChild(sessionItem(s, 'persisted')));
   }
   if (restArchived.length) {
     list.appendChild(el('div', 'sess-group', '已归档 · ' + restArchived.length));
@@ -703,7 +696,7 @@ function sessionItem(s, kind) {
 
   const acts = el('div', 'sess-acts');
   const running = isLive && (s.state === 'RUNNING' || s.state === 'AWAITING_APPROVAL');
-  const stateText = isLive ? s.state : (kind === 'archived' ? '已归档' : '历史');
+  const stateText = isLive ? s.state : '已归档';
   const state = el('span', 'sess-state' + (running ? ' running' : isLive ? ' live' : ''), stateText);
   acts.appendChild(state);
   if (isLive && s.pending_approvals > 0) {
@@ -720,6 +713,7 @@ function sessionItem(s, kind) {
     ren.onclick = (ev) => { ev.stopPropagation(); beginRename(b, title, id); };
     acts.appendChild(ren);
     const del = el('button', 'ghost mini danger', '删除');
+    del.title = '结束会话并移入归档（可从已归档恢复）';
     del.onclick = async (ev) => {
       ev.stopPropagation();
       try {
@@ -729,26 +723,8 @@ function sessionItem(s, kind) {
       } catch (e) { row('error', '删除失败', e.message); }
     };
     acts.appendChild(del);
-  } else if (kind === 'persisted') {
-    const arc = el('button', 'ghost mini', '归档');
-    arc.onclick = async (ev) => {
-      ev.stopPropagation();
-      try {
-        await api('/sessions/' + id + '/archive', { method: 'POST' });
-        loadSessions();
-      } catch (e) { row('error', '归档失败', e.message); }
-    };
-    acts.appendChild(arc);
   } else {
-    const un = el('button', 'ghost mini', '恢复');
-    un.onclick = async (ev) => {
-      ev.stopPropagation();
-      try {
-        await api('/sessions/' + id + '/unarchive', { method: 'POST' });
-        loadSessions();
-      } catch (e) { row('error', '恢复归档失败', e.message); }
-    };
-    acts.appendChild(un);
+    // 无历史区：「加载」即恢复（reload 自动 unarchive 并打开），不再提供只移文件不激活的「恢复」
     const del = el('button', 'ghost mini danger', '删除');
     del.onclick = async (ev) => {
       ev.stopPropagation();
@@ -1633,9 +1609,9 @@ document.querySelectorAll('.starter').forEach((b) => {
   try {
     const list = await api('/sessions');
     const ts = (s) => s.created_at ? Number(s.created_at) : (Date.parse(s.modified) || 0);
-    // 默认只进用户会话：子代理 task_*、团队成员 team_* 不作为首页入口
+    // 默认只进用户会话：子代理 task_*、团队成员 team_* 不作为首页入口；无历史区，候选=live+归档
     const all = (list.live || []).filter((s) => !s.parent_id && !s.team_id).map((s) => Object.assign({ live: true }, s))
-      .concat((list.persisted || []).filter((s) => String(s.session_id).startsWith('s_')).map((s) => Object.assign({ live: false }, s)));
+      .concat((list.archived || []).filter((s) => String(s.session_id).startsWith('s_')).map((s) => Object.assign({ live: false }, s)));
     all.sort((a, b) => ts(b) - ts(a));
     const latest = all[0];
     if (latest) {
