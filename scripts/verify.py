@@ -707,6 +707,33 @@ def cap3_loop(ws):
 
     check("连续 3 轮工具全失败触发熔断", breaker)
 
+    def round_limit_settings():
+        sid = new_session(workspace=ws, mode="AUTO")
+        st, cfg = req(MAIN, "GET", f"/sessions/{sid}/settings")
+        defaults = (st == 200 and cfg.get("max_rounds") == 100
+                    and cfg.get("max_rounds_default") == 100
+                    and cfg.get("max_rounds_overridden") is False)
+        st, changed = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": 150})
+        updated = st == 200 and changed.get("max_rounds") == 150 and changed.get("max_rounds_overridden") is True
+        low, _ = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": 19})
+        high, _ = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": 201})
+        st, reset = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": None})
+        reset_ok = st == 200 and reset.get("max_rounds") == 100 and reset.get("max_rounds_overridden") is False
+
+        aux_sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        st, aux_cfg = req(AUX, "POST", f"/sessions/{aux_sid}/settings", {"max_rounds": 20})
+        ev = turn(AUX, aux_sid, script(*[("Bash", {"command": f"echo setting{i}"}) for i in range(8)]), home=AUX_HOME)
+        res = one(ev, "result")
+        effective = (st == 200 and aux_cfg.get("max_rounds") == 20
+                     and res.get("stop_reason") == "completed"
+                     and len(ev_of(ev, "tool_call")) == 8)
+        ok = defaults and updated and low == 400 and high == 400 and reset_ok and effective
+        return ok, (f"默认={cfg.get('max_rounds')}/覆盖={changed.get('max_rounds')}/"
+                    f"边界19={low},201={high}/重置={reset.get('max_rounds')}/"
+                    f"会话覆盖20轮后8步stop={res.get('stop_reason')}")
+
+    check("默认100轮 + 会话20~200轮设置与重置", round_limit_settings)
+
     def max_rounds():
         sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
         steps = [("Bash", {"command": f"echo step{i}"}) for i in range(8)]
@@ -715,6 +742,7 @@ def cap3_loop(ws):
         calls = ev_of(ev, "tool_call")
         errs = [e.get("code") for e in ev_of(ev, "error")]
         warned = sum(e.get("code") == "E_LOOP_WARN" for e in ev_of(ev, "error"))
+        warned_at_70 = any("2/4" in str(e.get("message", "")) for e in ev_of(ev, "error") if e.get("code") == "E_LOOP_WARN")
         round_warn = any(e.get("round_warning") is True for e in ev_of(ev, "budget"))
         _, before = req(AUX, "GET", f"/sessions/{sid}")
         ev2 = turn(AUX, sid, script(("Bash", {"command": "echo resumed"})), home=AUX_HOME)
@@ -727,12 +755,12 @@ def cap3_loop(ws):
                      and after.get("tools_withdrawn") is False
                      and after.get("rounds", 0) > before.get("rounds", 0))
         ok = (res.get("stop_reason") == "max_rounds" and len(calls) <= 4
-              and warned == 1 and round_warn and continued)
+              and warned == 1 and warned_at_70 and round_warn and continued)
         return ok, (f"stop_reason={res.get('stop_reason')}，max-rounds=4 时工具调用 {len(calls)} 次（末轮摘工具）；"
-                    f"80%预警={warned} 次/预算条标黄={round_warn}；原会话续跑={res2.get('stop_reason')}/"
+                    f"70%预警={warned} 次/预警点2轮={warned_at_70}/预算条标黄={round_warn}；原会话续跑={res2.get('stop_reason')}/"
                     f"工具调用={len(calls2)}/工具已恢复={after.get('tools_withdrawn') is False}")
 
-    check("80%预警 + 轮次耗尽末轮无工具并文本收敛", max_rounds)
+    check("70%预警 + 轮次耗尽末轮无工具并文本收敛", max_rounds)
 
     def multi_step():
         sid = new_session(workspace=ws, mode="AUTO")
@@ -795,6 +823,9 @@ def prepare_mcp():
                          "env": {"VERIFY_MCP_COUNT": "24"}},
         "verify-http": {"url": f"http://127.0.0.1:{MCP_PORT}/mcp", "transport": "streamable-http"},
     }
+    permissions = cfg.setdefault("permissions", {})
+    permissions["deny"] = [rule for rule in permissions.get("deny", [])
+                           if rule != "mcp__verify-stdio__*"]
     f.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
 
 

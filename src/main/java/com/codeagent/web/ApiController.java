@@ -286,6 +286,10 @@ public class ApiController {
         m.put("approval_timeout_ms", s.approvalTimeoutMs != null ? s.approvalTimeoutMs : props.getApprovalTimeoutMs());
         m.put("approval_timeout_default_ms", props.getApprovalTimeoutMs());
         m.put("approval_timeout_overridden", s.approvalTimeoutMs != null);
+        Object maxRounds = s.extra.get("max_rounds");
+        m.put("max_rounds", maxRounds instanceof Number n ? n.intValue() : props.getMaxRounds());
+        m.put("max_rounds_default", props.getMaxRounds());
+        m.put("max_rounds_overridden", maxRounds != null);
         m.put("soft_cost", s.softCost);
         m.put("hard_cost", s.hardCost);
         m.put("allow_rules", new ArrayList<>(s.allowRules));
@@ -308,6 +312,18 @@ public class ApiController {
                     throw new IllegalArgumentException("审批超时需在 1000~3600000ms 之间");
                 }
                 s.approvalTimeoutMs = ms;
+            }
+        }
+        if (body.containsKey("max_rounds")) {
+            Object v = body.get("max_rounds");
+            if (v == null) {
+                s.extra.remove("max_rounds");
+            } else {
+                int rounds = Integer.parseInt(String.valueOf(v));
+                if (rounds < 20 || rounds > 200) {
+                    throw new IllegalArgumentException("轮次上限需在 20~200 之间");
+                }
+                s.extra.put("max_rounds", rounds);
             }
         }
         if (body.containsKey("soft_cost")) {

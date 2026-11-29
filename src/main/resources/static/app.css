@@ -575,10 +575,21 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   .event-head .event-meta { flex-basis: 100%; order: 3; font-size: 10px; }
   .event-meta + .event-meta::before { display: none; }
   .event-stat { flex: 1 1 90px; }
+  .agent-step-head { flex-wrap: wrap; gap: 7px; }
+  .agent-step-label { flex-basis: calc(100% - 30px); order: 3; }
+  .agent-step-stats { margin-left: auto; }
+  .agent-step-head > .badge { margin-left: 0; }
+  .agent-step-body { padding: 9px; }
+  .change-top { grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
+  .change-tool { display: none; }
+  .change-file-stat { grid-column: 2; }
+  .compare-btn { grid-column: 3; grid-row: 1; }
+  .change-top > .badge { grid-column: 1 / -1; justify-self: start; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; scroll-behavior: auto !important; }
+  .agent-step-head::before { transition: none !important; }
   .cursor { animation: none; }
   .event-progress span { animation: none; width: 100%; opacity: .55; }
 }
@@ -669,6 +680,40 @@ details.card > summary.head:hover { background: var(--panel2); }
 .cardbody pre.args { margin-top: 0; }
 .cardbody pre.result { border-left: 2px solid var(--line2); }
 .copyres { margin-left: auto; }
+
+/* ── Agent 轮次步骤 ───────────────────────────────── */
+.agent-step { --step-color: var(--accent); min-width: 0; }
+.agent-step[data-status="ok"] { --step-color: var(--ok); }
+.agent-step[data-status="fail"] { --step-color: var(--err); }
+.agent-step[open] { border-left: 3px solid var(--step-color); }
+.agent-step:not([open]) { border-left: 3px solid color-mix(in srgb, var(--step-color) 45%, var(--line)); }
+.agent-step-head {
+  list-style: none; cursor: pointer; min-width: 0; padding: 9px 12px;
+  display: flex; align-items: center; gap: 9px; color: var(--dim); font-size: 11px;
+}
+.agent-step-head::-webkit-details-marker { display: none; }
+.agent-step-head::before {
+  content: "▸"; flex: none; color: var(--step-color); font-size: 10px;
+  transition: transform .12s ease;
+}
+.agent-step[open] > .agent-step-head::before { transform: rotate(90deg); }
+.agent-step-head:hover { background: var(--panel2); }
+.agent-step-head:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: var(--r-md); }
+.agent-step-title { flex: none; color: var(--fg); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.agent-step-label {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); overflow-wrap: anywhere;
+}
+.agent-step-stats { display: flex; gap: 7px; flex: none; font-size: 11px; }
+.agent-step-head > .badge { flex: none; margin-left: 2px; color: var(--step-color); border-color: color-mix(in srgb, var(--step-color) 45%, var(--line)); }
+.agent-step-head > .badge.ok, .agent-step-head > .badge.fail { color: var(--step-color); }
+.agent-step-body {
+  min-width: 0; display: flex; flex-direction: column; gap: 9px;
+  padding: 10px 12px 12px; border-top: 1px solid var(--line);
+}
+.agent-step-body > .card { min-width: 0; box-shadow: none; }
+.agent-step-body > .row { margin: 0; }
+.agent-step-body > .filechanges { background: color-mix(in srgb, var(--bg2) 55%, var(--panel)); }
 
 /* ── 思考块 ─────────────────────────────────────── */
 details.think {

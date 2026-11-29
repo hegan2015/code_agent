@@ -14,6 +14,8 @@ const S = {
   changes: {},
   fileGroup: null,
   fileGroupRound: null,
+  steps: {},
+  activeStep: null,
   approvals: {},
   pendingApprovals: new Set(),
   think: null,
@@ -56,14 +58,92 @@ function push(node) {
 }
 function scrollStick() { if (atBottom()) stream.scrollTop = stream.scrollHeight; }
 
+function resetStepTracking() {
+  S.steps = {};
+  S.activeStep = null;
+  S.fileGroup = null;
+  S.fileGroupRound = null;
+}
+function closeCompletedSteps(except = null) {
+  Object.values(S.steps).forEach((step) => {
+    if (step !== except && step.dataset.status !== 'running') step.open = false;
+  });
+}
+function updateAgentStep(step) {
+  const group = step._body.querySelector('.filechanges');
+  const running = step._body.querySelector('.card.running:not(.filechanges):not(.event-card), .change-item.running');
+  const failures = step._body.querySelectorAll('.card.fail:not(.filechanges):not(.event-card), .change-item.fail').length;
+  const successes = step._body.querySelectorAll('.card.ok:not(.filechanges):not(.event-card)').length
+    + (group && group._badge.classList.contains('ok') ? group._netCount : 0);
+  step.dataset.status = running ? 'running' : failures ? 'fail' : 'ok';
+  if (group) {
+    step._label.textContent = group._count.textContent;
+    step._label.title = group._count.textContent;
+    step._add.textContent = group._add.textContent;
+    step._del.textContent = group._del.textContent;
+    step._stats.classList.remove('hidden');
+  } else {
+    step._label.textContent = step._toolCount > 1 ? step._toolCount + ' 个工具调用' : step._labelText;
+    step._label.title = step._label.textContent;
+    step._stats.classList.add('hidden');
+  }
+  step._badge.textContent = running ? '运行中' : failures ? failures + ' 失败' : successes ? successes + ' 成功' : '已完成';
+  step._badge.className = 'badge ' + (running ? '' : failures ? 'fail' : 'ok');
+}
+function ensureAgentStep(round, label) {
+  const number = Math.max(1, Number(round) || 1);
+  if (S.activeStep && S.activeStep._round === number) {
+    S.activeStep._labelText = label;
+    S.activeStep.open = true;
+    updateAgentStep(S.activeStep);
+    return S.activeStep;
+  }
+  closeCompletedSteps();
+  const step = el('details', 'card agent-step');
+  step.open = true;
+  step._round = number;
+  step._toolCount = 0;
+  step._labelText = label;
+  const head = el('summary', 'agent-step-head');
+  head.appendChild(el('span', 'agent-step-title', '步骤 ' + number));
+  const labelEl = el('span', 'agent-step-label', label);
+  head.appendChild(labelEl);
+  const stats = el('span', 'agent-step-stats hidden');
+  stats.appendChild(el('span', 'change-stat add', '+0'));
+  stats.appendChild(el('span', 'change-stat del', '−0'));
+  head.appendChild(stats);
+  head.appendChild(el('span', 'badge', '运行中'));
+  const body = el('div', 'agent-step-body');
+  step.append(head, body);
+  step._label = labelEl;
+  step._stats = stats;
+  step._add = stats.querySelector('.add');
+  step._del = stats.querySelector('.del');
+  step._badge = head.querySelector('.badge');
+  step._body = body;
+  step._step = head.querySelector('.agent-step-title');
+  push(step);
+  S.steps[number] = step;
+  S.activeStep = step;
+  updateAgentStep(step);
+  return step;
+}
+function appendToStep(step, node) {
+  step._body.appendChild(node);
+  updateAgentStep(step);
+  scrollStick();
+  return node;
+}
+
 /* ── 消息行 ───────────────────────────────────────── */
-function row(kind, who, text) {
+function row(kind, who, text, target = null) {
   const r = el('div', 'row ' + kind);
   r.appendChild(el('div', 'who', who));
   const b = el('div', 'body', text === undefined ? '' : text);
   r.appendChild(b);
   if (kind === 'user' || kind === 'assistant') addMsgActs(r, b, kind);
-  push(r);
+  if (target) target.appendChild(r);
+  else push(r);
   return b;
 }
 function mdBody(b, text) { b.innerHTML = MD.render(text); MD.bindCopy(b); }
@@ -95,9 +175,11 @@ function argSummary(name, args) {
 const FILE_TOOLS = new Set(['WriteFile', 'EditFile']);
 function fileGroupCard(round) {
   if (S.fileGroup && S.fileGroupRound === round) return S.fileGroup;
+  const step = ensureAgentStep(round, '文件变更');
+  step._toolCount++;
   const c = el('details', 'card filechanges');
   const head = el('summary', 'head');
-  head.appendChild(el('span', 'name change-step', '步骤 ' + round));
+  head.appendChild(el('span', 'name change-step', '文件变更'));
   head.appendChild(el('span', 'change-count', '0 个文件'));
   head.appendChild(el('span', 'change-stat add', '+0'));
   head.appendChild(el('span', 'change-stat del', '−0'));
@@ -108,13 +190,13 @@ function fileGroupCard(round) {
   body.appendChild(list);
   c.appendChild(body);
   c._round = round;
-  c._step = head.querySelector('.change-step');
+  c._step = step;
   c._list = list;
   c._badge = head.querySelector('.badge');
   c._count = head.querySelector('.change-count');
   c._add = head.querySelector('.change-stat.add');
   c._del = head.querySelector('.change-stat.del');
-  push(c);
+  appendToStep(step, c);
   S.fileGroup = c; S.fileGroupRound = round;
   return c;
 }
@@ -142,12 +224,20 @@ function updateFileGroup(group) {
   group._del.textContent = '−' + removed;
   group._badge.textContent = running ? '运行中' : (fail ? fail + ' 失败' : netChanges.size + ' 成功');
   group._badge.className = 'badge ' + (fail ? 'fail' : running ? '' : 'ok');
+  group._netCount = netChanges.size;
+  group._added = added;
+  group._removed = removed;
+  updateAgentStep(group._step);
 }
 function finalizeFileGroups(turnRounds) {
-  const total = Math.max(1, Number(turnRounds) || 1);
-  stream.querySelectorAll('.filechanges').forEach((group) => {
-    group._step.textContent = '步骤 ' + group._round + '/' + total;
+  const rounds = Object.keys(S.steps).map(Number).filter(Boolean);
+  const total = Math.max(1, Number(turnRounds) || 1, ...rounds);
+  Object.values(S.steps).forEach((step) => {
+    step._step.textContent = '步骤 ' + step._round + '/' + total;
+    updateAgentStep(step);
+    step.open = false;
   });
+  S.activeStep = null;
 }
 function fileToolCard(p) {
   const group = fileGroupCard(p.round);
@@ -216,8 +306,11 @@ function updateFileToolResult(item, p) {
 }
 function toolCard(p) {
   if (FILE_TOOLS.has(p.name)) return fileToolCard(p);
+  const step = ensureAgentStep(p.round, p.name + (argSummary(p.name, p.args) ? ' · ' + argSummary(p.name, p.args) : ''));
+  step._toolCount++;
   const c = el('details', 'card running');
   c.open = true;
+  c._step = step;
   const head = el('summary', 'head');
   head.appendChild(el('span', 'name', p.name));
   const sum = argSummary(p.name, p.args);
@@ -246,11 +339,11 @@ function toolCard(p) {
   }
   bodyWrap.appendChild(el('pre', 'args', JSON.stringify(p.args, null, 2)));
   c.appendChild(bodyWrap);
-  push(c);
+  appendToStep(step, c);
   S.cards[p.tool_use_id] = c;
   return c;
 }
-function eventCard(kind, tone, title, glyph, badge) {
+function eventCard(kind, tone, title, glyph, badge, target = null) {
   const c = el('div', 'card event-card event-' + kind + ' tone-' + tone);
   const head = el('div', 'event-head');
   const mark = el('span', 'event-glyph', glyph);
@@ -261,7 +354,8 @@ function eventCard(kind, tone, title, glyph, badge) {
   c.appendChild(head);
   const body = el('div', 'event-body');
   c.appendChild(body);
-  push(c);
+  if (target) appendToStep(target, c);
+  else push(c);
   return { card: c, head, body, badge: badgeEl };
 }
 function eventMeta(head, text) {
@@ -544,10 +638,12 @@ function handle(name, p) {
     case 'phase': paintState(p.state); break;
     case 'user_message':
       hideWelcome();
+      if (!p.queued) resetStepTracking();
       row('user', p.queued ? (p.steered ? '你（插话·已入队）' : '你（已入队）') : '你', p.text);
       break;
     case 'token': {
       hideWelcome();
+      closeCompletedSteps();
       const mid = p.message_id || 'a';
       if (!S.live[mid]) {
         const r = el('div', 'row assistant');
@@ -564,6 +660,7 @@ function handle(name, p) {
       break;
     }
     case 'thinking': {
+      closeCompletedSteps();
       if (!S.think) {
         const d = el('details', 'think');
         d.open = true;
@@ -580,6 +677,7 @@ function handle(name, p) {
       break;
     }
     case 'message':
+      if (p.role === 'assistant') closeCompletedSteps();
       if (p.role === 'assistant' && p.message_id && S.live[p.message_id]) {
         const live = S.live[p.message_id];
         if (live.raf) cancelAnimationFrame(live.raf);
@@ -641,11 +739,12 @@ function handle(name, p) {
         }); };
         c.querySelector('.head').appendChild(copy);
         c.open = false;
+        updateAgentStep(c._step);
         delete S.cards[p.tool_use_id];
       } else {
         row(p.ok ? 'system' : 'error', '工具结果', p.text || '');
       }
-      (p.warnings || []).forEach((w) => row('warn', 'Hook 告警', w));
+      (p.warnings || []).forEach((w) => row('warn', 'Hook 告警', w, S.activeStep && S.activeStep._body));
       break;
     }
     case 'permission_ask':
@@ -655,7 +754,7 @@ function handle(name, p) {
       removeApproval(p.request_id);
       S.pendingApprovals.delete(p.request_id);
       const allowed = p.decision === 'allow';
-      const ev = eventCard('permission', allowed ? 'ok' : 'warn', '权限判定', allowed ? '✓' : '×', allowed ? '允许' : '拒绝');
+      const ev = eventCard('permission', allowed ? 'ok' : 'warn', '权限判定', allowed ? '✓' : '×', allowed ? '允许' : '拒绝', S.activeStep);
       eventMeta(ev.head, p.tool || '未知工具');
       eventMeta(ev.head, [p.by, p.scope, p.layer && '层 ' + p.layer].filter(Boolean).join(' · '));
       if (p.reason) ev.body.appendChild(el('div', 'event-message', p.reason));
@@ -668,7 +767,7 @@ function handle(name, p) {
       const title = ({ E_LOOP_WARN: '轮次预警', E_LOOP_MAX_ROUNDS: '轮次已达上限' })[p.code] || '运行错误';
       const ev = eventCard('loop', loopWarning ? 'warn' : 'error', title, loopWarning ? '!' : '×', p.code || 'ERROR');
       ev.body.appendChild(el('div', 'event-message', (p.message || '')
-        + (p.code === 'E_LOOP_MAX_ROUNDS' ? '（当前会话收尾后可继续并恢复工具）'
+        + (p.code === 'E_LOOP_MAX_ROUNDS' ? ''
           : p.recoverable === false ? '（不可恢复）' : '')));
       if (p.code === 'E_LOOP_MAX_ROUNDS') {
         const go = el('button', 'ghost mini loop-continue', '收尾中…');
@@ -923,7 +1022,8 @@ function adoptSession(s) {
 function resetStream() {
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
   S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
-  S.fileGroup = null; S.fileGroupRound = null; S.changes = {};
+  resetStepTracking();
+  S.changes = {};
   S.pendingApprovals = new Set();
   input.placeholder = '给 code-agent 发消息…';
   S.live = {}; S.cards = {}; S.think = null;
@@ -2018,6 +2118,39 @@ async function toggleGear() {
   };
   sec1.appendChild(sel);
   g.appendChild(sec1);
+
+  const secRounds = el('div', 'gear-sec');
+  secRounds.appendChild(el('div', 'gear-label', '本轮轮次上限' + (cfg.max_rounds_overridden ? '（已覆盖）' : '（默认）')));
+  const rounds = el('input', 'gear-input');
+  rounds.type = 'number'; rounds.min = '20'; rounds.max = '200'; rounds.step = '1'; rounds.value = cfg.max_rounds;
+  const roundsRow = el('div', 'gear-row');
+  roundsRow.append(el('span', 'gear-mini', '轮'), rounds, el('span', 'gear-mini', '20–200'));
+  secRounds.appendChild(roundsRow);
+  const saveRounds = el('button', 'ghost mini', '保存轮次上限');
+  saveRounds.onclick = async () => {
+    const value = Number(rounds.value);
+    if (!Number.isInteger(value) || value < 20 || value > 200) {
+      row('error', '设置失败', '轮次上限需为 20–200 的整数');
+      return;
+    }
+    try {
+      await api('/sessions/' + S.id + '/settings', { method: 'POST', body: JSON.stringify({ max_rounds: value }) });
+      row('system', '设置', '轮次上限已更新为 ' + value + '（下一轮生效，70% 预警）');
+    } catch (e) { row('error', '设置失败', e.message); }
+  };
+  const resetRounds = el('button', 'ghost mini', '恢复默认');
+  resetRounds.onclick = async () => {
+    try {
+      const r = await api('/sessions/' + S.id + '/settings', { method: 'POST', body: JSON.stringify({ max_rounds: null }) });
+      rounds.value = r.max_rounds;
+      row('system', '设置', '轮次上限已恢复默认 ' + r.max_rounds + '（下一轮生效）');
+    } catch (e) { row('error', '设置失败', e.message); }
+  };
+  const roundsActions = el('div', 'gear-row');
+  roundsActions.append(saveRounds, resetRounds);
+  secRounds.appendChild(roundsActions);
+  secRounds.appendChild(el('div', 'gear-mini', '默认 ' + cfg.max_rounds_default + ' 轮；达到 70% 提前预警，连续失败熔断与金额/时间硬闸不受影响。'));
+  g.appendChild(secRounds);
 
   // 预算闸
   const sec2 = el('div', 'gear-sec');

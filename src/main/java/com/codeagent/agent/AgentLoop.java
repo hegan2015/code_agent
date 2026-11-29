@@ -123,7 +123,7 @@ public class AgentLoop {
         List<Map<String, Object>> turnDone = new ArrayList<>();
         List<Map<String, Object>> turnFailed = new ArrayList<>();
         int maxRounds = s.extra.get("max_rounds") instanceof Number n ? n.intValue() : props.getMaxRounds();
-        int roundWarnAt = maxRounds >= 3 ? maxRounds * 4 / 5 : -1;
+        int roundWarnAt = maxRounds >= 3 ? maxRounds * 7 / 10 : -1;
         boolean roundWarned = false;
         StopReason reason = StopReason.completed;
         String finalText = "";
