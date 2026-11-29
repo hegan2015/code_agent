@@ -120,6 +120,10 @@ public class PermissionChain {
         if (tool.readOnly()) {
             return PermissionDecision.allow(50, "只读工具");
         }
+        if ("TaskStop".equals(tool.name()) && args.get("task_id") instanceof String taskId
+                && !taskId.isBlank() && s.tasks.containsKey(taskId)) {
+            return PermissionDecision.allow(50, "会话自有后台任务控制");
+        }
         if (ruleAllowed) {
             return PermissionDecision.allow(50, "命中 allow 规则且未触发高危识别");
         }

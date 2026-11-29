@@ -1169,6 +1169,32 @@ def cap8_perm(ws):
 
     check("含 $(...) 的命令触发 Ask", subshell)
 
+    def task_stop_default_allow():
+        sid = new_session(workspace=ws, mode="ASK")
+        started = turn(MAIN, sid, script(
+            ("Bash", {"command": "sleep 60", "run_in_background": True})),
+            auto_decision="allow")
+        match = re.search(r'(task_[0-9a-f]+)', " ".join(tool_texts(started)))
+        assert match, "未拿到后台 task_id：" + " ".join(tool_texts(started))[:200]
+        task_id = match.group(1)
+
+        stopped = turn(MAIN, sid, script(("TaskStop", {"task_id": task_id})))
+        own_ok = (not ev_of(stopped, "permission_ask")
+                  and len(ev_of(stopped, "tool_result")) == 1
+                  and one(stopped, "tool_result").get("ok") is True)
+
+        other_sid = new_session(workspace=ws, mode="ASK")
+        crossed = turn(MAIN, other_sid, script(("TaskStop", {"task_id": task_id})),
+                       auto_decision="deny")
+        cross_asks = ev_of(crossed, "permission_ask")
+        cross_results = [e for e in ev_of(crossed, "tool_result") if e.get("ok")]
+        cross_ok = len(cross_asks) == 1 and not cross_results
+        return own_ok and cross_ok, (f"ASK 下自有任务停止审批={len(ev_of(stopped, 'permission_ask'))} 次、"
+                                    f"成功={one(stopped, 'tool_result').get('ok')}；"
+                                    f"跨会话 task_id 仍审批={len(cross_asks)} 次")
+
+    check("TaskStop 仅默认放行当前会话自有任务", task_stop_default_allow)
+
     def default_mode():
         settings = ws / ".codeagent" / "settings.json"
         cfg = json.loads(settings.read_text()) if settings.exists() else {}
