@@ -321,7 +321,7 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 }
 .file-path:hover { color: var(--fg); text-decoration: underline dotted; text-underline-offset: 3px; filter: none; }
 .change-tool { flex: none; color: var(--dim2); font-size: 10px; }
-.change-file-stat { display: flex; gap: 7px; margin-left: auto; flex: none; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.change-file-stat { display: flex; gap: 7px; flex: none; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .change-top > .badge, .compare-btn { flex: none; }
 .change-detail { margin-top: 8px; }
 .change-detail pre.result { margin-top: 0; }
@@ -680,7 +680,7 @@ details.card > summary.head:hover { background: var(--panel2); }
 .argsum.link:hover { color: var(--accent2); }
 .cardbody { padding: 0 12px 10px; }
 .cardbody pre.args { margin-top: 0; }
-.cardbody pre.result { border-left: 2px solid var(--line2); }
+.cardbody pre.result { border-left: 2px solid var(--line2); text-align: left; }
 .copyres { margin-left: auto; }
 .tool-card { --tool-color: var(--accent); min-width: 0; }
 .tool-card.ok { --tool-color: var(--ok); }
@@ -688,7 +688,7 @@ details.card > summary.head:hover { background: var(--panel2); }
 .tool-card > summary.head { flex-wrap: nowrap; padding: 9px 12px; }
 .tool-card > summary.head::before { flex: none; color: var(--tool-color); }
 .tool-card .name { flex: none; color: var(--fg); }
-.tool-card .argsum { flex: 1; min-width: 0; max-width: none; }
+.tool-card .argsum { flex: 0 1 auto; min-width: 0; max-width: none; }
 .tool-card .tool-round { flex: none; color: var(--dim2); font-size: 10px; white-space: nowrap; }
 .tool-card .head > .badge, .tool-card .copyres { flex: none; }
 .tool-card .copyres { margin-left: 0; }
@@ -718,7 +718,7 @@ details.card > summary.head:hover { background: var(--panel2); }
   flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   overflow-wrap: anywhere;
 }
-.agent-step-stats { display: flex; gap: 7px; margin-left: auto; flex: none; font-size: 11px; }
+.agent-step-stats { display: flex; gap: 7px; flex: none; font-size: 11px; }
 .agent-step-head > .badge { flex: none; color: var(--step-color); border-color: color-mix(in srgb, var(--step-color) 45%, var(--line)); }
 .agent-step-head > .badge.ok, .agent-step-head > .badge.fail { color: var(--step-color); }
 .agent-step-body {
