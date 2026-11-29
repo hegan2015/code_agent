@@ -137,11 +137,11 @@ function ensureAgentStep(round) {
   head.appendChild(el('span', 'agent-step-title', '步骤 ' + number));
   const labelEl = el('span', 'agent-step-label', '文件变更');
   head.appendChild(labelEl);
+  head.appendChild(el('span', 'badge', '运行中'));
   const stats = el('span', 'agent-step-stats hidden');
   stats.appendChild(el('span', 'change-stat add', '+0'));
   stats.appendChild(el('span', 'change-stat del', '−0'));
   head.appendChild(stats);
-  head.appendChild(el('span', 'badge', '运行中'));
   const body = el('div', 'agent-step-body');
   const list = el('div', 'changes-list');
   body.appendChild(list);
@@ -283,10 +283,6 @@ function fileToolCard(p) {
   link.onclick = (ev) => { ev.stopPropagation(); jumpToPreview(path); };
   top.appendChild(link);
   top.appendChild(el('span', 'change-tool', p.name));
-  const stat = el('span', 'change-file-stat hidden');
-  stat.appendChild(el('span', 'add', '+0'));
-  stat.appendChild(el('span', 'del', '−0'));
-  top.appendChild(stat);
   const badge = el('span', 'badge', '运行中');
   top.appendChild(badge);
   const compare = el('button', 'ghost mini compare-btn', '对比');
@@ -294,6 +290,10 @@ function fileToolCard(p) {
   compare.title = '工具完成后可查看修改前后内容';
   compare.onclick = (ev) => { ev.stopPropagation(); openFileDiff(path, item._change); };
   top.appendChild(compare);
+  const stat = el('span', 'change-file-stat hidden');
+  stat.appendChild(el('span', 'add', '+0'));
+  stat.appendChild(el('span', 'del', '−0'));
+  top.appendChild(stat);
   item.appendChild(top);
   const detail = el('div', 'change-detail hidden');
   item.appendChild(detail);
@@ -1409,8 +1409,10 @@ async function refreshMonitor() {
     const sub = el('div', 'mon-sub', bits.join(' · '));
     r.appendChild(sub);
     const acts = el('div', 'mon-acts');
-    const view = el('button', 'ghost mini', '查看');
-    view.onclick = () => switchLive(s.session_id);
+    const current = s.session_id === S.id;
+    const view = el('button', 'ghost mini', current ? '当前' : '查看');
+    view.disabled = current;
+    if (!current) view.onclick = () => switchLive(s.session_id);
     acts.appendChild(view);
     if (running) {
       const stop = el('button', 'ghost mini danger', '中断');
