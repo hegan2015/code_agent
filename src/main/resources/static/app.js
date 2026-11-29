@@ -12,10 +12,13 @@ const S = {
   live: {},
   cards: {},
   changes: {},
-  fileGroup: null,
-  fileGroupRound: null,
   steps: {},
   activeStep: null,
+  activeRound: null,
+  turnTotal: null,
+  turnFinished: false,
+  hasTools: false,
+  turnTools: new Set(),
   approvals: {},
   pendingApprovals: new Set(),
   think: null,
@@ -61,52 +64,78 @@ function scrollStick() { if (atBottom()) stream.scrollTop = stream.scrollHeight;
 function resetStepTracking() {
   S.steps = {};
   S.activeStep = null;
-  S.fileGroup = null;
-  S.fileGroupRound = null;
+  S.activeRound = null;
+  S.turnTotal = null;
+  S.turnFinished = false;
+  S.hasTools = false;
+  S.turnTools = new Set();
+  $('turnSummary').classList.add('hidden');
+  $('turnSummaryPopover').classList.add('hidden');
+  $('turnSummaryToggle').setAttribute('aria-expanded', 'false');
 }
-function closeCompletedSteps(except = null) {
+function closeCompletedSteps() {
   Object.values(S.steps).forEach((step) => {
-    if (step !== except && step.dataset.status !== 'running') step.open = false;
+    if (step.dataset.status !== 'running') step.open = false;
   });
+  document.querySelectorAll('#stream > .tool-card:not(.running)').forEach((card) => { card.open = false; });
+}
+function summarizeFileChanges(items) {
+  const successful = items.filter((item) => item.classList.contains('ok'));
+  const failed = items.filter((item) => item.classList.contains('fail')).length;
+  const running = items.length - successful.length - failed;
+  const netChanges = new Map();
+  successful.forEach((item) => {
+    const change = item._change;
+    if (!change) return;
+    const previous = netChanges.get(item._path);
+    if (previous) previous.after = change.after;
+    else netChanges.set(item._path, { path: item._path, before: change.before, after: change.after });
+  });
+  let added = 0, removed = 0;
+  const files = [...netChanges.values()].map((change) => {
+    const stat = changeStats(change.before, change.after);
+    added += stat.added;
+    removed += stat.removed;
+    return Object.assign({}, change, stat);
+  });
+  return { files, count: files.length, added, removed, failed, running };
 }
 function updateAgentStep(step) {
-  const group = step._body.querySelector('.filechanges');
-  const running = step._body.querySelector('.card.running:not(.filechanges):not(.event-card), .change-item.running');
-  const failures = step._body.querySelectorAll('.card.fail:not(.filechanges):not(.event-card), .change-item.fail').length;
-  const successes = step._body.querySelectorAll('.card.ok:not(.filechanges):not(.event-card)').length
-    + (group && group._badge.classList.contains('ok') ? group._netCount : 0);
-  step.dataset.status = running ? 'running' : failures ? 'fail' : 'ok';
-  if (group) {
-    step._label.textContent = group._count.textContent;
-    step._label.title = group._count.textContent;
-    step._add.textContent = group._add.textContent;
-    step._del.textContent = group._del.textContent;
-    step._stats.classList.remove('hidden');
-  } else {
-    step._label.textContent = step._toolCount > 1 ? step._toolCount + ' 个工具调用' : step._labelText;
-    step._label.title = step._label.textContent;
-    step._stats.classList.add('hidden');
-  }
-  step._badge.textContent = running ? '运行中' : failures ? failures + ' 失败' : successes ? successes + ' 成功' : '已完成';
-  step._badge.className = 'badge ' + (running ? '' : failures ? 'fail' : 'ok');
+  const stats = summarizeFileChanges([...step._list.querySelectorAll('.change-item')]);
+  step.dataset.status = stats.running ? 'running' : stats.failed ? 'fail' : 'ok';
+  step._label.textContent = stats.count ? stats.count + ' 个文件已修改'
+    : stats.failed ? '文件修改失败' : stats.running ? '文件变更' : '无文件变更';
+  step._label.title = step._label.textContent;
+  step._add.textContent = '+' + stats.added;
+  step._del.textContent = '−' + stats.removed;
+  step._stats.classList.remove('hidden');
+  step._badge.textContent = stats.running ? '运行中' : stats.failed ? stats.failed + ' 失败'
+    : stats.count ? stats.count + ' 成功' : '已完成';
+  step._badge.className = 'badge ' + (stats.running ? '' : stats.failed ? 'fail' : 'ok');
+  updateTurnSummary();
 }
-function ensureAgentStep(round, label) {
+function ensureAgentStep(round) {
   const number = Math.max(1, Number(round) || 1);
+  S.activeRound = number;
+  S.hasTools = true;
   if (S.activeStep && S.activeStep._round === number) {
-    S.activeStep._labelText = label;
     S.activeStep.open = true;
-    updateAgentStep(S.activeStep);
+    updateTurnSummary();
     return S.activeStep;
   }
   closeCompletedSteps();
+  if (S.steps[number]) {
+    S.activeStep = S.steps[number];
+    S.activeStep.open = true;
+    updateTurnSummary();
+    return S.activeStep;
+  }
   const step = el('details', 'card agent-step');
   step.open = true;
   step._round = number;
-  step._toolCount = 0;
-  step._labelText = label;
   const head = el('summary', 'agent-step-head');
   head.appendChild(el('span', 'agent-step-title', '步骤 ' + number));
-  const labelEl = el('span', 'agent-step-label', label);
+  const labelEl = el('span', 'agent-step-label', '文件变更');
   head.appendChild(labelEl);
   const stats = el('span', 'agent-step-stats hidden');
   stats.appendChild(el('span', 'change-stat add', '+0'));
@@ -114,6 +143,8 @@ function ensureAgentStep(round, label) {
   head.appendChild(stats);
   head.appendChild(el('span', 'badge', '运行中'));
   const body = el('div', 'agent-step-body');
+  const list = el('div', 'changes-list');
+  body.appendChild(list);
   step.append(head, body);
   step._label = labelEl;
   step._stats = stats;
@@ -121,6 +152,7 @@ function ensureAgentStep(round, label) {
   step._del = stats.querySelector('.del');
   step._badge = head.querySelector('.badge');
   step._body = body;
+  step._list = list;
   step._step = head.querySelector('.agent-step-title');
   push(step);
   S.steps[number] = step;
@@ -128,11 +160,63 @@ function ensureAgentStep(round, label) {
   updateAgentStep(step);
   return step;
 }
-function appendToStep(step, node) {
-  step._body.appendChild(node);
-  updateAgentStep(step);
-  scrollStick();
-  return node;
+function currentFileStats() {
+  const items = Object.values(S.steps).flatMap((step) => [...step._list.querySelectorAll('.change-item')]);
+  return summarizeFileChanges(items);
+}
+function renderTurnSummaryFiles(files) {
+  const list = $('turnSummaryFilesList');
+  list.textContent = '';
+  if (!files.length) {
+    list.appendChild(el('div', 'turn-summary-empty', '本轮暂无文件变更'));
+    return;
+  }
+  files.forEach((file) => {
+    const row = el('button', 'summary-file');
+    row.type = 'button';
+    const path = el('span', 'summary-file-path', file.path);
+    path.title = '跳到文件预览：' + file.path;
+    row.append(path, el('span', 'change-stat add', '+' + file.added), el('span', 'change-stat del', '−' + file.removed));
+    row.onclick = () => jumpToPreview(file.path);
+    list.appendChild(row);
+  });
+}
+function updateTurnSummary() {
+  if (!S.hasTools) return;
+  const summary = $('turnSummary');
+  const stats = currentFileStats();
+  const tools = [...S.turnTools];
+  const failures = stats.failed + tools.filter((card) => card.classList.contains('fail')).length;
+  const running = !S.turnFinished && (stats.running > 0 || tools.some((card) => card.classList.contains('running')));
+  const state = failures ? 'fail' : running || !S.turnFinished ? 'running' : 'ok';
+  const current = S.turnFinished ? S.turnTotal : Math.max(1, S.activeRound || 1);
+  summary.classList.remove('hidden');
+  summary.dataset.state = state;
+  $('turnSummaryStep').textContent = S.turnFinished ? '步骤 ' + current + '/' + S.turnTotal : '步骤 ' + current;
+  $('turnSummaryFiles').textContent = stats.count ? stats.count + ' 个文件已修改'
+    : S.turnFinished ? '本轮无文件变更' : stats.failed ? '文件修改失败' : '暂无文件变更';
+  $('turnSummaryAdd').textContent = '+' + stats.added;
+  $('turnSummaryDel').textContent = '−' + stats.removed;
+  $('turnSummaryStats').classList.toggle('hidden', stats.count === 0);
+  $('turnSummaryState').textContent = failures ? failures + ' 失败' : S.turnFinished ? '已完成' : '运行中';
+  renderTurnSummaryFiles(stats.files);
+  const steps = [...Object.values(S.steps), ...S.turnTools];
+  $('turnStepsToggle').textContent = steps.length && steps.every((step) => step.open) ? '收起全部步骤' : '展开全部步骤';
+}
+function closeTurnSummary() {
+  $('turnSummaryPopover').classList.add('hidden');
+  $('turnSummaryToggle').setAttribute('aria-expanded', 'false');
+}
+function toggleTurnSummary() {
+  const open = $('turnSummaryPopover').classList.contains('hidden');
+  $('turnSummaryPopover').classList.toggle('hidden', !open);
+  $('turnSummaryToggle').setAttribute('aria-expanded', String(open));
+}
+function toggleAllSteps() {
+  const steps = [...Object.values(S.steps), ...S.turnTools];
+  const open = steps.some((step) => !step.open);
+  steps.forEach((step) => { step.open = open; });
+  $('turnStepsToggle').textContent = open ? '收起全部步骤' : '展开全部步骤';
 }
 
 /* ── 消息行 ───────────────────────────────────────── */
@@ -173,63 +257,7 @@ function argSummary(name, args) {
   return k.length ? k[0] + '=' + String(args[k[0]]).slice(0, 60) : '';
 }
 const FILE_TOOLS = new Set(['WriteFile', 'EditFile']);
-function fileGroupCard(round) {
-  if (S.fileGroup && S.fileGroupRound === round) return S.fileGroup;
-  const step = ensureAgentStep(round, '文件变更');
-  step._toolCount++;
-  const c = el('details', 'card filechanges');
-  const head = el('summary', 'head');
-  head.appendChild(el('span', 'name change-step', '文件变更'));
-  head.appendChild(el('span', 'change-count', '0 个文件'));
-  head.appendChild(el('span', 'change-stat add', '+0'));
-  head.appendChild(el('span', 'change-stat del', '−0'));
-  head.appendChild(el('span', 'badge', '运行中'));
-  c.appendChild(head);
-  const body = el('div', 'cardbody');
-  const list = el('div', 'changes-list');
-  body.appendChild(list);
-  c.appendChild(body);
-  c._round = round;
-  c._step = step;
-  c._list = list;
-  c._badge = head.querySelector('.badge');
-  c._count = head.querySelector('.change-count');
-  c._add = head.querySelector('.change-stat.add');
-  c._del = head.querySelector('.change-stat.del');
-  appendToStep(step, c);
-  S.fileGroup = c; S.fileGroupRound = round;
-  return c;
-}
-function updateFileGroup(group) {
-  const items = [...group._list.querySelectorAll('.change-item')];
-  const ok = items.filter((i) => i.classList.contains('ok')).length;
-  const fail = items.filter((i) => i.classList.contains('fail')).length;
-  const running = items.length - ok - fail;
-  const netChanges = new Map();
-  items.forEach((item) => {
-    const change = item._change;
-    if (!change || !item.classList.contains('ok')) return;
-    const previous = netChanges.get(item._path);
-    if (previous) previous.after = change.after;
-    else netChanges.set(item._path, { before: change.before, after: change.after });
-  });
-  let added = 0, removed = 0;
-  netChanges.forEach((change) => {
-    const stat = changeStats(change.before, change.after);
-    added += stat.added;
-    removed += stat.removed;
-  });
-  group._count.textContent = netChanges.size + (netChanges.size ? ' 个文件已修改' : running ? ' 个文件' : ' 个文件失败');
-  group._add.textContent = '+' + added;
-  group._del.textContent = '−' + removed;
-  group._badge.textContent = running ? '运行中' : (fail ? fail + ' 失败' : netChanges.size + ' 成功');
-  group._badge.className = 'badge ' + (fail ? 'fail' : running ? '' : 'ok');
-  group._netCount = netChanges.size;
-  group._added = added;
-  group._removed = removed;
-  updateAgentStep(group._step);
-}
-function finalizeFileGroups(turnRounds) {
+function finalizeTurnSteps(turnRounds) {
   const rounds = Object.keys(S.steps).map(Number).filter(Boolean);
   const total = Math.max(1, Number(turnRounds) || 1, ...rounds);
   Object.values(S.steps).forEach((step) => {
@@ -237,10 +265,15 @@ function finalizeFileGroups(turnRounds) {
     updateAgentStep(step);
     step.open = false;
   });
+  document.querySelectorAll('#stream > .tool-card').forEach((card) => { card.open = false; });
   S.activeStep = null;
+  S.activeRound = total;
+  S.turnTotal = total;
+  S.turnFinished = true;
+  updateTurnSummary();
 }
 function fileToolCard(p) {
-  const group = fileGroupCard(p.round);
+  const step = ensureAgentStep(p.round);
   const path = String((p.args && (p.args.file_path || p.args.path)) || '(未知路径)');
   const item = el('div', 'change-item running');
   item.dataset.kind = 'file';
@@ -264,10 +297,10 @@ function fileToolCard(p) {
   item.appendChild(top);
   const detail = el('div', 'change-detail hidden');
   item.appendChild(detail);
-  item._group = group; item._badge = badge; item._compare = compare; item._stat = stat;
+  item._step = step; item._badge = badge; item._compare = compare; item._stat = stat;
   item._detail = detail; item._path = path; item._args = p.args || {}; item._tool = p.name;
-  group._list.appendChild(item);
-  updateFileGroup(group);
+  step._list.appendChild(item);
+  updateAgentStep(step);
   S.cards[p.tool_use_id] = item;
   return item;
 }
@@ -302,15 +335,17 @@ function updateFileToolResult(item, p) {
   raw.appendChild(el('summary', null, '调用参数'));
   raw.appendChild(el('pre', null, JSON.stringify(item._args, null, 2)));
   item._detail.appendChild(raw);
-  updateFileGroup(item._group);
+  updateAgentStep(item._step);
 }
 function toolCard(p) {
   if (FILE_TOOLS.has(p.name)) return fileToolCard(p);
-  const step = ensureAgentStep(p.round, p.name + (argSummary(p.name, p.args) ? ' · ' + argSummary(p.name, p.args) : ''));
-  step._toolCount++;
-  const c = el('details', 'card running');
+  closeCompletedSteps();
+  const number = Math.max(1, Number(p.round) || 1);
+  S.activeRound = number;
+  S.hasTools = true;
+  const c = el('details', 'card tool-card running');
   c.open = true;
-  c._step = step;
+  c._round = number;
   const head = el('summary', 'head');
   head.appendChild(el('span', 'name', p.name));
   const sum = argSummary(p.name, p.args);
@@ -327,7 +362,7 @@ function toolCard(p) {
   } else {
     head.appendChild(el('span', 'argsum', sum));
   }
-  head.appendChild(el('span', null, '轮 ' + p.round));
+  head.appendChild(el('span', 'tool-round', '轮 ' + number));
   head.appendChild(el('span', 'badge', '运行中'));
   c.appendChild(head);
   const bodyWrap = el('div', 'cardbody');
@@ -339,11 +374,13 @@ function toolCard(p) {
   }
   bodyWrap.appendChild(el('pre', 'args', JSON.stringify(p.args, null, 2)));
   c.appendChild(bodyWrap);
-  appendToStep(step, c);
+  push(c);
   S.cards[p.tool_use_id] = c;
+  S.turnTools.add(c);
+  updateTurnSummary();
   return c;
 }
-function eventCard(kind, tone, title, glyph, badge, target = null) {
+function eventCard(kind, tone, title, glyph, badge) {
   const c = el('div', 'card event-card event-' + kind + ' tone-' + tone);
   const head = el('div', 'event-head');
   const mark = el('span', 'event-glyph', glyph);
@@ -354,8 +391,7 @@ function eventCard(kind, tone, title, glyph, badge, target = null) {
   c.appendChild(head);
   const body = el('div', 'event-body');
   c.appendChild(body);
-  if (target) appendToStep(target, c);
-  else push(c);
+  push(c);
   return { card: c, head, body, badge: badgeEl };
 }
 function eventMeta(head, text) {
@@ -599,7 +635,6 @@ function scheduleRender(live) {
   live.raf = requestAnimationFrame(() => {
     live.raf = 0;
     mdBody(live.body, live.raw);
-    live.body.appendChild(el('span', 'cursor', '▋'));
     scrollStick();
   });
 }
@@ -727,7 +762,7 @@ function handle(name, p) {
         updateFileToolResult(c, p);
         delete S.cards[p.tool_use_id];
       } else if (c) {
-        c.className = 'card ' + (p.ok ? 'ok' : 'fail');
+        c.className = 'card tool-card ' + (p.ok ? 'ok' : 'fail');
         const badge = c.querySelector('.badge');
         badge.textContent = (p.ok ? '成功' : '失败') + ' · ' + p.duration_ms + 'ms' + (p.truncated ? ' · 已截断' : '');
         badge.className = 'badge ' + (p.ok ? 'ok' : 'fail');
@@ -739,7 +774,7 @@ function handle(name, p) {
         }); };
         c.querySelector('.head').appendChild(copy);
         c.open = false;
-        updateAgentStep(c._step);
+        updateTurnSummary();
         delete S.cards[p.tool_use_id];
       } else {
         row(p.ok ? 'system' : 'error', '工具结果', p.text || '');
@@ -754,7 +789,7 @@ function handle(name, p) {
       removeApproval(p.request_id);
       S.pendingApprovals.delete(p.request_id);
       const allowed = p.decision === 'allow';
-      const ev = eventCard('permission', allowed ? 'ok' : 'warn', '权限判定', allowed ? '✓' : '×', allowed ? '允许' : '拒绝', S.activeStep);
+      const ev = eventCard('permission', allowed ? 'ok' : 'warn', '权限判定', allowed ? '✓' : '×', allowed ? '允许' : '拒绝');
       eventMeta(ev.head, p.tool || '未知工具');
       eventMeta(ev.head, [p.by, p.scope, p.layer && '层 ' + p.layer].filter(Boolean).join(' · '));
       if (p.reason) ev.body.appendChild(el('div', 'event-message', p.reason));
@@ -781,8 +816,7 @@ function handle(name, p) {
     }
     case 'result': {
       clearCompacting();
-      finalizeFileGroups(p.turn_rounds);
-      S.fileGroup = null; S.fileGroupRound = null;
+      finalizeTurnSteps(p.turn_rounds);
       const success = p.status === 'SUCCESS';
       const partial = p.status === 'PARTIAL';
       const statusText = ({ SUCCESS: '成功', PARTIAL: '部分完成', FAILED: '失败', INTERRUPTED: '已中断' })[p.status] || p.status || '已结束';
@@ -2321,6 +2355,9 @@ document.addEventListener('keydown', (ev) => {
   if (!$('diffModal').classList.contains('hidden') && ev.key === 'Escape') {
     ev.preventDefault(); closeFileDiff(); return;
   }
+  if (!$('turnSummaryPopover').classList.contains('hidden') && ev.key === 'Escape') {
+    ev.preventDefault(); closeTurnSummary(); return;
+  }
   if (ev.target === input) return;
   const id = firstApproval();
   if (id && (ev.key === 'y' || ev.key === 'n')) {
@@ -2332,6 +2369,7 @@ document.addEventListener('keydown', (ev) => {
 });
 document.addEventListener('click', (ev) => {
   if (!ev.target.closest('.picker')) closeMenus();
+  if (!ev.target.closest('#turnSummary')) closeTurnSummary();
 });
 
 async function interrupt() {
@@ -2371,6 +2409,8 @@ $('fileSearch').addEventListener('input', () => {
 $('btnMonitor').onclick = (ev) => { ev.stopPropagation(); toggleMonitor(); };
 $('btnMonitorRefresh').onclick = refreshMonitor;
 $('btnMonitorClose').onclick = () => { $('monitor').classList.add('hidden'); clearInterval(S.monitorTimer); S.monitorTimer = null; };
+$('turnSummaryToggle').onclick = toggleTurnSummary;
+$('turnStepsToggle').onclick = toggleAllSteps;
 $('sessSearch').addEventListener('input', renderSessionList);
 $('modelBtn').onclick = (ev) => { ev.stopPropagation(); toggleModelMenu(); };
 $('modeBtn').onclick = (ev) => { ev.stopPropagation(); toggleModeMenu(); };

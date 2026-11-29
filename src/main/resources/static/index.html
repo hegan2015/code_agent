@@ -98,6 +98,22 @@
   </div>
 </main>
 
+<div id="turnSummary" class="turn-summary hidden">
+  <button id="turnSummaryToggle" class="turn-summary-bar" type="button" aria-expanded="false" aria-controls="turnSummaryPopover">
+    <span class="turn-summary-progress"><span class="turn-summary-spinner" aria-hidden="true"></span><span id="turnSummaryStep">步骤 1</span></span>
+    <span id="turnSummaryFiles" class="turn-summary-files">暂无文件变更</span>
+    <span id="turnSummaryStats" class="turn-summary-stats hidden"><span id="turnSummaryAdd" class="change-stat add">+0</span><span id="turnSummaryDel" class="change-stat del">−0</span></span>
+    <span id="turnSummaryState" class="turn-summary-state">运行中</span>
+  </button>
+  <div id="turnSummaryPopover" class="turn-summary-popover hidden" role="region" aria-label="本轮文件变更">
+    <div class="turn-summary-popover-head">
+      <span>本轮文件变更</span>
+      <button id="turnStepsToggle" class="ghost mini" type="button">展开全部步骤</button>
+    </div>
+    <div id="turnSummaryFilesList" class="turn-summary-file-list"></div>
+  </div>
+</div>
+
 <section id="approvals"></section>
 
 <div id="diffModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="diffPath">
