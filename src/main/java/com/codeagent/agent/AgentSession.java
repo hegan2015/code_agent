@@ -48,6 +48,9 @@ public class AgentSession {
     public final Map<String, String> skillToolOwners = new ConcurrentHashMap<>();
 
     public final AtomicInteger rounds = new AtomicInteger(0);
+    public volatile int lastTurnRounds = 0;
+    public volatile int lastMaxRounds = 0;
+    public volatile String lastStopReason = "completed";
     public volatile int consecutiveFailures = 0;
     public volatile boolean toolsWithdrawn = false;
 

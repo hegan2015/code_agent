@@ -90,6 +90,10 @@ public class AgentLoop {
         m.put("model", s.modelName);
         m.put("workspace", s.workspace.toString());
         m.put("rounds", s.rounds.get());
+        m.put("last_turn_rounds", s.lastTurnRounds);
+        m.put("last_max_rounds", s.lastMaxRounds);
+        m.put("last_stop_reason", s.lastStopReason);
+        m.put("can_continue", s.state == SessionState.IDLE && !s.cancelled.get());
         m.put("queued", s.queue.size());
         m.put("tools_withdrawn", s.toolsWithdrawn);
         m.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem)));
@@ -119,6 +123,8 @@ public class AgentLoop {
         List<Map<String, Object>> turnDone = new ArrayList<>();
         List<Map<String, Object>> turnFailed = new ArrayList<>();
         int maxRounds = s.extra.get("max_rounds") instanceof Number n ? n.intValue() : props.getMaxRounds();
+        int roundWarnAt = maxRounds >= 3 ? maxRounds * 4 / 5 : -1;
+        boolean roundWarned = false;
         StopReason reason = StopReason.completed;
         String finalText = "";
         s.toolsWithdrawn = false;
@@ -141,9 +147,16 @@ public class AgentLoop {
                     reason = StopReason.interrupted;
                     break;
                 }
+                if (roundWarnAt > 0 && turnRounds == roundWarnAt && !roundWarned) {
+                    roundWarned = true;
+                    error(out, ErrorCode.E_LOOP_WARN, "本轮已用 " + turnRounds + "/" + maxRounds
+                            + " 轮，剩余 " + (maxRounds - turnRounds)
+                            + " 轮。请开始收尾：保存当前进度、列明遗留项；无需停止，继续完成必要工作。");
+                }
                 if (turnRounds >= maxRounds && !s.toolsWithdrawn) {
                     s.toolsWithdrawn = true;
-                    error(out, ErrorCode.E_LOOP_MAX_ROUNDS, "轮次耗尽（" + maxRounds + "），已摘除全部工具，末轮强制文本收敛");
+                    error(out, ErrorCode.E_LOOP_MAX_ROUNDS, "本轮已达上限（" + maxRounds
+                            + " 轮），正在末轮文本收敛；完成后可在当前会话继续并恢复工具，无需新建会话");
                     s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
                     reason = StopReason.max_rounds;
                 }
@@ -174,7 +187,11 @@ public class AgentLoop {
 
                 system = SystemPrompts.main(s, ctx, skillMeta, mem);
                 BudgetBreakdown b = context.budget(s, system, schemas, skillMeta, mem);
-                bus.emit(s.id, "budget", breakdownMap(b));
+                Map<String, Object> budgetPayload = breakdownMap(b);
+                budgetPayload.put("turn_rounds", turnRounds);
+                budgetPayload.put("max_rounds", maxRounds);
+                budgetPayload.put("round_warning", roundWarnAt > 0 && turnRounds >= roundWarnAt);
+                bus.emit(s.id, "budget", budgetPayload);
 
                 turnRounds++;
                 s.rounds.incrementAndGet();
@@ -272,6 +289,9 @@ public class AgentLoop {
             error(out, ErrorCode.E_TOOL_EXEC, "循环内部异常：" + e);
             reason = StopReason.error;
         } finally {
+            s.lastTurnRounds = turnRounds;
+            s.lastMaxRounds = maxRounds;
+            s.lastStopReason = reason.name();
             hooks.fire(HookEvent.STOP, s, Map.of("stop_reason", reason.name(), "rounds", turnRounds));
             SessionState next = reason == StopReason.error || reason == StopReason.breaker
                     ? SessionState.FAILED : SessionState.IDLE;

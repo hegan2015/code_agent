@@ -84,7 +84,8 @@ public class EditFileTool implements Tool {
                 ReadFileTool.recordRead(ctx.session, path, file, bytes);
                 int changedLines = Math.max(1, newNorm.split("\n", -1).length);
                 return ToolResult.ok("已替换 " + (all ? count : 1) + " 处：" + path
-                        + "，变更行号范围约 " + firstLine + "-" + (firstLine + changedLines - 1));
+                        + "，变更行号范围约 " + firstLine + "-" + (firstLine + changedLines - 1))
+                        .change(path, "modified", text, updated);
             } catch (Exception e) {
                 return ToolResult.fail("编辑失败：" + path + "，原因 " + e.getMessage() + "。请重读文件确认现状。");
             }

@@ -103,14 +103,14 @@ public class PermissionChain {
                 break;
             }
         }
-        String signature = tool.name() + "(" + new java.util.TreeMap<>(args) + ")";
+        String signature = signature(tool.name(), args);
         if (s.sessionAllows.containsKey(signature)) {
             ruleAllowed = true;
         }
 
         // 40 CommandRule
         if ("Bash".equals(tool.name())) {
-            PermissionDecision cmd = commandRule(String.valueOf(args.get("command")), s);
+            PermissionDecision cmd = commandRule(args, s, ruleAllowed);
             if (cmd.verdict != PermissionDecision.Verdict.ALLOW) {
                 return cmd;
             }
@@ -129,7 +129,15 @@ public class PermissionChain {
         return PermissionDecision.ask(50, "写操作/命令执行兜底询问");
     }
 
-    private PermissionDecision commandRule(String command, AgentSession s) {
+    public static String signature(String tool, Map<String, Object> args) {
+        return tool + "(" + new java.util.TreeMap<>(args) + ")";
+    }
+
+    private PermissionDecision commandRule(Map<String, Object> args, AgentSession s, boolean ruleAllowed) {
+        if (s.sessionAllows.containsKey(signature("Bash", args))) {
+            return PermissionDecision.allow(40, "本会话已允许相同命令");
+        }
+        String command = String.valueOf(args.get("command"));
         BashTokenizer.Parsed parsed = BashTokenizer.parse(command);
         if (parsed.unparseable()) {
             return PermissionDecision.ask(40, "Bash 结构无法确定性解析（" + parsed.unparseableReason() + "），按询问处理");
@@ -154,8 +162,7 @@ public class PermissionChain {
                 allow |= matchesBash(rule, head, sub);
             }
             verdicts.add(ask ? PermissionDecision.Verdict.ASK
-                    : allow ? PermissionDecision.Verdict.ALLOW
-                    : s.mode == PermissionMode.AUTO ? PermissionDecision.Verdict.ALLOW
+                    : allow || ruleAllowed || s.mode == PermissionMode.AUTO ? PermissionDecision.Verdict.ALLOW
                     : PermissionDecision.Verdict.ASK);
         }
         if (verdicts.contains(PermissionDecision.Verdict.ASK)) {

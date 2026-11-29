@@ -87,9 +87,6 @@ public class ToolExecutor {
                 String why = outcome.reason() == null ? decision.reason : outcome.reason();
                 return fail(session, listener, call, round, start, code, "审批未通过（" + outcome.by() + "）：" + why);
             }
-            if ("session".equals(outcome.scope())) {
-                session.sessionAllows.put(call.signature(), "user_session");
-            }
         }
 
         ToolResult result;
@@ -146,6 +143,7 @@ public class ToolExecutor {
         tr.put("duration_ms", duration);
         tr.put("truncated", result.truncated);
         tr.put("warnings", warnings);
+        if (result.change != null) tr.put("change", result.change);
         emit(listener, "tool_result", tr);
         return result;
     }

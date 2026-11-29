@@ -35,39 +35,6 @@ public class SessionStore {
     public SessionStore(AppProps props) {
         this.props = props;
         migrateLegacy();
-        archiveStray();
-    }
-
-    /** 无历史区：启动时把各项目顶层残留轨迹（上轮在册/崩溃残留）全部归档；顶层只留在册活跃会话。 */
-    private synchronized void archiveStray() {
-        Path pRoot = dir().resolve("p");
-        if (!Files.isDirectory(pRoot)) {
-            return;
-        }
-        try (var st = Files.list(pRoot)) {
-            for (Path base : st.toList()) {
-                if (!Files.isDirectory(base)) {
-                    continue;
-                }
-                try (var fs = Files.list(base)) {
-                    for (Path f : fs.toList()) {
-                        String n = f.getFileName().toString();
-                        if (!n.endsWith(".jsonl")) {
-                            continue;
-                        }
-                        try {
-                            archive(n.substring(0, n.length() - 6));
-                        } catch (Exception ignored) {
-                            // 单条残留归档失败不阻断启动
-                        }
-                    }
-                } catch (Exception ignored) {
-                    // 单项目列举失败不阻断启动
-                }
-            }
-        } catch (Exception ignored) {
-            // p/ 列举失败不阻断启动
-        }
     }
 
     public Path dir() {

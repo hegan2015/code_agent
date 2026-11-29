@@ -17,6 +17,8 @@ import com.codeagent.skill.SkillsLoader;
 import com.codeagent.store.SessionStore;
 import com.codeagent.team.TeamRunner;
 import com.codeagent.util.Json;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -33,9 +35,11 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /** HTTP/SSE 传输层。不含任何编排逻辑：一律转交内核（架构红线 1）。 */
@@ -87,7 +91,9 @@ public class ApiController {
     @GetMapping("/sessions")
     public Map<String, Object> list() {
         List<Map<String, Object>> live = new ArrayList<>();
+        Set<String> liveIds = new HashSet<>();
         for (AgentSession s : sessions.all()) {
+            liveIds.add(s.id);
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("session_id", s.id);
             m.put("title", s.title);
@@ -106,7 +112,10 @@ public class ApiController {
             m.put("meta", store.readMeta(s.id));
             live.add(m);
         }
-        return Map.of("live", live, "persisted", store.list(), "archived", store.listArchived());
+        List<Map<String, Object>> persisted = store.list().stream()
+                .filter(row -> !liveIds.contains(String.valueOf(row.get("session_id"))))
+                .toList();
+        return Map.of("live", live, "persisted", persisted, "archived", store.listArchived());
     }
 
     @GetMapping("/sessions/{id}")
@@ -149,8 +158,12 @@ public class ApiController {
     public SseEmitter events(@PathVariable String id,
                              @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
                              @RequestParam(value = "last_event_id", required = false) String query) {
-        sessions.get(id);
-        return hub.open(id, lastEventId != null ? lastEventId : query);
+        AgentSession session = sessions.get(id);
+        List<String> pendingApprovals = session.approvals.values().stream()
+                .filter(r -> "pending".equals(r.status))
+                .map(r -> r.requestId)
+                .toList();
+        return hub.open(id, lastEventId != null ? lastEventId : query, pendingApprovals);
     }
 
     @PostMapping("/sessions/{id}/message")
@@ -607,10 +620,11 @@ public class ApiController {
         return Map.of("q", q, "entries", fileIndex.search(s.workspace, q, 100));
     }
 
-    /** 文件预览：≤200KB 文本；二进制与越界拒绝。 */
+    /** 文件预览：默认 200KB，可按 cap 提升至 1MB；二进制与越界拒绝。 */
     @GetMapping("/files/content")
     public Map<String, Object> fileContent(@RequestParam("session_id") String id,
-                                           @RequestParam("path") String path) throws Exception {
+                                           @RequestParam("path") String path,
+                                           @RequestParam(name = "cap", defaultValue = "200000") int requestedCap) throws Exception {
         AgentSession s = sessions.get(id);
         Path base = s.workspace.toRealPath();
         Path f = base.resolve(path).normalize();
@@ -621,7 +635,7 @@ public class ApiController {
             throw new IllegalArgumentException("符号链接越界：" + path);
         }
         long size = Files.size(f);
-        int cap = 200_000;
+        int cap = Math.max(200_000, Math.min(1_000_000, requestedCap));
         byte[] bytes;
         try (var in = Files.newInputStream(f)) {
             bytes = in.readNBytes(cap + 1);
@@ -632,13 +646,63 @@ public class ApiController {
             }
         }
         boolean truncated = bytes.length > cap;
-        String text = new String(bytes, 0, Math.min(bytes.length, cap), java.nio.charset.StandardCharsets.UTF_8);
+        String text;
+        try {
+            text = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                    .decode(java.nio.ByteBuffer.wrap(bytes, 0, Math.min(bytes.length, cap))).toString();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            throw new IllegalArgumentException("文件不是有效的 UTF-8 文本，不支持预览：" + path);
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("path", path);
         out.put("bytes", size);
+        out.put("cap", cap);
         out.put("truncated", truncated);
         out.put("content", text);
         return out;
+    }
+
+    /** 原始字节预览：图片/PDF 交给浏览器按格式渲染；扩展名白名单 + 与 content 相同的越界守卫。 */
+    @GetMapping("/files/raw")
+    public ResponseEntity<byte[]> fileRaw(@RequestParam("session_id") String id,
+                                          @RequestParam("path") String path) throws Exception {
+        AgentSession s = sessions.get(id);
+        Path base = s.workspace.toRealPath();
+        Path f = base.resolve(path).normalize();
+        if (!f.startsWith(base) || !Files.isRegularFile(f)) {
+            throw new IllegalArgumentException("文件不存在或越界：" + path);
+        }
+        if (!f.toRealPath().startsWith(base)) {
+            throw new IllegalArgumentException("符号链接越界：" + path);
+        }
+        String name = f.getFileName().toString().toLowerCase();
+        int dot = name.lastIndexOf('.');
+        String ext = dot < 0 ? "" : name.substring(dot + 1);
+        String type = switch (ext) {
+            case "png" -> "image/png";
+            case "jpg", "jpeg" -> "image/jpeg";
+            case "gif" -> "image/gif";
+            case "webp" -> "image/webp";
+            case "bmp" -> "image/bmp";
+            case "ico" -> "image/x-icon";
+            case "svg" -> "image/svg+xml";
+            case "pdf" -> "application/pdf";
+            default -> throw new IllegalArgumentException("该格式不支持原始预览：" + path);
+        };
+        if (Files.size(f) > 10_000_000L) {
+            throw new IllegalArgumentException("文件超过 10MB 原始预览上限：" + path);
+        }
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("Content-Type", type);
+        headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("Content-Disposition", "inline");
+        if ("svg".equals(ext)) {
+            // SVG 可携带脚本，sandbox 使其即使被直接打开也不执行
+            headers.set("Content-Security-Policy", "sandbox");
+        }
+        return new ResponseEntity<>(Files.readAllBytes(f), headers, HttpStatus.OK);
     }
 
     @GetMapping("/health")

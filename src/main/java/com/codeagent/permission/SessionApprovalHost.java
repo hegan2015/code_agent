@@ -59,6 +59,7 @@ public class SessionApprovalHost implements ApprovalHost {
         payload.put("reason", reason);
         payload.put("detail", detail);
         payload.put("timeout_ms", timeoutMs);
+        payload.put("expires_at", req.expiresAt);
         session.leaveRunning(SessionState.AWAITING_APPROVAL);
         bus.emit(session.id, "phase", Map.of("state", SessionState.AWAITING_APPROVAL.name()));
         bus.emit(session.id, "permission_ask", payload);

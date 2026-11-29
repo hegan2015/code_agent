@@ -65,6 +65,13 @@ public class WriteFileTool implements Tool {
                 }
             }
             Files.createDirectories(file.getParent());
+            String before = "";
+            boolean beforeTruncated = false;
+            boolean existed = Files.exists(file);
+            if (existed) {
+                beforeTruncated = Files.size(file) > ToolResult.MAX_CHANGE_CHARS;
+                if (!beforeTruncated) before = Files.readString(file);
+            }
             Path tmp = Files.createTempFile(file.getParent(), ".ca-", ".tmp");
             Files.writeString(tmp, content);
             try {
@@ -75,7 +82,8 @@ public class WriteFileTool implements Tool {
             byte[] bytes = Files.readAllBytes(file);
             ReadFileTool.recordRead(ctx.session, path, file, bytes);
             long lines = content.isEmpty() ? 0 : content.split("\n", -1).length;
-            return ToolResult.ok("已写入 " + path + "，" + content.length() + " 字符 / " + lines + " 行");
+            return ToolResult.ok("已写入 " + path + "，" + content.length() + " 字符 / " + lines + " 行")
+                    .change(path, existed ? "modified" : "created", before, content, beforeTruncated, false);
         } catch (java.io.IOException e) {
             long usable = usableSpace(file);
             return ToolResult.fail("写入失败：" + path + "，原因 " + e.getMessage()

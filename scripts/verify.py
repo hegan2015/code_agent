@@ -3,6 +3,7 @@
 
 真实执行、真实断言：每项打印 PASS/FAIL/SKIP 与证据。SKIP 必须写明原因，不计入通过。
 """
+import base64
 import json
 import hashlib
 import os
@@ -15,19 +16,22 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MAIN = int(os.environ.get("PORT", "8104"))
+MAIN = int(os.environ.get("PORT", "8109"))
 AUX = int(os.environ.get("AUX_PORT", "8105"))
-MAIN_HOME = Path(os.environ.get("CODEAGENT_HOME", str(Path.home() / ".codeagent")))
+# 验收全程隔离：home/工作区都在 target/ 下，不读写用户 ~/.codeagent 与仓库 workspace/
+MAIN_HOME = ROOT / "target" / "verify-main-home"
+MAIN_PROC = None
 AUX_HOME = ROOT / "target" / "verify-home"
 HEADLESS = int(os.environ.get("HEADLESS_PORT", "8106"))
 HEADLESS_HOME = ROOT / "target" / "verify-headless-home"
 HEADLESS_PROC = None
-PRICED = int(os.environ.get("PRICED_PORT", "8107"))
+PRICED = int(os.environ.get("PRICED_PORT", "8111"))
 PRICED_HOME = ROOT / "target" / "verify-priced-home"
 PRICED_PROC = None
 # 合成单价：只为验收金额折算与闸门，不是任何厂商报价
@@ -38,7 +42,7 @@ COMPACT_PROC = None
 COMPACT_WINDOW = 6000
 STRAY = int(os.environ.get("STRAY_PORT", "8110"))
 STRAY_HOME = ROOT / "target" / "verify-stray-home"
-WS = ROOT / "workspace"
+WS = ROOT / "target" / "verify-ws"
 
 RESULTS = []
 CURRENT = ""
@@ -126,7 +130,7 @@ def new_session(port=MAIN, workspace=None, mode=None, model="local-stub"):
     return s["session_id"]
 
 
-def pump_approvals(port, sid, decision, home=MAIN_HOME):
+def pump_approvals(port, sid, decision, home=MAIN_HOME, scope="once"):
     """后台裁决挂起审批。主实例审批超时是 300s，验收不能干等，必须走真实裁决接口。"""
     stop = threading.Event()
 
@@ -137,20 +141,22 @@ def pump_approvals(port, sid, decision, home=MAIN_HOME):
             for e in ev_of(ev, "permission_ask"):
                 rid = e.get("request_id")
                 if rid and rid not in settled:
-                    req(port, "POST", f"/sessions/{sid}/approvals/{rid}", {"decision": decision})
+                    req(port, "POST", f"/sessions/{sid}/approvals/{rid}",
+                        {"decision": decision, "scope": scope})
             stop.wait(0.2)
 
     threading.Thread(target=loop, daemon=True).start()
     return stop
 
 
-def turn(port, sid, text, timeout=90, home=MAIN_HOME, priority=None, auto_decision=None):
+def turn(port, sid, text, timeout=90, home=MAIN_HOME, priority=None, auto_decision=None,
+         approval_scope="once"):
     """提交一轮并等到 result 事件；返回本轮新增事件。"""
     base = len(traj(sid, home))
     body = {"text": text}
     if priority:
         body["priority"] = priority
-    stop = pump_approvals(port, sid, auto_decision, home) if auto_decision else None
+    stop = pump_approvals(port, sid, auto_decision, home, approval_scope) if auto_decision else None
     st, ack = req(port, "POST", f"/sessions/{sid}/message", body)
     if st != 200:
         if stop:
@@ -210,6 +216,36 @@ def wait_health(port, seconds=90):
 
 
 AUX_PROC = None
+
+
+def start_main():
+    """独立主验证实例：不依赖也不触碰用户正在跑的 8104 服务。"""
+    global MAIN_PROC
+    jar = ROOT / "target" / "code-agent-1.0.0.jar"
+    if not jar.exists():
+        return False
+    MAIN_HOME.mkdir(parents=True, exist_ok=True)
+    WS.mkdir(parents=True, exist_ok=True)
+    java = os.environ.get("JAVA_HOME", "")
+    exe = str(Path(java) / "bin" / "java") if java else "java"
+    log = open(ROOT / "target" / "verify-main.log", "w")
+    MAIN_PROC = subprocess.Popen([
+        exe, "-jar", str(jar),
+        f"--server.port={MAIN}",
+        f"--codeagent.home={MAIN_HOME}",
+        f"--codeagent.workspace={WS}",
+        "--codeagent.model=local-stub",
+    ], stdout=log, stderr=log)
+    return wait_health(MAIN, 90)
+
+
+def stop_main():
+    if MAIN_PROC and MAIN_PROC.poll() is None:
+        MAIN_PROC.send_signal(signal.SIGTERM)
+        try:
+            MAIN_PROC.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            MAIN_PROC.kill()
 
 
 def start_aux():
@@ -478,6 +514,42 @@ def cap1_terminal(ws):
 
     check("中断产出 interrupted 且会话可继续", interrupt)
 
+    def bash_allow_rule():
+        sid = new_session(workspace=ws, mode="ASK")
+        st, _ = req(MAIN, "POST", f"/sessions/{sid}/settings", {"allow_rules": ["Bash"]})
+        ev = turn(MAIN, sid, script(
+            ("Bash", {"command": "echo allowed && printf ok"}),
+            ("Bash", {"command": "find . -maxdepth 1 -type f | sort"})))
+        asks = ev_of(ev, "permission_ask")
+        results = ev_of(ev, "tool_result")
+        ok = (st == 200 and not asks and len(results) == 2
+              and all(e.get("ok") for e in results))
+        return ok, (f"ASK 模式 + Allow[Bash]：审批={len(asks)}，工具成功="
+                    f"{sum(e.get('ok', False) for e in results)}/2")
+
+    check("Bash Allow 规则对多子命令生效", bash_allow_rule)
+
+    def session_allow_scope():
+        sid = new_session(workspace=ws, mode="ASK")
+        same = {"command": "echo session-allowed"}
+        ev = turn(MAIN, sid, script(("Bash", same), ("Bash", same)),
+                  auto_decision="allow", approval_scope="session")
+        asks = ev_of(ev, "permission_ask")
+        results = ev_of(ev, "tool_result")
+        decisions = ev_of(ev, "permission_result")
+        repeated_ok = (len(asks) == 1 and len(results) == 2
+                       and all(e.get("ok") for e in results)
+                       and len(decisions) == 1
+                       and any(e.get("by") == "user_session" for e in decisions))
+        ev2 = turn(MAIN, sid, script(("Bash", {"command": "echo different-command"})),
+                   auto_decision="allow", approval_scope="once")
+        changed = len(ev_of(ev2, "permission_ask")) == 1
+        return repeated_ok and changed, (f"相同命令审批={len(asks)} 次、工具成功="
+                                        f"{sum(e.get('ok', False) for e in results)}/2；变更命令仍审批="
+                                        f"{len(ev_of(ev2, 'permission_ask'))} 次")
+
+    check("审批选择本会话内仅放行相同调用", session_allow_scope)
+
     def resume_orphan():
         sid = new_session(workspace=ws, mode="AUTO")
         req(MAIN, "POST", f"/sessions/{sid}/message",
@@ -641,10 +713,26 @@ def cap3_loop(ws):
         ev = turn(AUX, sid, script(*steps), home=AUX_HOME)
         res = one(ev, "result")
         calls = ev_of(ev, "tool_call")
-        return res.get("stop_reason") == "max_rounds" and len(calls) <= 4, \
-            f"stop_reason={res.get('stop_reason')}，max-rounds=4 时工具调用 {len(calls)} 次（末轮摘工具）"
+        errs = [e.get("code") for e in ev_of(ev, "error")]
+        warned = sum(e.get("code") == "E_LOOP_WARN" for e in ev_of(ev, "error"))
+        round_warn = any(e.get("round_warning") is True for e in ev_of(ev, "budget"))
+        _, before = req(AUX, "GET", f"/sessions/{sid}")
+        ev2 = turn(AUX, sid, script(("Bash", {"command": "echo resumed"})), home=AUX_HOME)
+        res2 = one(ev2, "result")
+        calls2 = ev_of(ev2, "tool_call")
+        _, after = req(AUX, "GET", f"/sessions/{sid}")
+        continued = (before.get("state") == "IDLE" and before.get("can_continue") is True
+                     and before.get("tools_withdrawn") is True
+                     and res2.get("stop_reason") == "completed" and len(calls2) == 1
+                     and after.get("tools_withdrawn") is False
+                     and after.get("rounds", 0) > before.get("rounds", 0))
+        ok = (res.get("stop_reason") == "max_rounds" and len(calls) <= 4
+              and warned == 1 and round_warn and continued)
+        return ok, (f"stop_reason={res.get('stop_reason')}，max-rounds=4 时工具调用 {len(calls)} 次（末轮摘工具）；"
+                    f"80%预警={warned} 次/预算条标黄={round_warn}；原会话续跑={res2.get('stop_reason')}/"
+                    f"工具调用={len(calls2)}/工具已恢复={after.get('tools_withdrawn') is False}")
 
-    check("轮次耗尽末轮无工具并文本收敛", max_rounds)
+    check("80%预警 + 轮次耗尽末轮无工具并文本收敛", max_rounds)
 
     def multi_step():
         sid = new_session(workspace=ws, mode="AUTO")
@@ -653,8 +741,10 @@ def cap3_loop(ws):
             ("ReadFile", {"path": "auto.txt"}),
             ("Bash", {"command": "cat auto.txt"})))
         res = one(ev, "result")
-        return res.get("stop_reason") == "completed" and res.get("turn_rounds", 0) >= 4, \
-            f"3 步自主完成，turn_rounds={res.get('turn_rounds')}，stop={res.get('stop_reason')}"
+        changes = [e.get("change") for e in ev_of(ev, "tool_result") if e.get("change")]
+        ok = (res.get("stop_reason") == "completed" and res.get("turn_rounds", 0) >= 4
+              and any(c.get("path") == "auto.txt" and "step1" in (c.get("after") or "") for c in changes))
+        return ok, f"3 步自主完成，turn_rounds={res.get('turn_rounds')}，stop={res.get('stop_reason')}，文件对比元数据={len(changes)} 条"
 
     check("多步任务自主完成无需人工推动", multi_step)
 
@@ -1902,10 +1992,14 @@ def cap_new_features(ws):
                 got = ev_of(traj(s2), "result")
                 r2 = got[-1] if got else None
             time.sleep(0.3)
+        _, final_list = req(MAIN, "GET", "/sessions")
+        live_ids = {s["session_id"] for s in final_list["live"]}
+        persisted_ids = {s["session_id"] for s in final_list["persisted"]}
+        no_duplicates = not (live_ids & persisted_ids)
         ok = (both_running and r1 and r2 and r1.get("stop_reason") == "completed"
-              and r2.get("stop_reason") == "completed")
+              and r2.get("stop_reason") == "completed" and no_duplicates)
         return ok, (f"同时 RUNNING={both_running} s1={r1.get('stop_reason') if r1 else 'timeout'} "
-                    f"s2={r2.get('stop_reason') if r2 else 'timeout'}")
+                    f"s2={r2.get('stop_reason') if r2 else 'timeout'} live/persisted不重复={no_duplicates}")
 
     check("两个会话并行执行：同时 RUNNING 且各自 completed", parallel_sessions)
 
@@ -2023,8 +2117,8 @@ def cap_eight_blocks(ws):
 
     check("置顶/分组/未读标记写侧车并随迁归档列表", meta_marks)
 
-    def stray_boot_archive():
-        # 无历史区：顶层残留轨迹（上轮在册/崩溃残留）启动自动归档，且仍可就地加载
+    def stray_boot_preserve():
+        # 重启保留顶层会话为「已暂停」，不自动归档；仍可就地加载
         aws = STRAY_HOME / "workspace"
         aws.mkdir(parents=True, exist_ok=True)
         h = hashlib.sha256(str(aws).encode()).hexdigest()[:12]
@@ -2037,7 +2131,7 @@ def cap_eight_blocks(ws):
         (pdir / f"{sid}.jsonl").write_text(json.dumps({
             "event": "session_start", "seq": 1, "session_id": sid,
             "workspace": str(aws), "mode": "AUTO", "model": "local-stub"}) + "\n")
-        (pdir / f"{sid}.title").write_text("残留轨迹")
+        (pdir / f"{sid}.title").write_text("重启保留会话")
         jar = ROOT / "target" / "code-agent-1.0.0.jar"
         java = os.environ.get("JAVA_HOME", "")
         exe = str(Path(java) / "bin" / "java") if java else "java"
@@ -2053,14 +2147,16 @@ def cap_eight_blocks(ws):
             if not wait_health(STRAY, 90):
                 return False, "stray 实例启动失败"
             _, lst = req(STRAY, "GET", "/sessions")
-            in_arch = any(s["session_id"] == sid for s in lst["archived"])
-            not_top = not (pdir / f"{sid}.jsonl").exists()
+            in_persisted = any(s["session_id"] == sid for s in lst["persisted"])
+            in_archived = any(s["session_id"] == sid for s in lst["archived"])
+            top = (pdir / f"{sid}.jsonl").exists()
             arch_file = (pdir / "archive" / f"{sid}.jsonl").exists()
             st, _ = req(STRAY, "POST", f"/sessions/{sid}/reload")
-            back = (pdir / f"{sid}.jsonl").exists()
-            ok = in_arch and not_top and arch_file and st == 200 and back
-            return ok, (f"启动自动归档={in_arch} 顶层已移走={not_top} 归档文件={arch_file} "
-                        f"归档态reload={st} 回迁={back}")
+            _, active = req(STRAY, "GET", "/sessions")
+            in_live = any(s["session_id"] == sid for s in active["live"])
+            ok = in_persisted and not in_archived and top and not arch_file and st == 200 and in_live
+            return ok, (f"重启保留为已暂停={in_persisted} 未自动归档={not in_archived} 顶层保留={top} "
+                        f"归档文件不存在={not arch_file} 就地加载={st} 加载后在册={in_live}")
         finally:
             proc.send_signal(signal.SIGTERM)
             try:
@@ -2069,7 +2165,7 @@ def cap_eight_blocks(ws):
                 proc.kill()
             log.close()
 
-    check("无历史区：启动残留轨迹自动归档且可就地加载", stray_boot_archive)
+    check("重启保留会话为已暂停且可就地加载，不自动归档", stray_boot_preserve)
 
     def cancel_running_tail():
         # 删除运行中会话：归档移动与循环线程收尾 result 追写须串行，尾部落归档轨迹且不重建顶层残留
@@ -2122,25 +2218,68 @@ def cap_eight_blocks(ws):
         (d / "alpha.txt").write_text("ALPHA-CONTENT\nline2\n")
         (d / "sub" / "beta.md").write_text("# BETA\n")
         (d / "bin.dat").write_bytes(b"\x00\x01binary")
+        (d / "invalid.dat").write_bytes(b"\xff\xfe\xfd")
         sid = new_session(workspace=ws, mode="AUTO")
         try:
             st1, t = req(MAIN, "GET", f"/files/tree?session_id={sid}&path=verify-tree-fixture&depth=2")
             names = json.dumps(t, ensure_ascii=False)
             st2, c = req(MAIN, "GET", f"/files/content?session_id={sid}&path=verify-tree-fixture/alpha.txt")
+            st2b, cb = req(MAIN, "GET", f"/files/content?session_id={sid}&path=verify-tree-fixture/alpha.txt&cap=1000000")
             st3, s = req(MAIN, "GET", f"/files/search?session_id={sid}&q=beta")
             st4, _ = req(MAIN, "GET", f"/files/content?session_id={sid}&path=../../etc/passwd")
             st5, _ = req(MAIN, "GET", f"/files/content?session_id={sid}&path=verify-tree-fixture/bin.dat")
+            st6, _ = req(MAIN, "GET", f"/files/content?session_id={sid}&path=verify-tree-fixture/invalid.dat")
             ok = (st1 == 200 and "alpha.txt" in names and "sub" in names
                   and st2 == 200 and "ALPHA-CONTENT" in (c.get("content") or "")
+                  and st2b == 200 and cb.get("cap") == 1000000
                   and st3 == 200 and any("beta.md" in e["path"] for e in s.get("entries", []))
-                  and st4 == 400 and st5 == 400)
-            ev = f"tree={st1} preview={st2} search={st3} 越界={st4}(期望400) 二进制={st5}(期望400)"
+                  and st4 == 400 and st5 == 400 and st6 == 400)
+            ev = f"tree={st1} preview={st2} cap1MB={st2b} search={st3} 越界={st4}(期望400) 二进制={st5}(期望400) 非UTF8={st6}(期望400)"
         finally:
             shutil.rmtree(d, ignore_errors=True)
             req(MAIN, "DELETE", f"/sessions/{sid}")
         return ok, ev
 
     check("文件树/预览/文件名搜索与越界、二进制拒绝", files_browse)
+
+    def files_raw():
+        d = ws / "verify-raw-fixture"
+        d.mkdir(parents=True, exist_ok=True)
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+        (d / "pic.png").write_bytes(png)
+        (d / "vec.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
+        (d / "note.txt").write_text("plain")
+        (d / "big.png").write_bytes(b"\x00" * 11_000_000)
+        sid = new_session(workspace=ws, mode="AUTO")
+
+        def raw(path):
+            url = (f"http://127.0.0.1:{MAIN}/api/files/raw?session_id={sid}&path="
+                   + urllib.parse.quote(path))
+            try:
+                with urllib.request.urlopen(url, timeout=15) as r:
+                    return (r.status, r.headers.get("Content-Type", ""),
+                            r.headers.get("Content-Security-Policy", ""), r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, "", "", b""
+
+        try:
+            s1, ct1, _, body1 = raw("verify-raw-fixture/pic.png")
+            s2, ct2, csp2, _ = raw("verify-raw-fixture/vec.svg")
+            s3, _, _, _ = raw("verify-raw-fixture/note.txt")
+            s4, _, _, _ = raw("../../etc/passwd")
+            s5, _, _, _ = raw("verify-raw-fixture/big.png")
+            ok = (s1 == 200 and ct1 == "image/png" and body1 == png
+                  and s2 == 200 and ct2 == "image/svg+xml" and "sandbox" in csp2
+                  and s3 == 400 and s4 == 400 and s5 == 400)
+            ev = (f"png={s1}/{ct1}/字节一致={body1 == png} svg={s2}/{ct2}/CSP={csp2 or '无'} "
+                  f"非白名单={s3}(期望400) 越界={s4}(期望400) 超10MB={s5}(期望400)")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+            req(MAIN, "DELETE", f"/sessions/{sid}")
+        return ok, ev
+
+    check("原始格式预览：图片/SVG 白名单+CSP sandbox+非白名单/越界/超限拒绝", files_raw)
 
     def mcp_crud():
         cfg = {"command": "/bin/echo", "args": ["not-mcp"]}
@@ -2315,8 +2454,8 @@ def cap_eight_blocks(ws):
 
 
 def main():
-    if not wait_health(MAIN, 10):
-        print(f"主实例未就绪（端口 {MAIN}）。请先 ./run.sh", file=sys.stderr)
+    if not start_main():
+        print(f"主验证实例启动失败（端口 {MAIN}）。请先 ./mvnw -o -DskipTests package", file=sys.stderr)
         return 2
     WS.mkdir(parents=True, exist_ok=True)
     ws = WS / ("verify-" + time.strftime("%H%M%S"))
@@ -2350,6 +2489,7 @@ def main():
         cap_new_features(ws)
         cap_eight_blocks(ws)
     finally:
+        stop_main()
         stop_aux()
         stop_headless()
         stop_priced()

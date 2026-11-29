@@ -11,7 +11,11 @@ const S = {
   lastEventId: 0,
   live: {},
   cards: {},
+  changes: {},
+  fileGroup: null,
+  fileGroupRound: null,
   approvals: {},
+  pendingApprovals: new Set(),
   think: null,
   commands: [],
   history: [],
@@ -22,6 +26,9 @@ const S = {
   paste: null,
   images: [],
   busy: false,
+  continueBtn: null,
+  turnRounds: null,
+  maxRounds: null,
   pendingModel: null,
   pendingMode: 'ASK',
   models: [],
@@ -85,12 +92,148 @@ function argSummary(name, args) {
   const k = Object.keys(args);
   return k.length ? k[0] + '=' + String(args[k[0]]).slice(0, 60) : '';
 }
+const FILE_TOOLS = new Set(['WriteFile', 'EditFile']);
+function fileGroupCard(round) {
+  if (S.fileGroup && S.fileGroupRound === round) return S.fileGroup;
+  const c = el('details', 'card filechanges');
+  const head = el('summary', 'head');
+  head.appendChild(el('span', 'name change-step', '步骤 ' + round));
+  head.appendChild(el('span', 'change-count', '0 个文件'));
+  head.appendChild(el('span', 'change-stat add', '+0'));
+  head.appendChild(el('span', 'change-stat del', '−0'));
+  head.appendChild(el('span', 'badge', '运行中'));
+  c.appendChild(head);
+  const body = el('div', 'cardbody');
+  const list = el('div', 'changes-list');
+  body.appendChild(list);
+  c.appendChild(body);
+  c._round = round;
+  c._step = head.querySelector('.change-step');
+  c._list = list;
+  c._badge = head.querySelector('.badge');
+  c._count = head.querySelector('.change-count');
+  c._add = head.querySelector('.change-stat.add');
+  c._del = head.querySelector('.change-stat.del');
+  push(c);
+  S.fileGroup = c; S.fileGroupRound = round;
+  return c;
+}
+function updateFileGroup(group) {
+  const items = [...group._list.querySelectorAll('.change-item')];
+  const ok = items.filter((i) => i.classList.contains('ok')).length;
+  const fail = items.filter((i) => i.classList.contains('fail')).length;
+  const running = items.length - ok - fail;
+  const netChanges = new Map();
+  items.forEach((item) => {
+    const change = item._change;
+    if (!change || !item.classList.contains('ok')) return;
+    const previous = netChanges.get(item._path);
+    if (previous) previous.after = change.after;
+    else netChanges.set(item._path, { before: change.before, after: change.after });
+  });
+  let added = 0, removed = 0;
+  netChanges.forEach((change) => {
+    const stat = changeStats(change.before, change.after);
+    added += stat.added;
+    removed += stat.removed;
+  });
+  group._count.textContent = netChanges.size + (netChanges.size ? ' 个文件已修改' : running ? ' 个文件' : ' 个文件失败');
+  group._add.textContent = '+' + added;
+  group._del.textContent = '−' + removed;
+  group._badge.textContent = running ? '运行中' : (fail ? fail + ' 失败' : netChanges.size + ' 成功');
+  group._badge.className = 'badge ' + (fail ? 'fail' : running ? '' : 'ok');
+}
+function finalizeFileGroups(turnRounds) {
+  const total = Math.max(1, Number(turnRounds) || 1);
+  stream.querySelectorAll('.filechanges').forEach((group) => {
+    group._step.textContent = '步骤 ' + group._round + '/' + total;
+  });
+}
+function fileToolCard(p) {
+  const group = fileGroupCard(p.round);
+  const path = String((p.args && (p.args.file_path || p.args.path)) || '(未知路径)');
+  const item = el('div', 'change-item running');
+  item.dataset.kind = 'file';
+  const top = el('div', 'change-top');
+  const link = el('button', 'file-path', path);
+  link.title = '跳到文件预览：' + path;
+  link.onclick = (ev) => { ev.stopPropagation(); jumpToPreview(path); };
+  top.appendChild(link);
+  top.appendChild(el('span', 'change-tool', p.name));
+  const stat = el('span', 'change-file-stat hidden');
+  stat.appendChild(el('span', 'add', '+0'));
+  stat.appendChild(el('span', 'del', '−0'));
+  top.appendChild(stat);
+  const badge = el('span', 'badge', '运行中');
+  top.appendChild(badge);
+  const compare = el('button', 'ghost mini compare-btn', '对比');
+  compare.disabled = true;
+  compare.title = '工具完成后可查看修改前后内容';
+  compare.onclick = (ev) => { ev.stopPropagation(); openFileDiff(path, item._change); };
+  top.appendChild(compare);
+  item.appendChild(top);
+  const detail = el('div', 'change-detail hidden');
+  item.appendChild(detail);
+  item._group = group; item._badge = badge; item._compare = compare; item._stat = stat;
+  item._detail = detail; item._path = path; item._args = p.args || {}; item._tool = p.name;
+  group._list.appendChild(item);
+  updateFileGroup(group);
+  S.cards[p.tool_use_id] = item;
+  return item;
+}
+function updateFileToolResult(item, p) {
+  item.className = 'change-item ' + (p.ok ? 'ok' : 'fail');
+  item._badge.textContent = (p.ok ? '成功' : '失败') + ' · ' + p.duration_ms + 'ms';
+  item._badge.className = 'badge ' + (p.ok ? 'ok' : 'fail');
+  let change = p.change || null;
+  if (!change && p.ok && item._tool === 'EditFile' && item._args.old_string !== undefined) {
+    change = { path: item._path, kind: 'modified', before: String(item._args.old_string),
+      after: String(item._args.new_string || ''), snippet: true };
+  }
+  if (!change && p.ok && item._tool === 'WriteFile' && item._args.content !== undefined) {
+    change = { path: item._path, kind: 'created', before: '', after: String(item._args.content) };
+  }
+  if (change) {
+    item._change = Object.assign({}, change, { tool: item._tool, ok: p.ok });
+    S.changes[item._path] = item._change;
+    item._compare.disabled = false;
+    item._compare.title = change.before == null ? '查看文件内容' : '查看修改前后对比';
+    const stat = changeStats(change.before, change.after);
+    item._stat.classList.remove('hidden');
+    item._stat.querySelector('.add').textContent = '+' + stat.added;
+    item._stat.querySelector('.del').textContent = '−' + stat.removed;
+    if (p.ok) {
+      const preview = inlineChangePreview(change);
+      if (preview) item._detail.appendChild(preview);
+    }
+  }
+  if (p.text) item._detail.appendChild(el('pre', 'result', p.text));
+  const raw = el('details', 'raw-details');
+  raw.appendChild(el('summary', null, '调用参数'));
+  raw.appendChild(el('pre', null, JSON.stringify(item._args, null, 2)));
+  item._detail.appendChild(raw);
+  updateFileGroup(item._group);
+}
 function toolCard(p) {
+  if (FILE_TOOLS.has(p.name)) return fileToolCard(p);
   const c = el('details', 'card running');
   c.open = true;
   const head = el('summary', 'head');
   head.appendChild(el('span', 'name', p.name));
-  head.appendChild(el('span', 'argsum', argSummary(p.name, p.args)));
+  const sum = argSummary(p.name, p.args);
+  const filePath = p.args && !p.args.command && (p.args.file_path || p.args.path);
+  if (filePath) {
+    const link = el('span', 'argsum link', sum);
+    link.title = '跳到文件预览：' + filePath;
+    link.tabIndex = 0;
+    link.setAttribute('role', 'button');
+    const jump = (ev) => { ev.stopPropagation(); ev.preventDefault(); jumpToPreview(String(filePath)); };
+    link.onclick = jump;
+    link.onkeydown = (ev) => { if (ev.key === 'Enter' || ev.key === ' ') jump(ev); };
+    head.appendChild(link);
+  } else {
+    head.appendChild(el('span', 'argsum', sum));
+  }
   head.appendChild(el('span', null, '轮 ' + p.round));
   head.appendChild(el('span', 'badge', '运行中'));
   c.appendChild(head);
@@ -107,11 +250,136 @@ function toolCard(p) {
   S.cards[p.tool_use_id] = c;
   return c;
 }
-function card(cls) {
-  const c = el('div', 'card' + (cls ? ' ' + cls : ''));
+function eventCard(kind, tone, title, glyph, badge) {
+  const c = el('div', 'card event-card event-' + kind + ' tone-' + tone);
+  const head = el('div', 'event-head');
+  const mark = el('span', 'event-glyph', glyph);
+  mark.setAttribute('aria-hidden', 'true');
+  head.append(mark, el('span', 'event-title', title));
+  const badgeEl = badge ? el('span', 'event-badge', badge) : null;
+  if (badgeEl) head.appendChild(badgeEl);
+  c.appendChild(head);
+  const body = el('div', 'event-body');
+  c.appendChild(body);
   push(c);
-  return c;
+  return { card: c, head, body, badge: badgeEl };
 }
+function eventMeta(head, text) {
+  head.insertBefore(el('span', 'event-meta', text), head.querySelector('.event-badge'));
+}
+function eventMetric(label, value) {
+  const stat = el('span', 'event-stat');
+  stat.appendChild(el('span', 'event-stat-label', label));
+  stat.appendChild(el('strong', null, value));
+  return stat;
+}
+function eventMetrics(items) {
+  const row = el('div', 'event-metrics');
+  items.forEach(([label, value]) => row.appendChild(eventMetric(label, value)));
+  return row;
+}
+function eventDetails(label, text, open = false) {
+  const d = el('details', 'event-details');
+  if (open) d.open = true;
+  d.appendChild(el('summary', null, label));
+  d.appendChild(el('pre', null, text));
+  return d;
+}
+function fmtEventNumber(value) {
+  return Number(value || 0).toLocaleString('en-US');
+}
+function diffLineArrays(before, after) {
+  const a = diffTextLines(before);
+  const b = diffTextLines(after);
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < a.length - prefix && suffix < b.length - prefix &&
+         a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  return { a: a, b: b, prefix: prefix, aEnd: a.length - suffix, bEnd: b.length - suffix };
+}
+function diffTextLines(value) {
+  const text = String(value == null ? '' : value).replace(/\r\n/g, '\n');
+  if (!text) return [];
+  const lines = text.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+function changeStats(before, after) {
+  if (before == null || after == null) return { added: 0, removed: 0 };
+  const d = diffLineArrays(before, after);
+  return { added: Math.max(0, d.bEnd - d.prefix), removed: Math.max(0, d.aEnd - d.prefix) };
+}
+function inlineChangePreview(change) {
+  if (change.before == null || change.after == null) return null;
+  const d = diffLineArrays(change.before, change.after);
+  const oldLines = d.a.slice(d.prefix, d.aEnd);
+  const newLines = d.b.slice(d.prefix, d.bEnd);
+  if (!oldLines.length && !newLines.length) return null;
+  const box = el('div', 'change-preview');
+  const limit = 80;
+  const append = (lines, start, mode) => {
+    lines.slice(0, limit).forEach((line, i) => {
+      const row = el('div', 'inline-diff ' + mode);
+      row.appendChild(el('span', 'inline-diff-no', start + i + 1));
+      row.appendChild(el('code', null, (mode === 'del' ? '− ' : '+ ') + (line || ' ')));
+      box.appendChild(row);
+    });
+  };
+  append(oldLines, d.prefix, 'del');
+  append(newLines, d.prefix, 'add');
+  if (oldLines.length > limit || newLines.length > limit) {
+    box.appendChild(el('div', 'change-preview-more', '仅展示前 ' + limit + ' 行，点击「对比」查看完整修改。'));
+  }
+  return box;
+}
+function diffPane(title, lines, start, end, mode) {
+  const pane = el('section', 'diff-pane ' + mode);
+  const head = el('div', 'diff-pane-head');
+  head.appendChild(el('span', null, title));
+  head.appendChild(el('span', 'diff-lang', lines.length + ' 行'));
+  pane.appendChild(head);
+  const body = el('div', 'diff-lines');
+  lines.forEach((line, i) => {
+    const row = el('div', 'diff-line' + (i >= start && i < end ? ' changed ' + mode : ''));
+    row.appendChild(el('span', 'diff-no', i + 1));
+    row.appendChild(el('span', 'diff-code', line || ' '));
+    body.appendChild(row);
+  });
+  pane.appendChild(body);
+  return pane;
+}
+function openFileDiff(path, record) {
+  const rec = record || S.changes[path];
+  if (!rec) return;
+  const change = rec.change || rec;
+  $('diffPath').textContent = path;
+  $('diffPath').title = path;
+  const meta = $('diffMeta'); meta.textContent = '';
+  const body = $('diffBody'); body.textContent = '';
+  const before = change.before;
+  const after = change.after;
+  if (before == null || after == null) {
+    meta.appendChild(el('span', 'diff-warning', change.before_truncated || change.after_truncated
+      ? '文件超过 1MB，无法展示完整对比。' : '该历史记录没有可用的修改前内容。'));
+    const preview = el('button', 'ghost mini', '打开当前文件预览');
+    preview.onclick = () => { closeFileDiff(); jumpToPreview(path); };
+    meta.appendChild(preview);
+  } else {
+    const d = diffLineArrays(before, after);
+    const removed = Math.max(0, d.aEnd - d.prefix);
+    const added = Math.max(0, d.bEnd - d.prefix);
+    meta.appendChild(el('span', 'diff-stat del', '−' + removed));
+    meta.appendChild(el('span', 'diff-stat add', '+' + added));
+    meta.appendChild(el('span', 'diff-note', change.snippet ? '编辑片段对比' :
+      change.kind === 'created' ? '新建文件' : '修改前后对比'));
+    body.appendChild(diffPane('修改前', d.a, d.prefix, d.aEnd, 'del'));
+    body.appendChild(diffPane('修改后', d.b, d.prefix, d.bEnd, 'add'));
+  }
+  $('diffModal').classList.remove('hidden');
+  $('diffClose').focus();
+}
+function closeFileDiff() { $('diffModal').classList.add('hidden'); }
 /* /compact、/model 预压缩走 command_result 收尾；轮次结束/出错也要清掉未收尾的压缩中卡片。 */
 function clearCompacting() {
   if (S.compactingCard) { S.compactingCard.remove(); S.compactingCard = null; }
@@ -133,6 +401,12 @@ async function api(path, opts) {
 function setChip(id, text) { $(id).textContent = text; }
 /* 内置 local-stub 仅作内部兜底，界面不展示系统默认模型名。 */
 function modelDisplay(name) { return !name || name === 'local-stub' ? '未配置模型' : name; }
+function fmtCompact(n) {
+  const v = Number(n) || 0;
+  if (v >= 1000000) return (v / 1000000).toFixed(1).replace(/\.0$/, '') + 'm';
+  if (v >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(Math.round(v));
+}
 
 function paintBudget(b) {
   if (!b) return;
@@ -140,9 +414,16 @@ function paintBudget(b) {
   const fill = $('fill');
   fill.style.width = pct.toFixed(1) + '%';
   fill.className = 'fill' + (pct >= 92 ? ' err' : pct >= 80 ? ' warn' : '');
-  $('budgetText').textContent = '窗口 ' + b.total + ' / ' + b.window + '（' + pct.toFixed(1) + '%）'
-    + ' · sys ' + b.system + ' tools ' + b.tools + ' skill ' + b.skills + ' mem ' + b.memory + ' msg ' + b.messages;
-  $('budgetText').title = '口径：' + b.basis;
+  $('budgetText').textContent = pct.toFixed(1) + '% · ' + fmtCompact(b.total) + ' / ' + fmtCompact(b.window);
+  $('budgetText').title = '窗口 ' + b.total + ' / ' + b.window + '（' + pct.toFixed(1) + '%）'
+    + ' · sys ' + b.system + ' tools ' + b.tools + ' skill ' + b.skills + ' mem ' + b.memory + ' msg ' + b.messages
+    + ' · 口径：' + b.basis;
+  $('roundText').classList.toggle('warn', b.round_warning === true);
+  if (b.turn_rounds != null) {
+    S.turnRounds = b.turn_rounds; S.maxRounds = b.max_rounds;
+    $('roundText').textContent = '轮 ' + b.turn_rounds + '/' + b.max_rounds;
+  }
+  $('roundText').title = b.turn_rounds == null ? '' : '本轮 ' + b.turn_rounds + ' / ' + b.max_rounds + ' 轮';
 }
 
 function paintSnapshot(s) {
@@ -151,7 +432,7 @@ function paintSnapshot(s) {
   if (s.title) {
     $('title').textContent = s.title;
     $('title').title = s.title + '（' + s.session_id + '）';
-    document.title = s.title + ' · code-agent';
+    document.title = 'code-agent';
   }
   paintState(s.state);
   paintBudget(s.breakdown);
@@ -168,8 +449,23 @@ function paintSnapshot(s) {
     $('cacheText').textContent = hit == null ? '' : '缓存 ' + (Number(hit) * 100).toFixed(1) + '%';
   }
   $('timeText').textContent = '活跃 ' + Math.round((s.active_ms || 0) / 1000) + 's';
-  $('roundText').textContent = '轮 ' + (s.rounds || 0);
+  $('roundText').textContent = S.turnRounds == null
+    ? '轮 ' + (s.rounds || 0)
+    : '轮 ' + S.turnRounds + '/' + S.maxRounds + '（累计 ' + (s.rounds || 0) + '）';
+  if (s.last_stop_reason === 'max_rounds' && s.can_continue) {
+    S.turnRounds = s.last_turn_rounds; S.maxRounds = s.last_max_rounds;
+    $('roundText').textContent = '轮 ' + S.turnRounds + '/' + S.maxRounds + '（累计 ' + (s.rounds || 0) + '）';
+    ensureContinueAction();
+  }
   $('queueHint').textContent = s.queued ? '排队 ' + s.queued + ' 条' : '';
+  syncApprovals(s.pending_approvals || []);
+}
+
+function syncApprovals(ids) {
+  S.pendingApprovals = new Set(ids || []);
+  Object.keys(S.approvals).forEach((id) => {
+    if (!S.pendingApprovals.has(id)) removeApproval(id);
+  });
 }
 
 function paintState(state) {
@@ -214,9 +510,28 @@ function scheduleRender(live) {
   });
 }
 
+function continueCurrentTurn(go) {
+  if (S.busy || go.disabled) return;
+  go.disabled = true;
+  input.value = '继续当前会话，保留已有上下文，从上次收敛交代的遗留项接着做';
+  send();
+}
+function ensureContinueAction() {
+  if (S.busy || S.continueBtn) return;
+  const body = row('warn', '本轮已达上限', '可在当前会话继续；历史、工作区和任务进度都会保留，工具将自动恢复。');
+  const go = el('button', 'ghost mini loop-continue', '继续当前会话（恢复工具）');
+  go.title = '开启新一轮并恢复工具，不新建会话';
+  go.onclick = () => continueCurrentTurn(go);
+  S.continueBtn = go;
+  body.parentElement.appendChild(go);
+  input.placeholder = '本轮已达上限，点「继续当前会话」或直接发送消息；无需新建会话';
+}
+
 function handle(name, p) {
   switch (name) {
-    case 'hello': break;
+    case 'hello':
+      syncApprovals(p.pending_approvals || []);
+      break;
     case 'replay_notice': if (S.lastEventId) row('warn', '重连补发', p.note); break;
     case 'session_start':
       setChip('sid', p.session_id);
@@ -281,28 +596,39 @@ function handle(name, p) {
     case 'budget': paintBudget(p); break;
     case 'compacting': {
       clearCompacting();
-      const c = card('compacting');
-      const head = el('div', 'head');
-      head.appendChild(el('span', 'spinner'));
-      head.appendChild(el('span', null, '上下文压缩中…（' + (p.trigger || 'auto') + ' · ' + (p.before_tokens || 0) + ' tokens）'));
-      c.appendChild(head);
-      S.compactingCard = c;
+      const trigger = ({ evict: '降级', summary: '摘要', manual: '手动' })[p.trigger] || p.trigger || '自动';
+      const ev = eventCard('compact', 'running', '上下文压缩', '↔', '处理中');
+      eventMeta(ev.head, trigger);
+      ev.body.appendChild(eventMetrics([['压缩前', fmtEventNumber(p.before_tokens) + ' tokens']]));
+      const progress = el('div', 'event-progress');
+      progress.appendChild(el('span'));
+      ev.body.appendChild(progress);
+      S.compactingCard = ev.card;
       break;
     }
     case 'compressed': {
-      let c = S.compactingCard;
-      if (c) { c.className = 'card'; c.textContent = ''; S.compactingCard = null; }
-      else c = card();
-      c.appendChild(el('div', 'head', '上下文压缩 · ' + p.kind + ' · ' + p.before_tokens + ' → ' + p.after_tokens + ' tokens'));
-      if (p.summary) c.appendChild(el('pre', null, p.summary));
-      (p.warnings || []).forEach((w) => row('warn', '压缩告警', w));
+      clearCompacting();
+      const before = Number(p.before_tokens || 0), after = Number(p.after_tokens || 0);
+      const delta = after - before;
+      const warningOnly = !p.kind;
+      const kind = ({ evict: '降级', summary: '摘要' })[p.kind] || p.kind || '告警';
+      const ev = eventCard('compact', warningOnly || delta > 0 ? 'warn' : 'info',
+        warningOnly ? '上下文压缩告警' : '上下文压缩', warningOnly ? '!' : delta <= 0 ? '↓' : '↔',
+        warningOnly ? '需要关注' : delta <= 0 ? '节省 ' + fmtEventNumber(-delta) : '增加 ' + fmtEventNumber(delta));
+      eventMeta(ev.head, kind + (p.merged_previous_summary ? ' · 已合并历史摘要' : ''));
+      ev.body.appendChild(eventMetrics([['压缩前', fmtEventNumber(before)], ['压缩后', fmtEventNumber(after)]]));
+      if (p.summary) ev.body.appendChild(eventDetails('查看压缩摘要', p.summary));
+      if (p.warnings && p.warnings.length) ev.body.appendChild(eventDetails('告警 ' + p.warnings.length, p.warnings.join('\n'), true));
       if (p.breakdown) paintBudget(p.breakdown);
       break;
     }
     case 'tool_call': toolCard(p); break;
     case 'tool_result': {
       const c = S.cards[p.tool_use_id];
-      if (c) {
+      if (c && c.dataset.kind === 'file') {
+        updateFileToolResult(c, p);
+        delete S.cards[p.tool_use_id];
+      } else if (c) {
         c.className = 'card ' + (p.ok ? 'ok' : 'fail');
         const badge = c.querySelector('.badge');
         badge.textContent = (p.ok ? '成功' : '失败') + ' · ' + p.duration_ms + 'ms' + (p.truncated ? ' · 已截断' : '');
@@ -322,51 +648,108 @@ function handle(name, p) {
       (p.warnings || []).forEach((w) => row('warn', 'Hook 告警', w));
       break;
     }
-    case 'permission_ask': addApproval(p); break;
+    case 'permission_ask':
+      if (!p.replayed || S.pendingApprovals.has(p.request_id)) addApproval(p);
+      break;
     case 'permission_result': {
       removeApproval(p.request_id);
-      const denied = p.decision !== 'allow';
-      row(denied ? 'warn' : 'system', '权限判定',
-        (p.tool || '') + ' → ' + p.decision + '（by ' + p.by + '，scope ' + p.scope + '，层 ' + p.layer + '）'
-        + (p.reason ? '：' + p.reason : ''));
+      S.pendingApprovals.delete(p.request_id);
+      const allowed = p.decision === 'allow';
+      const ev = eventCard('permission', allowed ? 'ok' : 'warn', '权限判定', allowed ? '✓' : '×', allowed ? '允许' : '拒绝');
+      eventMeta(ev.head, p.tool || '未知工具');
+      eventMeta(ev.head, [p.by, p.scope, p.layer && '层 ' + p.layer].filter(Boolean).join(' · '));
+      if (p.reason) ev.body.appendChild(el('div', 'event-message', p.reason));
       refresh();
       break;
     }
-    case 'error':
+    case 'error': {
       clearCompacting();
-      row('error', p.code || '错误', (p.message || '') + (p.recoverable === false ? '（不可恢复）' : ''));
+      const loopWarning = p.code === 'E_LOOP_WARN' || p.code === 'E_LOOP_MAX_ROUNDS';
+      const title = ({ E_LOOP_WARN: '轮次预警', E_LOOP_MAX_ROUNDS: '轮次已达上限' })[p.code] || '运行错误';
+      const ev = eventCard('loop', loopWarning ? 'warn' : 'error', title, loopWarning ? '!' : '×', p.code || 'ERROR');
+      ev.body.appendChild(el('div', 'event-message', (p.message || '')
+        + (p.code === 'E_LOOP_MAX_ROUNDS' ? '（当前会话收尾后可继续并恢复工具）'
+          : p.recoverable === false ? '（不可恢复）' : '')));
+      if (p.code === 'E_LOOP_MAX_ROUNDS') {
+        const go = el('button', 'ghost mini loop-continue', '收尾中…');
+        go.disabled = true;
+        go.title = '本轮收尾完成后可继续';
+        go.onclick = () => continueCurrentTurn(go);
+        S.continueBtn = go;
+        ev.body.appendChild(go);
+      }
       break;
+    }
     case 'result': {
       clearCompacting();
-      const bits = ['状态 ' + p.status, 'stop=' + p.stop_reason, '本轮 ' + p.turn_rounds + ' 轮',
-        'token +' + p.prompt_tokens + '/' + p.completion_tokens,
-        '累计 ' + (p.cost_total || 0).toFixed(4), '活跃 ' + Math.round((p.active_ms || 0) / 1000) + 's'];
-      row(p.status === 'SUCCESS' ? 'system' : 'warn', '本轮结束', bits.join(' · '));
-      if (p.team_summary) {
-        const c = card();
-        c.appendChild(el('div', 'head', '团队汇总'));
-        c.appendChild(el('pre', null, JSON.stringify(p.team_summary, null, 2)));
+      finalizeFileGroups(p.turn_rounds);
+      S.fileGroup = null; S.fileGroupRound = null;
+      const success = p.status === 'SUCCESS';
+      const partial = p.status === 'PARTIAL';
+      const statusText = ({ SUCCESS: '成功', PARTIAL: '部分完成', FAILED: '失败', INTERRUPTED: '已中断' })[p.status] || p.status || '已结束';
+      const ev = eventCard('result', success ? 'ok' : partial ? 'warn' : 'error', '本轮结束', success ? '✓' : partial ? '!' : '■', statusText);
+      eventMeta(ev.head, 'stop=' + (p.stop_reason || 'unknown'));
+      ev.body.appendChild(eventMetrics([
+        ['本轮轮次', fmtEventNumber(p.turn_rounds)],
+        ['Token', '+' + fmtEventNumber(p.prompt_tokens) + ' / ' + fmtEventNumber(p.completion_tokens)],
+        ['累计金额', Number(p.cost_total || 0).toFixed(4)],
+        ['活跃', Math.round((p.active_ms || 0) / 1000) + 's']
+      ]));
+      if (p.stop_reason === 'max_rounds' && S.continueBtn) {
+        S.continueBtn.disabled = false;
+        S.continueBtn.textContent = '继续当前会话（恢复工具）';
+        ev.body.appendChild(S.continueBtn);
+        input.placeholder = '本轮已达上限，点「继续当前会话」或直接发送消息；无需新建会话';
       }
+      if (p.stop_reason !== 'max_rounds' && S.continueBtn) {
+        S.continueBtn.remove();
+        S.continueBtn = null;
+        input.placeholder = '给 code-agent 发消息…';
+      }
+      if (p.team_summary) ev.body.appendChild(eventDetails('团队汇总', JSON.stringify(p.team_summary, null, 2)));
       if (S.think) { S.think.el.open = false; S.think = null; }
       refresh();
       break;
     }
     case 'command_result': {
       clearCompacting();
-      const c = card(p.ok ? 'ok' : 'fail');
-      c.appendChild(el('div', 'head', '/' + p.command + ' · ' + p.kind + (p.audited ? ' · 已审计' : '')));
-      if (p.text) c.appendChild(el('pre', null, p.text));
-      if (p.data && Object.keys(p.data).length) c.appendChild(el('pre', null, JSON.stringify(p.data, null, 2)));
-      (p.warnings || []).forEach((w) => row('warn', '命令告警', w));
+      const ev = eventCard('command', p.ok ? 'ok' : 'error', '命令结果', p.ok ? '›' : '×', p.ok ? '成功' : '失败');
+      eventMeta(ev.head, '/' + p.command + (p.kind ? ' · ' + p.kind : ''));
+      if (p.audited) eventMeta(ev.head, '已审计');
+      if (p.text) ev.body.appendChild(eventDetails('查看输出（' + fmtEventNumber(String(p.text).length) + ' 字符）', String(p.text), !p.ok));
+      if (p.data && Object.keys(p.data).length) ev.body.appendChild(eventDetails('结构化数据', JSON.stringify(p.data, null, 2)));
+      (p.warnings || []).forEach((w) => ev.body.appendChild(el('div', 'event-warning', w)));
       if (p.data && p.data.needs_confirm) pendingConfirm = p.command;
       refresh();
       break;
     }
-    case 'subagent_start': row('system', '子 Agent 派发', JSON.stringify(p)); break;
+    case 'subagent_start': {
+      const ev = eventCard('subagent', 'running', '子 Agent 派发', '◇', '运行中');
+      eventMeta(ev.head, p.task_id || '');
+      eventMeta(ev.head, p.type || '子任务');
+      ev.body.appendChild(eventMetrics([
+        ['层级深度', fmtEventNumber(p.depth || 0)]
+      ]));
+      if (p.workspace) ev.body.appendChild(eventDetails('工作区', String(p.workspace)));
+      break;
+    }
     case 'subagent_done': {
-      const c = card(p.status === 'completed' ? 'ok' : 'fail');
-      c.appendChild(el('div', 'head', '子 Agent 回执 · ' + (p.task_id || '') + ' · ' + (p.status || '')));
-      c.appendChild(el('pre', null, JSON.stringify(p, null, 2)));
+      const summary = p.summary || {};
+      const completed = summary.status === 'completed';
+      const ev = eventCard('subagent', completed ? 'ok' : 'error', '子 Agent 回执', completed ? '✓' : '×', ({
+        completed: '已完成', failed: '失败', timeout: '超时', cancelled: '已取消'
+      })[summary.status] || summary.status || '已结束');
+      eventMeta(ev.head, p.task_id || '');
+      const usage = summary.usage || {};
+      ev.body.appendChild(eventMetrics([
+        ['修改文件', fmtEventNumber((p.changed_files || summary.changed_files || []).length)],
+        ['轮次', fmtEventNumber(usage.rounds)],
+        ['Token', fmtEventNumber(Number(usage.prompt_tokens || 0) + Number(usage.completion_tokens || 0))]
+      ]));
+      if (summary.conclusion) ev.body.appendChild(eventDetails('子任务结论', summary.conclusion));
+      if (summary.open_questions && summary.open_questions.length) {
+        ev.body.appendChild(eventDetails('待解决问题 ' + summary.open_questions.length, summary.open_questions.join('\n'), true));
+      }
       break;
     }
     default: break;
@@ -377,6 +760,8 @@ function handle(name, p) {
 let pendingConfirm = null;
 
 function addApproval(p) {
+  if (S.approvals[p.request_id]) return;
+  S.pendingApprovals.add(p.request_id);
   const box = el('div', 'approval');
   box.appendChild(el('div', 'title', '需要审批：' + p.tool));
   box.appendChild(el('div', 'detail', (p.reason || '') + (p.detail ? '\n' + p.detail : '')));
@@ -402,7 +787,7 @@ function addApproval(p) {
   const label = el('span', 'cdlabel');
   cd.append(bar, label);
   box.appendChild(cd);
-  const deadline = Date.now() + total;
+  const deadline = p.expires_at ? Number(p.expires_at) : Date.now() + total;
   const tick = () => {
     const left = Math.max(0, deadline - Date.now());
     const pct = total ? (left / total) * 100 : 0;
@@ -445,6 +830,9 @@ async function runCommand(text) {
 
 /* ── 发送 / 附件 ────────────────────────────────── */
 async function send() {
+  if (S.continueBtn) { S.continueBtn.remove(); S.continueBtn = null; }
+  S.turnRounds = 0;
+  input.placeholder = '给 code-agent 发消息…';
   const raw = input.value;
   const text = S.paste ? raw.replace(PASTE_TOKEN, S.paste) : raw;
   if (!text.trim() && !S.images.length) return;
@@ -520,6 +908,9 @@ async function newSession() {
   adoptSession(s);
 }
 function adoptSession(s) {
+  if (S.continueBtn) { S.continueBtn.remove(); S.continueBtn = null; }
+  S.turnRounds = null; S.maxRounds = null;
+  input.placeholder = '给 code-agent 发消息…';
   S.id = s.session_id;
   S.lastEventId = 0;
   S.live = {}; S.cards = {}; S.think = null;
@@ -531,6 +922,10 @@ function adoptSession(s) {
 }
 function resetStream() {
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
+  S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
+  S.fileGroup = null; S.fileGroupRound = null; S.changes = {};
+  S.pendingApprovals = new Set();
+  input.placeholder = '给 code-agent 发消息…';
   S.live = {}; S.cards = {}; S.think = null;
   Object.keys(S.approvals).forEach(removeApproval);
 }
@@ -540,7 +935,31 @@ async function startFresh() {
   await newSession();
   input.focus();
 }
+function clearCurrentSession() {
+  if (S.es) { S.es.close(); S.es = null; }
+  S.id = null; S.lastEventId = 0; S.workspace = null; S.busy = false; S.continueBtn = null;
+  S.turnRounds = null; S.maxRounds = null;
+  input.placeholder = '给 code-agent 发消息…';
+  resetStream();
+  S.commands = [];
+  setChip('sid', '未连接');
+  $('title').textContent = '新会话'; $('title').removeAttribute('title');
+  document.title = 'code-agent';
+  paintState('IDLE');
+  $('fill').style.width = '0%'; $('fill').className = 'fill';
+  $('budgetText').textContent = '窗口 0 / 0（0.0%）'; $('budgetText').removeAttribute('title');
+  $('costText').textContent = '¥0.0000'; $('costText').removeAttribute('title');
+  $('cacheText').textContent = ''; $('timeText').textContent = '活跃 0s';
+  $('roundText').textContent = '轮 0'; $('roundText').classList.remove('warn'); $('roundText').removeAttribute('title');
+  $('queueHint').textContent = '';
+  if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; }
+  $('monitor').classList.add('hidden');
+  relocateExplorer();
+  showWelcome();
+  input.focus();
+}
 async function switchLive(id) {
+  closeMonitor();
   if (id === S.id) { closeDrawerIfOverlay(); return; }
   resetStream();
   S.id = id;
@@ -552,6 +971,7 @@ async function switchLive(id) {
   closeDrawerIfOverlay();
   clearUnread(id);
   relocateExplorer();
+  loadSessions();
 }
 /* 历史会话就地加载：原 id 续写同一轨迹（POST /reload），不再 /resume 复制新会话。 */
 async function openPersisted(id) {
@@ -633,8 +1053,11 @@ function renderSessionList() {
   const match = (s) => !q || [s.title, s.session_id, s.model, s.mode].join(' ').toLowerCase().includes(q);
   const meta = (s) => s.meta || {};
   const live = S.sessData.live.filter(match);
+  const liveIds = new Set(live.map((s) => s.session_id));
+  const persisted = (S.sessData.persisted || []).filter((s) => !liveIds.has(s.session_id) && match(s));
   const archived = S.sessData.archived.filter(match);
   const all = live.map((s) => [s, 'live'])
+    .concat(persisted.map((s) => [s, 'persisted']))
     .concat(archived.map((s) => [s, 'archived']));
 
   const needs = live.filter((s) => s.pending_approvals > 0);
@@ -658,10 +1081,15 @@ function renderSessionList() {
   });
   const rest = all.filter(([s]) => !meta(s).pinned && !meta(s).group);
   const restLive = rest.filter(([, k]) => k === 'live');
+  const restPersisted = rest.filter(([, k]) => k === 'persisted');
   const restArchived = rest.filter(([, k]) => k === 'archived');
   if (restLive.length) {
     list.appendChild(el('div', 'sess-group', '进行中 · ' + restLive.length));
     restLive.forEach(([s]) => list.appendChild(sessionItem(s, 'live')));
+  }
+  if (restPersisted.length) {
+    list.appendChild(el('div', 'sess-group', '已暂停 · ' + restPersisted.length));
+    restPersisted.slice(0, 80).forEach(([s]) => list.appendChild(sessionItem(s, 'persisted')));
   }
   if (restArchived.length) {
     list.appendChild(el('div', 'sess-group', '已归档 · ' + restArchived.length));
@@ -674,6 +1102,7 @@ function renderSessionList() {
 function sessionItem(s, kind) {
   const id = s.session_id;
   const isLive = kind === 'live';
+  const isArchived = kind === 'archived';
   const meta = s.meta || {};
   const b = el('div', 'sess-item' + (id === S.id ? ' active' : ''));
   const main = el('div', 'sess-main');
@@ -696,7 +1125,7 @@ function sessionItem(s, kind) {
 
   const acts = el('div', 'sess-acts');
   const running = isLive && (s.state === 'RUNNING' || s.state === 'AWAITING_APPROVAL');
-  const stateText = isLive ? s.state : '已归档';
+  const stateText = isLive ? s.state : isArchived ? '已归档' : '已暂停';
   const state = el('span', 'sess-state' + (running ? ' running' : isLive ? ' live' : ''), stateText);
   acts.appendChild(state);
   if (isLive && s.pending_approvals > 0) {
@@ -718,13 +1147,12 @@ function sessionItem(s, kind) {
       ev.stopPropagation();
       try {
         await api('/sessions/' + id, { method: 'DELETE' });
-        if (id === S.id) { await startFresh(); }
+        if (id === S.id) { clearCurrentSession(); }
         loadSessions();
       } catch (e) { row('error', '删除失败', e.message); }
     };
     acts.appendChild(del);
-  } else {
-    // 无历史区：「加载」即恢复（reload 自动 unarchive 并打开），不再提供只移文件不激活的「恢复」
+  } else if (isArchived) {
     const del = el('button', 'ghost mini danger', '删除');
     del.onclick = async (ev) => {
       ev.stopPropagation();
@@ -735,6 +1163,17 @@ function sessionItem(s, kind) {
       } catch (e) { row('error', '删除归档失败', e.message); }
     };
     acts.appendChild(del);
+  } else {
+    const archive = el('button', 'ghost mini', '归档');
+    archive.title = '仅手动归档；加载即可继续';
+    archive.onclick = async (ev) => {
+      ev.stopPropagation();
+      try {
+        await api('/sessions/' + id + '/archive', { method: 'POST' });
+        loadSessions();
+      } catch (e) { row('error', '归档失败', e.message); }
+    };
+    acts.appendChild(archive);
   }
   const more = el('button', 'ghost mini', '⋯');
   more.title = '置顶 / 分组 / 未读';
@@ -789,6 +1228,11 @@ function paintMonitorBadge() {
   $('btnMonitor').textContent = hot ? '监控 · ' + hot : '监控';
   $('btnMonitor').classList.toggle('hot', hot > 0);
 }
+function closeMonitor() {
+  $('monitor').classList.add('hidden');
+  clearInterval(S.monitorTimer);
+  S.monitorTimer = null;
+}
 function toggleMonitor() {
   const m = $('monitor');
   const willOpen = m.classList.contains('hidden');
@@ -799,9 +1243,7 @@ function toggleMonitor() {
     refreshMonitor();
     S.monitorTimer = setInterval(refreshMonitor, 3000);
   } else {
-    m.classList.add('hidden');
-    clearInterval(S.monitorTimer);
-    S.monitorTimer = null;
+    closeMonitor();
   }
 }
 async function refreshMonitor() {
@@ -900,7 +1342,7 @@ function relocateExplorer() {
   paintExplorerRoot();
   if ($('explorer').classList.contains('hidden')) return;
   $('fileSearch').value = '';
-  $('filePreview').classList.add('hidden');
+  hidePreview();
   loadTree('');
 }
 function toggleExplorer() {
@@ -912,7 +1354,7 @@ function toggleExplorer() {
     $('monitor').classList.add('hidden');
     if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; }
     $('fileSearch').value = '';
-    $('filePreview').classList.add('hidden');
+    hidePreview();
     paintExplorerRoot();
     loadTree('');
   }
@@ -966,22 +1408,223 @@ function fmtBytes(n) {
   if (n < 1048576) return (n / 1024).toFixed(1) + 'K';
   return (n / 1048576).toFixed(1) + 'M';
 }
+/* 工具卡路径 → 文件面板：开面板、定位所在目录、打开预览（workspace 外路径由服务端拒绝并明示） */
+function jumpToPreview(path) {
+  if (!S.id) { row('warn', '无法跳转', '先进入会话再浏览文件'); return; }
+  let rel = path;
+  const w = S.workspace || '';
+  if (w && rel.startsWith(w + '/')) rel = rel.slice(w.length + 1);
+  const ex = $('explorer');
+  if (ex.classList.contains('hidden')) {
+    ex.classList.remove('hidden');
+    $('monitor').classList.add('hidden');
+    if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; }
+    paintExplorerRoot();
+  }
+  $('fileSearch').value = '';
+  const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
+  loadTree(dir);
+  previewFile(rel);
+}
+const FP_IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'];
+const FP_CODE_EXTS = new Set(['js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'java', 'py', 'pyw',
+  'go', 'rs', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'cs', 'kt', 'kts', 'swift', 'rb', 'php', 'sh',
+  'bash', 'zsh', 'fish', 'ps1', 'bat', 'cmd', 'sql', 'css', 'scss', 'sass', 'less', 'vue', 'svelte',
+  'dart', 'scala', 'clj', 'cljs', 'ex', 'exs', 'erl', 'hrl', 'hs', 'lhs', 'lua', 'r', 'pl', 'pm',
+  'groovy', 'gradle', 'dockerfile', 'makefile', 'gemfile', 'rake', 'graphql', 'gql', 'proto']);
+const FP_DATA_EXTS = new Set(['json', 'jsonc', 'yaml', 'yml', 'toml', 'xml', 'xsd', 'xsl', 'xslt', 'ini',
+  'cfg', 'conf', 'config', 'properties', 'env', 'editorconfig', 'gitignore', 'gitattributes', 'npmrc']);
+const FP_TEXT_EXTS = new Set(['txt', 'text', 'log', 'out', 'err', 'md', 'markdown', 'rst', 'adoc', 'asciidoc',
+  'html', 'htm', 'csv', 'tsv', 'sql', 'tex']);
+const FP_KEYWORDS = new Set(('as async await break case catch class const continue debugger declare default delete do else enum export extends false finally for from function if implements import in instanceof interface let new null package private protected public readonly return static super switch this throw true try type typeof undefined var void while with yield abstract asserts boolean byte char double final float implements int long native short strictfp synchronized throws transient volatile record sealed permits non-sealed').split(' '));
+let fpState = null;
+function fpExt(path) { const i = path.lastIndexOf('.'); return i < 0 ? '' : path.slice(i + 1).toLowerCase(); }
+function fpBase(path) { return path.split('/').pop().toLowerCase(); }
+function collapsePreview() {
+  $('explorer').classList.remove('preview-expanded');
+  $('fpExpand').textContent = '展开';
+  $('fpExpand').title = '展开预览';
+  $('fpExpand').setAttribute('aria-expanded', 'false');
+}
+function hidePreview() {
+  $('filePreview').classList.add('hidden');
+  $('fpRich').textContent = '';
+  $('explorer').classList.remove('preview-open');
+  collapsePreview();
+}
+function fpHighlight(code, ext) {
+  const markup = ['html', 'htm', 'xml', 'xsd', 'xsl', 'xslt', 'vue', 'svelte'].includes(ext);
+  const hashComment = ['sh', 'bash', 'zsh', 'fish', 'ps1', 'bat', 'cmd', 'py', 'pyw', 'rb', 'php',
+    'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'config', 'properties', 'env', 'makefile',
+    'dockerfile', 'r', 'pl', 'pm'].includes(ext);
+  const comments = '\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*|--[^\\n]*|' + (hashComment ? '#[^\\n]*|' : '');
+  const re = markup ? /<!--[\s\S]*?-->|<\/?[A-Za-z][^>]*>/g
+    : new RegExp(comments + '"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|`(?:\\\\.|[^`\\\\])*`|\\b\\d+(?:\\.\\d+)?\\b|\\b[A-Za-z_$][\\w$]*\\b', 'g');
+  let out = '', last = 0, m;
+  while ((m = re.exec(code)) !== null) {
+    out += MD.esc(code.slice(last, m.index));
+    const t = m[0], rest = code.slice(re.lastIndex);
+    let cls = '';
+    if (markup) cls = t.startsWith('<!--') ? 'tok-comment' : 'tok-tag';
+    else if (t.startsWith('/*') || t.startsWith('//') || t.startsWith('--') || t.startsWith('#')) cls = 'tok-comment';
+    else if (/^["'`]/.test(t)) cls = /^\s*:/.test(rest) ? 'tok-key' : 'tok-string';
+    else if (/^\d/.test(t)) cls = 'tok-number';
+    else if (t === 'true' || t === 'false' || t === 'null' || t === 'undefined') cls = 'tok-literal';
+    else if (FP_KEYWORDS.has(t)) cls = 'tok-keyword';
+    else if (/^\s*:/.test(rest)) cls = 'tok-key';
+    out += '<span class="' + cls + '">' + MD.esc(t) + '</span>';
+    last = re.lastIndex;
+  }
+  return out + MD.esc(code.slice(last));
+}
+function fpParseRows(text, delimiter) {
+  const rows = []; let row = [], cell = '', quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else cell += ch;
+    } else if (ch === '"' && cell === '') quoted = true;
+    else if (ch === delimiter) { row.push(cell); cell = ''; }
+    else if (ch === '\n') { row.push(cell.replace(/\r$/, '')); rows.push(row); row = []; cell = ''; }
+    else cell += ch;
+  }
+  if (cell || row.length) { row.push(cell.replace(/\r$/, '')); rows.push(row); }
+  return rows;
+}
+function fpRenderTable(text, delimiter) {
+  const rows = fpParseRows(text, delimiter);
+  if (!rows.length) return el('div', 'fp-empty', '空表格');
+  const wrap = el('div', 'fp-table-wrap');
+  const table = el('table', 'fp-table');
+  const thead = el('thead'), tr = el('tr');
+  rows[0].forEach((v) => tr.appendChild(el('th', null, v)));
+  thead.appendChild(tr); table.appendChild(thead);
+  const tbody = el('tbody');
+  rows.slice(1, 501).forEach((r) => {
+    const line = el('tr');
+    r.forEach((v) => line.appendChild(el('td', null, v)));
+    tbody.appendChild(line);
+  });
+  table.appendChild(tbody); wrap.appendChild(table);
+  if (rows.length > 501) {
+    fpState.note += ' · 表格仅显示前 500 行（共 ' + (rows.length - 1) + '）';
+    wrap.appendChild(el('div', 'fp-table-note', '表格仅显示前 500 行（共 ' + (rows.length - 1) + '）'));
+  }
+  return wrap;
+}
+function fpFormatLabel(ext) {
+  if (FP_CODE_EXTS.has(ext)) return ext.toUpperCase();
+  if (FP_DATA_EXTS.has(ext)) return ext.toUpperCase();
+  if (ext === 'csv' || ext === 'tsv') return ext.toUpperCase() + ' 表格';
+  return ext ? ext.toUpperCase() : '文本';
+}
 async function previewFile(path) {
+  collapsePreview();
   const pv = $('filePreview');
   pv.classList.remove('hidden');
+  $('explorer').classList.add('preview-open');
   $('fpPath').textContent = path;
-  $('fpBody').textContent = '加载中…';
+  $('fpPath').title = path;
   $('fpNote').textContent = '';
+  const pre = $('fpBody'), rich = $('fpRich'), tog = $('fpToggle');
+  pre.textContent = '加载中…'; pre.classList.remove('hidden'); pre.scrollTop = 0;
+  rich.classList.add('hidden'); rich.textContent = ''; rich.scrollTop = 0;
+  tog.classList.add('hidden');
+  fpState = { path, kind: 'text', content: null, note: '', showSource: false };
+  const ext = fpExt(path);
+  const base = fpBase(path);
+  const namedFormat = ['dockerfile', 'makefile', 'gemfile', 'rake', 'gitignore', 'gitattributes',
+    'npmrc', 'editorconfig'].includes(base) ? base : ext;
+  const textCap = 1000000;
+  const rawUrl = '/api/files/raw?session_id=' + S.id + '&path=' + encodeURIComponent(path);
+  if (FP_IMG_EXTS.includes(ext)) {
+    fpState.kind = 'image';
+    pre.classList.add('hidden'); rich.classList.remove('hidden');
+    const img = el('img', 'fp-img');
+    img.alt = path;
+    img.onload = () => { if (fpState && fpState.path === path) $('fpNote').textContent = ext.toUpperCase() + ' · ' + img.naturalWidth + '×' + img.naturalHeight; };
+    img.onerror = () => { rich.textContent = ''; $('fpNote').textContent = '预览失败：图片无法加载（不存在/越界/超过 10MB）'; };
+    img.src = rawUrl;
+    rich.appendChild(img);
+    return;
+  }
+  if (ext === 'pdf') {
+    fpState.kind = 'pdf';
+    pre.classList.add('hidden'); rich.classList.remove('hidden');
+    const fr = el('iframe', 'fp-frame');
+    fr.src = rawUrl; fr.title = path;
+    rich.appendChild(fr);
+    $('fpNote').textContent = 'PDF · 浏览器内置阅读器渲染（≤10MB）';
+    return;
+  }
   try {
-    const r = await api('/files/content?session_id=' + S.id + '&path=' + encodeURIComponent(path));
-    $('fpBody').textContent = r.content;
-    $('fpNote').textContent = r.truncated
-      ? '已截断：仅前 200KB（共 ' + fmtBytes(r.bytes) + '）'
-      : fmtBytes(r.bytes);
+    const r = await api('/files/content?session_id=' + S.id + '&path=' + encodeURIComponent(path) + '&cap=1000000');
+    if (!fpState || fpState.path !== path) return;
+    fpState.content = r.content;
+    fpState.note = (r.truncated
+      ? '已截断：仅前 ' + fmtBytes(textCap) + '（共 ' + fmtBytes(r.bytes) + '）'
+      : fmtBytes(r.bytes)) + ' · ' + fpFormatLabel(namedFormat);
+    if (namedFormat === 'md' || namedFormat === 'markdown') { fpState.kind = 'md'; fpRenderRich(false); }
+    else if (namedFormat === 'html' || namedFormat === 'htm') { fpState.kind = 'html'; fpRenderRich(false); }
+    else if (namedFormat === 'csv' || namedFormat === 'tsv') {
+      fpState.kind = 'table'; fpState.delimiter = namedFormat === 'csv' ? ',' : '\t'; fpRenderRich(false);
+    } else if (namedFormat === 'json' || namedFormat === 'jsonc') {
+      fpState.kind = 'code'; fpState.ext = 'json';
+      if (namedFormat === 'json') {
+        try { fpState.content = JSON.stringify(JSON.parse(r.content), null, 2); }
+        catch (e) { fpState.note += ' · JSON 格式错误，按原文高亮'; }
+      }
+      fpRenderRich(false);
+    } else if (FP_CODE_EXTS.has(namedFormat) || FP_DATA_EXTS.has(namedFormat)) {
+      fpState.kind = 'code'; fpState.ext = namedFormat; fpRenderRich(false);
+    } else {
+      pre.textContent = r.content;
+      pre.classList.remove('hidden'); rich.classList.add('hidden');
+      $('fpNote').textContent = fpState.note + ' · ' + r.content.split('\n').length + ' 行';
+    }
   } catch (e) {
-    $('fpBody').textContent = '';
+    if (!fpState || fpState.path !== path) return;
+    pre.textContent = '';
     $('fpNote').textContent = '预览失败：' + e.message;
   }
+}
+function fpRenderRich(showSource) {
+  const pre = $('fpBody'), rich = $('fpRich'), tog = $('fpToggle');
+  fpState.showSource = showSource;
+  tog.classList.remove('hidden');
+  tog.textContent = showSource ? (fpState.kind === 'md' ? '渲染' : '预览') : '源码';
+  if (showSource) {
+    rich.classList.add('hidden'); pre.classList.remove('hidden');
+    pre.textContent = fpState.content;
+  } else {
+    pre.classList.add('hidden'); rich.classList.remove('hidden'); rich.textContent = '';
+    if (fpState.kind === 'md') {
+      const b = el('div', 'body md fp-md');
+      b.innerHTML = MD.render(fpState.content);
+      MD.bindCopy(b);
+      rich.appendChild(b);
+    } else if (fpState.kind === 'html') {
+      const fr = el('iframe', 'fp-frame');
+      fr.setAttribute('sandbox', '');
+      fr.srcdoc = fpState.content;
+      fr.title = fpState.path;
+      rich.appendChild(fr);
+    } else if (fpState.kind === 'table') {
+      rich.appendChild(fpRenderTable(fpState.content, fpState.delimiter));
+    } else {
+      const box = el('pre', 'fp-code');
+      const code = el('code');
+      code.innerHTML = fpHighlight(fpState.content, fpState.ext || '');
+      box.appendChild(code);
+      rich.appendChild(box);
+    }
+  }
+  pre.scrollTop = 0;
+  rich.scrollTop = 0;
+  $('fpNote').textContent = fpState.note
+    + (fpState.kind === 'html' && !showSource ? ' · 沙箱预览（脚本已禁用）' : '');
 }
 let fileSearchTimer = null;
 async function runFileSearch() {
@@ -1542,6 +2185,9 @@ input.addEventListener('paste', (ev) => {
   }
 });
 document.addEventListener('keydown', (ev) => {
+  if (!$('diffModal').classList.contains('hidden') && ev.key === 'Escape') {
+    ev.preventDefault(); closeFileDiff(); return;
+  }
   if (ev.target === input) return;
   const id = firstApproval();
   if (id && (ev.key === 'y' || ev.key === 'n')) {
@@ -1565,6 +2211,8 @@ async function interrupt() {
 
 /* ── 按钮装配 ───────────────────────────────────── */
 $('btnSend').onclick = send;
+$('diffClose').onclick = closeFileDiff;
+$('diffModal').onclick = (ev) => { if (ev.target === $('diffModal')) closeFileDiff(); };
 $('btnInterrupt').onclick = interrupt;
 $('btnNew').onclick = startFresh;
 $('btnSessions').onclick = () => { $('drawer').classList.contains('hidden') ? openDrawer() : closeDrawer(); };
@@ -1573,9 +2221,16 @@ $('btnDrawerNew').onclick = () => { closeDrawerIfOverlay(); startFresh(); };
 $('scrim').onclick = () => { closeDrawer(); $('monitor').classList.add('hidden'); if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; } };
 $('btnNeeds').onclick = (ev) => { ev.stopPropagation(); openDrawer(); };
 $('btnFiles').onclick = (ev) => { ev.stopPropagation(); toggleExplorer(); };
-$('btnExplorerClose').onclick = () => $('explorer').classList.add('hidden');
+$('btnExplorerClose').onclick = () => { hidePreview(); $('explorer').classList.add('hidden'); };
 $('btnExplorerRefresh').onclick = () => { $('fileSearch').value = ''; loadTree('', true); };
-$('fpClose').onclick = () => $('filePreview').classList.add('hidden');
+$('fpClose').onclick = hidePreview;
+$('fpExpand').onclick = () => {
+  const expanded = $('explorer').classList.toggle('preview-expanded');
+  $('fpExpand').textContent = expanded ? '收起' : '展开';
+  $('fpExpand').title = expanded ? '收起预览' : '展开预览';
+  $('fpExpand').setAttribute('aria-expanded', String(expanded));
+};
+$('fpToggle').onclick = () => { if (fpState && fpState.content != null) fpRenderRich(!fpState.showSource); };
 $('fileSearch').addEventListener('input', () => {
   clearTimeout(fileSearchTimer);
   fileSearchTimer = setTimeout(runFileSearch, 250);
@@ -1609,8 +2264,9 @@ document.querySelectorAll('.starter').forEach((b) => {
   try {
     const list = await api('/sessions');
     const ts = (s) => s.created_at ? Number(s.created_at) : (Date.parse(s.modified) || 0);
-    // 默认只进用户会话：子代理 task_*、团队成员 team_* 不作为首页入口；无历史区，候选=live+归档
+    // 默认只进用户会话：子代理 task_*、团队成员 team_* 不作为首页入口；候选=进行中+已暂停+已归档
     const all = (list.live || []).filter((s) => !s.parent_id && !s.team_id).map((s) => Object.assign({ live: true }, s))
+      .concat((list.persisted || []).filter((s) => String(s.session_id).startsWith('s_')).map((s) => Object.assign({ live: false }, s)))
       .concat((list.archived || []).filter((s) => String(s.session_id).startsWith('s_')).map((s) => Object.assign({ live: false }, s)));
     all.sort((a, b) => ts(b) - ts(a));
     const latest = all[0];

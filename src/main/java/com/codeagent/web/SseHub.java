@@ -94,7 +94,7 @@ public class SseHub {
         }
     }
 
-    public SseEmitter open(String sessionId, String lastEventId) {
+    public SseEmitter open(String sessionId, String lastEventId, List<String> pendingApprovals) {
         attach(sessionId);
         SseEmitter emitter = new SseEmitter(0L);
         emitters.computeIfAbsent(sessionId, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(emitter);
@@ -103,7 +103,8 @@ public class SseHub {
         long from = parse(lastEventId);
         try {
             emitter.send(SseEmitter.event().name("hello").data(Json.write(Map.of(
-                    "session_id", sessionId, "last_event_id", from))));
+                    "session_id", sessionId, "last_event_id", from,
+                    "pending_approvals", pendingApprovals))));
             replay(sessionId, from, emitter);
         } catch (IOException ex) {
             emitter.complete();

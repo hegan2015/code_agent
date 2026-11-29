@@ -7,6 +7,7 @@ import com.codeagent.hook.HookBus;
 import com.codeagent.hook.HookEvent;
 import com.codeagent.llm.ChatModel;
 import com.codeagent.llm.ModelCatalog;
+import com.codeagent.permission.PermissionChain;
 import com.codeagent.permission.PermissionMode;
 import com.codeagent.store.SessionStore;
 import com.codeagent.tool.ToolContext;
@@ -318,6 +319,8 @@ public class SessionManager {
             String rule = r.tool;
             s.allowRules.add(rule);
             persistRule(s.workspace, rule);
+        } else if ("allow".equals(decision) && "session".equals(sc)) {
+            s.sessionAllows.put(PermissionChain.signature(r.tool, r.args), r.tool);
         }
         r.future.complete("allow".equals(decision));
         Map<String, Object> out = new LinkedHashMap<>();
@@ -400,7 +403,7 @@ public class SessionManager {
     }
 
     /** 原 id 就地加载历史轨迹：续写同一轨迹，不产生新会话副本；归档先移回活跃区。 */
-    public AgentSession reload(String id) {
+    public synchronized AgentSession reload(String id) {
         AgentSession live = sessions.get(id);
         if (live != null) {
             return live;

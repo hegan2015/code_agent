@@ -8,7 +8,7 @@
 | 项 | 约定 | 原因 |
 |---|---|---|
 | 目录 | 只在 `code-agent/` 内改动 | 并行会话同改工作区，跨目录改动易互相覆盖 |
-| 端口 | **8104** 主实例（已占用并登记）；**8105 / 8106 / 8107 / 8108** 仅验收期间临时占用，结束自动释放 | 8080–8099 已被 payment/ride/yiwu/cs/claim/ops 占满；8101/8102 归 quant-pro，**8103 是 quant worker metrics 预留，不得占用** |
+| 端口 | **8104** 主实例（已占用并登记）；**8105 / 8106 / 8111 / 8108** 仅验收期间临时占用，结束自动释放 | 8080–8099 已被 payment/ride/yiwu/cs/claim/ops 占满；8101/8102 归 quant-pro，**8103 是 quant worker metrics 预留，不得占用** |
 | 端口验证 | 启动前 `lsof -nP -iTCP:8104 -sTCP:LISTEN`；`run.sh` 已写 `logs/app.pid`，`stop.sh` 只杀该 PID | 曾把服务端口写成 8103 撞 quant 预留，被记忆里的冲突记录纠正 |
 | 中间件 | **不复用** 3306 MySQL、6379 Redis、9876 RocketMQ、7233 Temporal、9000 MinIO、2181/2182 ZK | 本系统无外部中间件依赖；他人重启中间件不该影响本系统 |
 | 外部服务 | MCP 接入只挂**免费免 key 只读**服务；需 key / 收费 SDK 的先不做 | 与既有交付偏好一致 |

@@ -1,10 +1,16 @@
 package com.codeagent.tool;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /** 工具回执。错误必须可行动、结果必须带证据（详细设计 §1.0）。 */
 public class ToolResult {
+    public static final int MAX_CHANGE_CHARS = 1_000_000;
+
     public boolean ok;
     public String text;
     public boolean truncated;
+    public Map<String, Object> change;
 
     public ToolResult(boolean ok, String text) {
         this.ok = ok;
@@ -21,6 +27,25 @@ public class ToolResult {
 
     public ToolResult truncated() {
         this.truncated = true;
+        return this;
+    }
+
+    public ToolResult change(String path, String kind, String before, String after) {
+        return change(path, kind, before, after,
+                before != null && before.length() > MAX_CHANGE_CHARS,
+                after != null && after.length() > MAX_CHANGE_CHARS);
+    }
+
+    public ToolResult change(String path, String kind, String before, String after,
+                             boolean beforeTruncated, boolean afterTruncated) {
+        Map<String, Object> c = new LinkedHashMap<>();
+        c.put("path", path);
+        c.put("kind", kind);
+        c.put("before", before != null && before.length() <= MAX_CHANGE_CHARS ? before : null);
+        c.put("after", after != null && after.length() <= MAX_CHANGE_CHARS ? after : null);
+        c.put("before_truncated", beforeTruncated);
+        c.put("after_truncated", afterTruncated);
+        this.change = c;
         return this;
     }
 }
