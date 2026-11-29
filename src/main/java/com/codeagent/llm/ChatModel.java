@@ -14,6 +14,11 @@ public interface ChatModel {
 
     int contextWindow();
 
+    /** 最近一次请求的缓存诊断快照（cache_style 与断点数）；不支持的实现返回空 Map。 */
+    default Map<String, Object> lastRequestDiagnostics() {
+        return Map.of();
+    }
+
     /** 流式对话。sink 收增量；返回聚合结果与实测 usage。 */
     ChatResponse call(List<ChatMessage> messages, List<Map<String, Object>> toolSchemas, DeltaSink sink)
             throws ModelException;

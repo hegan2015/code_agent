@@ -30,31 +30,240 @@ public class SessionStore {
     private final Map<String, AtomicLong> seqs = new ConcurrentHashMap<>();
     private final Map<String, StringBuilder> tokenBuffers = new ConcurrentHashMap<>();
     private final Map<String, Object> writeLocks = new ConcurrentHashMap<>();
+    private final Map<String, Path> locations = new ConcurrentHashMap<>();
 
     public SessionStore(AppProps props) {
         this.props = props;
+        migrateLegacy();
     }
 
     public Path dir() {
         return Path.of(props.getHome(), "sessions");
     }
 
+    /** 按项目隔离：sessions/p/<工作区哈希>/，哈希 = sha256(绝对路径 normalize) 前 12 位。 */
+    public static String workspaceHash(String workspace) {
+        String norm = Path.of(workspace == null ? "" : workspace).toAbsolutePath().normalize().toString();
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(norm.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 6; i++) {
+                sb.append(String.format("%02x", d[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 不可用", e);
+        }
+    }
+
+    public Path projectDir(String workspace) {
+        return dir().resolve("p").resolve(workspaceHash(workspace));
+    }
+
+    private Path baseOf(String sessionId) {
+        Path cached = locations.get(sessionId);
+        if (cached != null) {
+            return cached;
+        }
+        Path legacy = dir();
+        if (Files.exists(legacy.resolve(sessionId + ".jsonl"))
+                || Files.exists(legacy.resolve("archive").resolve(sessionId + ".jsonl"))) {
+            locations.put(sessionId, legacy);
+            return legacy;
+        }
+        Path pRoot = dir().resolve("p");
+        try (var st = Files.list(pRoot)) {
+            for (Path p : st.toList()) {
+                if (Files.exists(p.resolve(sessionId + ".jsonl"))
+                        || Files.exists(p.resolve("archive").resolve(sessionId + ".jsonl"))) {
+                    locations.put(sessionId, p);
+                    return p;
+                }
+            }
+        } catch (Exception ignored) {
+            // p/ 不存在视为未定位
+        }
+        return legacy;
+    }
+
+    /** 旧平铺布局一次性迁移到按项目目录（含旧归档区）。 */
+    private synchronized void migrateLegacy() {
+        try {
+            if (!Files.isDirectory(dir())) {
+                return;
+            }
+            try (var st = Files.list(dir())) {
+                for (Path p : st.toList()) {
+                    String n = p.getFileName().toString();
+                    if (!n.endsWith(".jsonl")) {
+                        continue;
+                    }
+                    String sid = n.substring(0, n.length() - 6);
+                    Path base = projectDir(workspaceOfTrajectory(p));
+                    Files.createDirectories(base);
+                    move(p, base.resolve(n));
+                    Path t = dir().resolve(sid + ".title");
+                    if (Files.exists(t)) {
+                        move(t, base.resolve(sid + ".title"));
+                    }
+                    locations.put(sid, base);
+                }
+            }
+            Path oldArchive = dir().resolve("archive");
+            if (Files.isDirectory(oldArchive)) {
+                try (var st = Files.list(oldArchive)) {
+                    for (Path p : st.toList()) {
+                        String n = p.getFileName().toString();
+                        if (!n.endsWith(".jsonl")) {
+                            continue;
+                        }
+                        String sid = n.substring(0, n.length() - 6);
+                        Path base = projectDir(workspaceOfTrajectory(p));
+                        Files.createDirectories(base.resolve("archive"));
+                        move(p, base.resolve("archive").resolve(n));
+                        Path t = oldArchive.resolve(sid + ".title");
+                        if (Files.exists(t)) {
+                            move(t, base.resolve("archive").resolve(sid + ".title"));
+                        }
+                        locations.put(sid, base);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // 迁移失败保留旧布局可读，不阻断启动
+        }
+    }
+
+    private String workspaceOfTrajectory(Path f) {
+        try (var lines = Files.lines(f)) {
+            return lines.limit(5)
+                    .filter(l -> l.contains("\"session_start\""))
+                    .map(l -> {
+                        int i = l.indexOf("\"workspace\":\"");
+                        if (i < 0) {
+                            return "";
+                        }
+                        int from = i + "\"workspace\":\"".length();
+                        int to = l.indexOf('"', from);
+                        return to < 0 ? "" : l.substring(from, to);
+                    })
+                    .filter(s -> !s.isEmpty())
+                    .findFirst().orElse("");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** 归档独立目录：不参与自动保留清理，恢复/导出仍可用。 */
+    public Path archiveDir() {
+        return dir().resolve("archive");
+    }
+
     public Path file(String sessionId) {
-        return dir().resolve(sessionId + ".jsonl");
+        checkId(sessionId);
+        return baseOf(sessionId).resolve(sessionId + ".jsonl");
     }
 
     public Path titleFile(String sessionId) {
         // 防目录遍历:标题侧车只接受内部生成的字母数字_- id(saveTitle/readTitle 对非法 id 静默不落盘)
+        checkId(sessionId);
+        return baseOf(sessionId).resolve(sessionId + ".title");
+    }
+
+    private static void checkId(String sessionId) {
         if (sessionId == null || !sessionId.matches("[A-Za-z0-9_-]+")) {
             throw new IllegalArgumentException("非法会话 id:" + sessionId);
         }
-        return dir().resolve(sessionId + ".title");
+    }
+
+    private static void move(Path src, Path dst) throws Exception {
+        Files.createDirectories(dst.getParent());
+        try {
+            Files.move(src, dst, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+            Files.move(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    public boolean isArchived(String sessionId) {
+        checkId(sessionId);
+        return Files.exists(baseOf(sessionId).resolve("archive").resolve(sessionId + ".jsonl"));
+    }
+
+    /** 归档：轨迹与标题侧车整体移入本项目 archive/。只接受不在册的会话（调用方校验）。 */
+    public synchronized void archive(String sessionId) {
+        checkId(sessionId);
+        if (isArchived(sessionId)) {
+            throw new IllegalStateException("会话已归档：" + sessionId);
+        }
+        Path src = file(sessionId);
+        if (!Files.exists(src)) {
+            throw new IllegalArgumentException("会话轨迹不存在，无法归档：" + sessionId);
+        }
+        Path base = baseOf(sessionId);
+        try {
+            move(src, base.resolve("archive").resolve(sessionId + ".jsonl"));
+            Path t = titleFile(sessionId);
+            if (Files.exists(t)) {
+                move(t, base.resolve("archive").resolve(sessionId + ".title"));
+            }
+            Path meta = base.resolve(sessionId + ".meta.json");
+            if (Files.exists(meta)) {
+                move(meta, base.resolve("archive").resolve(sessionId + ".meta.json"));
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("归档失败：" + e.getMessage(), e);
+        }
+    }
+
+    public synchronized void unarchive(String sessionId) {
+        checkId(sessionId);
+        Path base = baseOf(sessionId);
+        Path src = base.resolve("archive").resolve(sessionId + ".jsonl");
+        if (!Files.exists(src)) {
+            throw new IllegalArgumentException("归档轨迹不存在：" + sessionId);
+        }
+        if (Files.exists(base.resolve(sessionId + ".jsonl"))) {
+            throw new IllegalStateException("活跃目录已存在同名会话：" + sessionId);
+        }
+        try {
+            move(src, base.resolve(sessionId + ".jsonl"));
+            Path t = base.resolve("archive").resolve(sessionId + ".title");
+            if (Files.exists(t)) {
+                move(t, base.resolve(sessionId + ".title"));
+            }
+            Path meta = base.resolve("archive").resolve(sessionId + ".meta.json");
+            if (Files.exists(meta)) {
+                move(meta, base.resolve(sessionId + ".meta.json"));
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("恢复归档失败：" + e.getMessage(), e);
+        }
+    }
+
+    /** 永久删除归档（不可恢复，调用方需用户确认）。 */
+    public synchronized void deleteArchived(String sessionId) {
+        checkId(sessionId);
+        Path base = baseOf(sessionId);
+        Path f = base.resolve("archive").resolve(sessionId + ".jsonl");
+        if (!Files.exists(f)) {
+            throw new IllegalArgumentException("归档轨迹不存在：" + sessionId);
+        }
+        try {
+            Files.delete(f);
+            Files.deleteIfExists(base.resolve("archive").resolve(sessionId + ".title"));
+            Files.deleteIfExists(base.resolve("archive").resolve(sessionId + ".meta.json"));
+        } catch (Exception e) {
+            throw new IllegalStateException("删除归档失败：" + e.getMessage(), e);
+        }
     }
 
     public void saveTitle(String sessionId, String title) {
         try {
-            Files.createDirectories(dir());
-            Files.writeString(titleFile(sessionId), title,
+            Path t = titleFile(sessionId);
+            Files.createDirectories(t.getParent());
+            Files.writeString(t, title,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
         } catch (Exception ignored) {
             // 标题落盘失败不影响会话运行
@@ -64,6 +273,9 @@ public class SessionStore {
     public String readTitle(String sessionId) {
         try {
             Path f = titleFile(sessionId);
+            if (!Files.exists(f)) {
+                f = baseOf(sessionId).resolve("archive").resolve(sessionId + ".title");
+            }
             if (Files.exists(f)) {
                 String t = Files.readString(f).trim();
                 return t.isBlank() ? null : t;
@@ -107,8 +319,10 @@ public class SessionStore {
         Object lock = writeLocks.computeIfAbsent(session.id, k -> new Object());
         synchronized (lock) {
             try {
-                Files.createDirectories(dir());
-                Path f = file(session.id);
+                Path base = projectDir(session.workspace.toString());
+                locations.put(session.id, base);
+                Files.createDirectories(base);
+                Path f = base.resolve(session.id + ".jsonl");
                 if (Files.exists(f) && Files.size(f) > props.getSessionFileMaxBytes()) {
                     session.extra.put("store_oversize", true);
                 }
@@ -122,13 +336,16 @@ public class SessionStore {
 
     public record Restored(List<ChatMessage> history, long promptTokens, long completionTokens,
                            long cacheHit, long cacheMiss, double cost, long activeMs, int rounds,
-                           List<String> loadedSkills, String mode, String workspace,
+                           List<String> loadedSkills, String mode, String model, String workspace,
                            List<String> warnings, boolean incomplete) {
     }
 
     @SuppressWarnings("unchecked")
     public Restored restore(String sessionId) {
         Path f = file(sessionId);
+        if (!Files.exists(f)) {
+            f = baseOf(sessionId).resolve("archive").resolve(sessionId + ".jsonl");
+        }
         if (!Files.exists(f)) {
             throw new IllegalArgumentException(ErrorCode.E_SESSION_NOT_FOUND + ": " + sessionId);
         }
@@ -191,6 +408,7 @@ public class SessionStore {
         long active = 0;
         int rounds = 0;
         String mode = null;
+        String model = null;
         String workspace = null;
         List<String> skills = new ArrayList<>();
         for (int i = 0; i < records.size(); i++) {
@@ -199,6 +417,7 @@ public class SessionStore {
             switch (event) {
                 case "session_start" -> {
                     mode = r.get("mode") instanceof String s ? s : mode;
+                    model = r.get("model") instanceof String s ? s : model;
                     workspace = r.get("workspace") instanceof String s ? s : workspace;
                 }
                 case "result" -> {
@@ -259,7 +478,7 @@ public class SessionStore {
             warnings.add("按轨迹重建技能注册：" + skills);
         }
         seqs.put(sessionId, new AtomicLong(expected - 1));
-        return new Restored(history, prompt, completion, hit, miss, cost, active, rounds, skills, mode, workspace,
+        return new Restored(history, prompt, completion, hit, miss, cost, active, rounds, skills, mode, model, workspace,
                 warnings, incomplete);
     }
 
@@ -293,8 +512,32 @@ public class SessionStore {
     }
 
     public List<Map<String, Object>> list() {
+        List<Map<String, Object>> out = new ArrayList<>(scan(dir()));
+        Path pRoot = dir().resolve("p");
+        try (var st = Files.list(pRoot)) {
+            st.filter(Files::isDirectory).forEach(p -> out.addAll(scan(p)));
+        } catch (Exception ignored) {
+            // p/ 不存在返回 legacy 扫描结果
+        }
+        out.sort((a, b) -> String.valueOf(b.get("modified")).compareTo(String.valueOf(a.get("modified"))));
+        return out;
+    }
+
+    public List<Map<String, Object>> listArchived() {
+        List<Map<String, Object>> out = new ArrayList<>(scan(archiveDir()));
+        Path pRoot = dir().resolve("p");
+        try (var st = Files.list(pRoot)) {
+            st.filter(Files::isDirectory).forEach(p -> out.addAll(scan(p.resolve("archive"))));
+        } catch (Exception ignored) {
+            // p/ 不存在返回 legacy 扫描结果
+        }
+        out.sort((a, b) -> String.valueOf(b.get("modified")).compareTo(String.valueOf(a.get("modified"))));
+        return out;
+    }
+
+    private List<Map<String, Object>> scan(Path d) {
         List<Map<String, Object>> out = new ArrayList<>();
-        try (var st = Files.list(dir())) {
+        try (var st = Files.list(d)) {
             st.filter(p -> p.toString().endsWith(".jsonl")).forEach(p -> {
                 Map<String, Object> m = new LinkedHashMap<>();
                 String name = p.getFileName().toString();
@@ -303,6 +546,14 @@ public class SessionStore {
                 String title = readTitle(sid);
                 if (title != null) {
                     m.put("title", title);
+                }
+                String ws = workspaceOfTrajectory(p);
+                if (!ws.isEmpty()) {
+                    m.put("workspace", ws);
+                }
+                Map<String, Object> meta = readMeta(sid);
+                if (!meta.isEmpty()) {
+                    m.put("meta", meta);
                 }
                 try {
                     m.put("bytes", Files.size(p));
@@ -315,7 +566,6 @@ public class SessionStore {
         } catch (Exception ignored) {
             // 目录不存在返回空列表
         }
-        out.sort((a, b) -> String.valueOf(b.get("modified")).compareTo(String.valueOf(a.get("modified"))));
         return out;
     }
 
@@ -338,6 +588,37 @@ public class SessionStore {
 
     public void resetSeq(String sessionId) {
         seqs.remove(sessionId);
+    }
+
+    /** 会话元数据侧车：置顶/自定义分组/未读标记（Qoder 式侧栏交互）。 */
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> readMeta(String sessionId) {
+        try {
+            Path f = baseOf(sessionId).resolve(sessionId + ".meta.json");
+            if (!Files.exists(f)) {
+                f = baseOf(sessionId).resolve("archive").resolve(sessionId + ".meta.json");
+            }
+            if (Files.exists(f)) {
+                Object o = Json.read(Files.readString(f));
+                if (o instanceof Map<?, ?> m) {
+                    return new LinkedHashMap<>((Map<String, Object>) m);
+                }
+            }
+        } catch (Exception ignored) {
+            // 元数据读不到按空处理
+        }
+        return new LinkedHashMap<>();
+    }
+
+    public void saveMeta(String sessionId, Map<String, Object> meta) {
+        try {
+            Path f = baseOf(sessionId).resolve(sessionId + ".meta.json");
+            Files.createDirectories(f.getParent());
+            Files.writeString(f, Json.write(meta),
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        } catch (Exception ignored) {
+            // 元数据落盘失败不影响会话运行
+        }
     }
 
     public SessionState stateOf(AgentSession s) {

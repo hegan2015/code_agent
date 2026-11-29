@@ -27,15 +27,24 @@ public class OpenAiCompatChatModel implements ChatModel {
     private final String apiKey;
     private final int window;
     private final boolean vision;
+    private final String cacheStyle;
+    private volatile Map<String, Object> lastDiagnostics;
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(15)).build();
 
     public OpenAiCompatChatModel(String name, String baseUrl, String apiKey, int window, boolean vision) {
+        this(name, baseUrl, apiKey, window, vision, "auto");
+    }
+
+    public OpenAiCompatChatModel(String name, String baseUrl, String apiKey, int window, boolean vision,
+                                 String cacheStyle) {
         this.name = name;
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.apiKey = apiKey;
         this.window = window;
         this.vision = vision;
+        this.cacheStyle = cacheStyle == null || cacheStyle.isBlank() ? "auto" : cacheStyle;
+        this.lastDiagnostics = Map.of("cache_style", this.cacheStyle, "cache_breakpoints", 0);
     }
 
     @Override
@@ -51,6 +60,12 @@ public class OpenAiCompatChatModel implements ChatModel {
     @Override
     public int contextWindow() {
         return window;
+    }
+
+    /** 最近一次请求的缓存诊断快照（cache_style 与注入断点数）。volatile 不可变 Map，线程安全。 */
+    @Override
+    public Map<String, Object> lastRequestDiagnostics() {
+        return lastDiagnostics;
     }
 
     @Override
@@ -225,7 +240,38 @@ public class OpenAiCompatChatModel implements ChatModel {
             }
             body.put("tools", tools);
         }
+        int breakpoints = 0;
+        if ("anthropic".equals(cacheStyle)) {
+            breakpoints = injectAnthropicBreakpoints(msgs, body);
+        }
+        lastDiagnostics = Map.of("cache_style", cacheStyle, "cache_breakpoints", breakpoints);
         return body;
+    }
+
+    /** anthropic 风格缓存断点：system 消息改块数组、末工具加 cache_control（经兼容网关透传）；auto 路径不进此方法。 */
+    @SuppressWarnings("unchecked")
+    private int injectAnthropicBreakpoints(List<Map<String, Object>> msgs, Map<String, Object> body) {
+        int breakpoints = 0;
+        Map<String, Object> ephemeral = Map.of("type", "ephemeral");
+        for (Map<String, Object> o : msgs) {
+            if ("system".equals(o.get("role"))) {
+                Object text = o.get("content");
+                Map<String, Object> block = new LinkedHashMap<>();
+                block.put("type", "text");
+                block.put("text", text == null ? "" : text);
+                block.put("cache_control", ephemeral);
+                o.put("content", List.of(block));
+                breakpoints++;
+            }
+        }
+        if (body.get("tools") instanceof List<?> ts && !ts.isEmpty()) {
+            List<Map<String, Object>> tools = (List<Map<String, Object>>) ts;
+            Map<String, Object> last = new LinkedHashMap<>(tools.get(tools.size() - 1));
+            last.put("cache_control", ephemeral);
+            tools.set(tools.size() - 1, last);
+            breakpoints++;
+        }
+        return breakpoints;
     }
 
     @SuppressWarnings("unchecked")

@@ -8,6 +8,8 @@ import com.codeagent.agent.SessionState;
 import com.codeagent.command.Command;
 import com.codeagent.command.CommandRegistry;
 import com.codeagent.config.AppProps;
+import com.codeagent.config.SettingsStore;
+import com.codeagent.index.FileIndex;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.mcp.McpManager;
 import com.codeagent.skill.SkillMeta;
@@ -52,10 +54,13 @@ public class ApiController {
     private final ModelCatalog models;
     private final TeamRunner teams;
     private final AppProps props;
+    private final FileIndex fileIndex;
+    private final SettingsStore settings;
 
     public ApiController(SessionManager sessions, AgentLoop loop, SseHub hub, SessionEventBus bus,
                          CommandRegistry commands, SessionStore store, SkillsLoader skills, McpManager mcp,
-                         ModelCatalog models, TeamRunner teams, AppProps props) {
+                         ModelCatalog models, TeamRunner teams, AppProps props, FileIndex fileIndex,
+                         SettingsStore settings) {
         this.sessions = sessions;
         this.loop = loop;
         this.hub = hub;
@@ -67,6 +72,8 @@ public class ApiController {
         this.models = models;
         this.teams = teams;
         this.props = props;
+        this.fileIndex = fileIndex;
+        this.settings = settings;
     }
 
     @PostMapping("/sessions")
@@ -94,14 +101,48 @@ public class ApiController {
             m.put("cost", s.totalCost());
             m.put("depth", s.depth);
             m.put("team_id", s.teamId);
+            m.put("pending_approvals", s.approvals.values().stream()
+                    .filter(r -> "pending".equals(r.status)).count());
+            m.put("meta", store.readMeta(s.id));
             live.add(m);
         }
-        return Map.of("live", live, "persisted", store.list());
+        return Map.of("live", live, "persisted", store.list(), "archived", store.listArchived());
     }
 
     @GetMapping("/sessions/{id}")
     public Map<String, Object> get(@PathVariable String id) {
         return loop.snapshot(sessions.get(id));
+    }
+
+    /** 置顶 / 自定义分组 / 未读标记。合并写入 meta 侧车，归档随迁。 */
+    @PostMapping("/sessions/{id}/meta")
+    public Map<String, Object> meta(@PathVariable String id, @RequestBody Map<String, Object> body) {
+        boolean known = sessions.all().stream().anyMatch(s -> s.id.equals(id))
+                || store.list().stream().anyMatch(r -> id.equals(r.get("session_id")))
+                || store.listArchived().stream().anyMatch(r -> id.equals(r.get("session_id")));
+        if (!known) {
+            throw new IllegalArgumentException("无此会话：" + id);
+        }
+        Map<String, Object> meta = new LinkedHashMap<>(store.readMeta(id));
+        if (body.containsKey("pinned")) {
+            meta.put("pinned", Boolean.TRUE.equals(body.get("pinned")));
+        }
+        if (body.containsKey("unread")) {
+            meta.put("unread", Boolean.TRUE.equals(body.get("unread")));
+        }
+        if (body.containsKey("group")) {
+            String g = str(body.get("group"));
+            if (g.length() > 40) {
+                throw new IllegalArgumentException("分组名最长 40 字符");
+            }
+            if (g.isBlank()) {
+                meta.remove("group");
+            } else {
+                meta.put("group", g);
+            }
+        }
+        store.saveMeta(id, meta);
+        return Map.of("session_id", id, "meta", meta);
     }
 
     @GetMapping(value = "/sessions/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -132,6 +173,50 @@ public class ApiController {
         sessions.cancel(id);
         hub.detach(id);
         return Map.of("session_id", id, "cancelled", true);
+    }
+
+    /** 归档：轨迹移入 sessions/archive/。仍在册的会话须先 DELETE 结束，避免运行中轨迹被移走。 */
+    @PostMapping("/sessions/{id}/archive")
+    public Map<String, Object> archive(@PathVariable String id) {
+        boolean live = sessions.all().stream().anyMatch(s -> s.id.equals(id));
+        if (live) {
+            throw new IllegalStateException("会话仍在册（可能运行中），请先 DELETE 结束再归档：" + id);
+        }
+        store.archive(id);
+        return Map.of("session_id", id, "archived", true);
+    }
+
+    @PostMapping("/sessions/{id}/unarchive")
+    public Map<String, Object> unarchive(@PathVariable String id) {
+        store.unarchive(id);
+        return Map.of("session_id", id, "archived", false);
+    }
+
+    /** 永久删除归档，不可恢复。 */
+    @DeleteMapping("/archive/{id}")
+    public Map<String, Object> deleteArchived(@PathVariable String id) {
+        store.deleteArchived(id);
+        return Map.of("session_id", id, "deleted", true);
+    }
+
+    /** 任务监控：本会话后台进程清单（状态/退出码/耗时）。 */
+    @GetMapping("/sessions/{id}/tasks")
+    public List<Map<String, Object>> tasks(@PathVariable String id) {
+        AgentSession s = sessions.get(id);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (AgentSession.BackgroundTask t : s.tasks.values()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("task_id", t.taskId);
+            m.put("command", t.command);
+            m.put("status", t.status);
+            m.put("exit_code", t.exitCode);
+            m.put("lost", t.lost);
+            m.put("started_at", t.startedAt);
+            m.put("elapsed_ms", System.currentTimeMillis() - t.startedAt);
+            m.put("log_file", t.logFile == null ? null : t.logFile.toString());
+            out.add(m);
+        }
+        return out;
     }
 
     @GetMapping("/sessions/{id}/approvals")
@@ -241,6 +326,17 @@ public class ApiController {
         }
     }
 
+    /** 就地加载历史会话（原 id 续写），界面「加载」按钮入口；不产生 /resume 式副本。 */
+    @PostMapping("/sessions/{id}/reload")
+    public Map<String, Object> reload(@PathVariable String id) {
+        AgentSession s = sessions.reload(id);
+        hub.attach(s.id);
+        Map<String, Object> out = new LinkedHashMap<>(loop.snapshot(s));
+        out.put("reload_warnings", s.extra.getOrDefault("reload_warnings", List.of()));
+        out.put("reload_incomplete", s.extra.getOrDefault("reload_incomplete", false));
+        return out;
+    }
+
     @PostMapping("/sessions/{id}/resume")
     public Map<String, Object> resume(@PathVariable String id, @RequestBody Map<String, Object> body) {
         String source = str(body.get("source_id"));
@@ -250,6 +346,67 @@ public class ApiController {
         Map<String, Object> r = sessions.resume(source, sessions.get(id));
         hub.attach(id);
         return r;
+    }
+
+    /** 全局设置（用户级 + 项目级 + 合并视图），供压缩/索引/MCP 等配置界面读取。 */
+    @GetMapping("/settings")
+    public Map<String, Object> globalSettings() {
+        Path ws = Path.of(props.getWorkspace());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("user", settings.read(settings.userSettings()));
+        out.put("project", settings.read(settings.projectSettings(ws)));
+        out.put("merged", settings.merged(ws));
+        return out;
+    }
+
+    /** 写用户级设置段：仅开放 compact / index / embedding，其余段走各自专用端点。 */
+    @PostMapping("/settings")
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> updateGlobalSettings(@RequestBody Map<String, Object> body) {
+        for (Map.Entry<String, Object> e : body.entrySet()) {
+            if (!List.of("compact", "index", "embedding").contains(e.getKey())) {
+                throw new IllegalArgumentException("不可经此端点写入设置段：" + e.getKey());
+            }
+            if (!(e.getValue() instanceof Map<?, ?>)) {
+                throw new IllegalArgumentException("设置段 " + e.getKey() + " 必须是对象");
+            }
+            Map<String, Object> sec = (Map<String, Object>) e.getValue();
+            if ("compact".equals(e.getKey())) {
+                validateCompact(sec);
+            }
+            if ("index".equals(e.getKey()) && sec.get("embedder") instanceof String em
+                    && !List.of("auto", "local", "remote").contains(em)) {
+                throw new IllegalArgumentException("index.embedder 须为 auto/local/remote");
+            }
+            if ("embedding".equals(e.getKey()) && sec.get("base_url") instanceof String u
+                    && !u.isBlank() && !u.matches("https?://.+")) {
+                throw new IllegalArgumentException("embedding.base_url 须为 http(s) 地址");
+            }
+            settings.updateUserSection(e.getKey(), sec);
+        }
+        return globalSettings();
+    }
+
+    private void validateCompact(Map<String, Object> sec) {
+        if (sec.containsKey("enabled") && !(sec.get("enabled") instanceof Boolean)
+                && !String.valueOf(sec.get("enabled")).matches("true|false")) {
+            throw new IllegalArgumentException("compact.enabled 须为布尔");
+        }
+        Double ev = ratioOrNull(sec.get("evict_ratio"), "evict_ratio");
+        Double su = ratioOrNull(sec.get("summary_ratio"), "summary_ratio");
+        if (ev != null && su != null && ev >= su) {
+            throw new IllegalArgumentException("compact.evict_ratio 须小于 summary_ratio");
+        }
+    }
+
+    private Double ratioOrNull(Object o, String key) {
+        if (o == null) {
+            return null;
+        }
+        if (o instanceof Number n && n.doubleValue() >= 0.5 && n.doubleValue() <= 0.95) {
+            return n.doubleValue();
+        }
+        throw new IllegalArgumentException("compact." + key + " 须为 0.5..0.95 的数值");
     }
 
     @GetMapping("/commands")
@@ -343,10 +500,46 @@ public class ApiController {
         return Map.of("server", server, "result", mcp.reconnect(server));
     }
 
+    /** 界面化增改 MCP server：写用户级 settings 并热加载。 */
+    @PostMapping("/mcp")
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> upsertMcp(@RequestBody Map<String, Object> body) {
+        String name = str(body.get("name"));
+        Map<String, Object> config;
+        if (body.get("config") instanceof Map<?, ?> m) {
+            config = (Map<String, Object>) m;
+        } else {
+            config = new LinkedHashMap<>(body);
+            config.remove("name");
+        }
+        if (config.isEmpty()) {
+            throw new IllegalArgumentException("config 不能为空");
+        }
+        return mcp.upsertServer(name, config);
+    }
+
+    @DeleteMapping("/mcp/{server}")
+    public Map<String, Object> deleteMcp(@PathVariable String server) {
+        return mcp.removeServer(server);
+    }
+
     @GetMapping("/models")
     public Map<String, Object> modelList() {
         return Map.of("models", models.describe(), "key_dir", models.keyDir().toString(),
                 "note", "Key 只从 " + models.keyDir() + "/<name>.key 或环境变量读取，仓库内不存任何凭据");
+    }
+
+    /** 新增/更新自定义模型。只收连接配置，不收密钥本身。 */
+    @PostMapping("/models")
+    public Map<String, Object> upsertModel(@RequestBody Map<String, Object> body) {
+        Map<String, Object> m = models.upsert(body);
+        return Map.of("model", m, "models", models.describe());
+    }
+
+    @DeleteMapping("/models/{name}")
+    public Map<String, Object> deleteModel(@PathVariable String name) {
+        models.delete(name);
+        return Map.of("deleted", name, "models", models.describe());
     }
 
     @GetMapping("/teams")
@@ -380,6 +573,72 @@ public class ApiController {
             return Map.of("prefix", p, "entries", out, "error", String.valueOf(e.getMessage()));
         }
         return Map.of("prefix", p, "entries", out);
+    }
+
+    /** 文件树：本地索引缓存，path 下 depth 层（1..4），目录可懒加载展开。 */
+    @GetMapping("/files/tree")
+    public Map<String, Object> fileTree(@RequestParam("session_id") String id,
+                                        @RequestParam(value = "path", required = false) String path,
+                                        @RequestParam(value = "depth", defaultValue = "2") int depth,
+                                        @RequestParam(value = "refresh", defaultValue = "false") boolean refresh) {
+        AgentSession s = sessions.get(id);
+        String p = path == null ? "" : path;
+        Path base = s.workspace;
+        if (refresh) {
+            fileIndex.invalidate(base);
+        }
+        if (!p.isEmpty()) {
+            Path dir = base.resolve(p).normalize();
+            if (!dir.startsWith(base) || !Files.isDirectory(dir)) {
+                throw new IllegalArgumentException("目录不存在或越界：" + p);
+            }
+        }
+        return fileIndex.tree(base, p, Math.max(1, Math.min(4, depth)));
+    }
+
+    /** 文件名搜索：索引子串匹配，供浏览面板过滤。 */
+    @GetMapping("/files/search")
+    public Map<String, Object> fileSearch(@RequestParam("session_id") String id,
+                                          @RequestParam("q") String q) {
+        AgentSession s = sessions.get(id);
+        if (q == null || q.isBlank()) {
+            return Map.of("q", "", "entries", List.of());
+        }
+        return Map.of("q", q, "entries", fileIndex.search(s.workspace, q, 100));
+    }
+
+    /** 文件预览：≤200KB 文本；二进制与越界拒绝。 */
+    @GetMapping("/files/content")
+    public Map<String, Object> fileContent(@RequestParam("session_id") String id,
+                                           @RequestParam("path") String path) throws Exception {
+        AgentSession s = sessions.get(id);
+        Path base = s.workspace.toRealPath();
+        Path f = base.resolve(path).normalize();
+        if (!f.startsWith(base) || !Files.isRegularFile(f)) {
+            throw new IllegalArgumentException("文件不存在或越界：" + path);
+        }
+        if (!f.toRealPath().startsWith(base)) {
+            throw new IllegalArgumentException("符号链接越界：" + path);
+        }
+        long size = Files.size(f);
+        int cap = 200_000;
+        byte[] bytes;
+        try (var in = Files.newInputStream(f)) {
+            bytes = in.readNBytes(cap + 1);
+        }
+        for (int i = 0; i < Math.min(bytes.length, 8000); i++) {
+            if (bytes[i] == 0) {
+                throw new IllegalArgumentException("二进制文件不支持预览：" + path);
+            }
+        }
+        boolean truncated = bytes.length > cap;
+        String text = new String(bytes, 0, Math.min(bytes.length, cap), java.nio.charset.StandardCharsets.UTF_8);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("path", path);
+        out.put("bytes", size);
+        out.put("truncated", truncated);
+        out.put("content", text);
+        return out;
     }
 
     @GetMapping("/health")

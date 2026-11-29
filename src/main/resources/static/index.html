@@ -23,9 +23,13 @@
   </div>
   <div class="cost">
     <span id="costText">¥0.0000</span>
+    <span id="cacheText" title="prompt 缓存命中率"></span>
     <span id="timeText">活跃 0s</span>
     <span id="roundText">轮 0</span>
   </div>
+  <button id="btnNeeds" class="ghost hidden" title="跨会话待审批收件箱">Needs Me</button>
+  <button id="btnFiles" class="ghost" title="文件浏览：目录树 / 文件名搜索 / 预览">文件</button>
+  <button id="btnMonitor" class="ghost" title="任务监控：并行会话 / 后台进程 / 团队">监控</button>
   <button id="btnInterrupt" class="ghost" title="Esc">中断</button>
   <button id="btnNew" class="ghost">新会话</button>
 </header>
@@ -44,6 +48,39 @@
   <div id="sessionList" class="session-list"></div>
 </aside>
 <div id="scrim" class="scrim hidden"></div>
+
+<aside id="monitor" class="monitor hidden" aria-label="任务监控">
+  <div class="drawer-head">
+    <span>任务监控</span>
+    <div class="drawer-acts">
+      <button id="btnMonitorRefresh" class="ghost mini">刷新</button>
+      <button id="btnMonitorClose" class="ghost icon" title="关闭">×</button>
+    </div>
+  </div>
+  <div id="monitorBody" class="monitor-body"></div>
+</aside>
+
+<aside id="explorer" class="explorer hidden" aria-label="文件浏览">
+  <div class="drawer-head">
+    <span>文件<span id="exRoot" class="ex-root"></span></span>
+    <div class="drawer-acts">
+      <button id="btnExplorerRefresh" class="ghost mini">刷新</button>
+      <button id="btnExplorerClose" class="ghost icon" title="关闭">×</button>
+    </div>
+  </div>
+  <div class="drawer-search">
+    <input id="fileSearch" type="text" placeholder="搜索文件名…" spellcheck="false">
+  </div>
+  <div id="fileTree" class="file-tree"></div>
+  <div id="filePreview" class="file-preview hidden">
+    <div class="fp-head">
+      <span id="fpPath"></span>
+      <button id="fpClose" class="ghost icon" title="关闭预览">×</button>
+    </div>
+    <pre id="fpBody"></pre>
+    <div id="fpNote" class="gear-mini"></div>
+  </div>
+</aside>
 
 <main id="stream" aria-live="polite">
   <div id="welcome" class="welcome hidden">
@@ -73,7 +110,7 @@
   <input type="file" id="fileInput" accept="image/*" multiple class="hidden">
   <div class="composer-tools">
     <div class="picker">
-      <button id="modelBtn" class="pick-btn" title="切换当前会话模型"><span id="modelLabel">local-stub</span><span class="chev">▾</span></button>
+      <button id="modelBtn" class="pick-btn" title="切换当前会话模型"><span id="modelLabel">未配置模型</span><span class="chev">▾</span></button>
       <div id="modelMenu" class="pick-menu hidden"></div>
     </div>
     <div class="picker">

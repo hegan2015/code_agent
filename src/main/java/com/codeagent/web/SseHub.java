@@ -120,6 +120,11 @@ public class SseHub {
     }
 
     private void replay(String sessionId, long from, SseEmitter emitter) throws IOException {
+        // from=0 表示整段打开（加载历史/切换会话）：轨迹文件是全量来源，环形缓冲只有近期窗口
+        if (from == 0 && Files.exists(store.file(sessionId))) {
+            replayFile(sessionId, emitter);
+            return;
+        }
         Deque<Frame> buf = buffers.get(sessionId);
         if (buf != null) {
             List<Frame> snapshot;
@@ -140,9 +145,14 @@ public class SseHub {
         if (!Files.exists(f)) {
             return;
         }
+        replayFile(sessionId, emitter);
+    }
+
+    private void replayFile(String sessionId, SseEmitter emitter) throws IOException {
+        Path f = store.file(sessionId);
         emitter.send(SseEmitter.event().name("replay_notice").data(Json.write(Map.of(
                 "source", "session_file",
-                "note", "环形缓冲已覆盖不到该 Last-Event-ID，改从轨迹文件补发；token/thinking 增量不落盘，故按整条 message 补发"))));
+                "note", "从轨迹文件补发整段历史；token/thinking 增量不落盘，故按整条 message 补发"))));
         for (String line : Files.readAllLines(f)) {
             if (line.isBlank()) {
                 continue;

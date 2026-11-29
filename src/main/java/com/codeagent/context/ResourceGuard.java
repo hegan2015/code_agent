@@ -101,7 +101,7 @@ public class ResourceGuard {
     }
 
     private int countFiles(Path dir) {
-        try (var st = Files.list(dir)) {
+        try (var st = Files.walk(dir)) {
             return (int) st.filter(Files::isRegularFile).count();
         } catch (Exception e) {
             return 0;
@@ -133,16 +133,26 @@ public class ResourceGuard {
         return out;
     }
 
-    /** 会话轨迹保留：按工作区分组，30 天或最近 N 个，先到先清。只列出，不删。 */
+    /** 会话轨迹保留：按工作区分组，30 天或最近 N 个，先到先清。只列出，不删。归档区不在扫描范围。 */
     public List<Map<String, Object>> expiredSessions(Path sessionsDir) {
         List<Map<String, Object>> out = new ArrayList<>();
         Map<String, List<Path>> byWorkspace = new LinkedHashMap<>();
-        try (var st = Files.list(sessionsDir)) {
-            st.filter(p -> p.toString().endsWith(".jsonl")).forEach(p -> {
-                byWorkspace.computeIfAbsent(workspaceOf(p), k -> new ArrayList<>()).add(p);
-            });
+        List<Path> roots = new ArrayList<>();
+        roots.add(sessionsDir);
+        Path pRoot = sessionsDir.resolve("p");
+        try (var st = Files.list(pRoot)) {
+            st.filter(Files::isDirectory).forEach(roots::add);
         } catch (Exception ignored) {
-            return out;
+            // 无项目目录时只扫 legacy 顶层
+        }
+        for (Path root : roots) {
+            try (var st = Files.list(root)) {
+                st.filter(p -> p.toString().endsWith(".jsonl")).forEach(p -> {
+                    byWorkspace.computeIfAbsent(workspaceOf(p), k -> new ArrayList<>()).add(p);
+                });
+            } catch (Exception ignored) {
+                // 目录不存在跳过
+            }
         }
         long cutoff = System.currentTimeMillis() - props.getSessionRetentionDays() * 86_400_000L;
         for (List<Path> group : byWorkspace.values()) {

@@ -68,6 +68,11 @@ public class CostAccountant {
         parent.childCost += child.totalCost();
     }
 
+    /** 缓存命中率 = cache_hit_tokens / prompt_tokens，保留四位小数；prompt 为 0 时记 0。 */
+    private static double cacheHitRate(long hitTokens, long promptTokens) {
+        return promptTokens <= 0 ? 0d : Math.round(hitTokens * 10000d / promptTokens) / 10000d;
+    }
+
     public Map<String, Object> summary(AgentSession s) {
         PricingTable.Lookup l = pricing.lookup(s.modelName);
         Map<String, Object> m = new LinkedHashMap<>();
@@ -76,6 +81,7 @@ public class CostAccountant {
         m.put("completion_tokens", s.completionTokens);
         m.put("cache_hit_tokens", s.cacheHitTokens);
         m.put("cache_miss_tokens", s.cacheMissTokens);
+        m.put("cache_hit_rate", cacheHitRate(s.cacheHitTokens, s.promptTokens));
         m.put("compaction_calls", s.compactionCalls);
         m.put("usage_basis", s.usageMeasured ? "API 实测 usage" : "本地确定性计数（非 API 实测）");
         m.put("cost_total", s.totalCost());

@@ -95,6 +95,63 @@ public class McpManager {
                 + (errors.containsKey(name) ? "，错误：" + errors.get(name) : "，工具 " + toolCount(name) + " 个");
     }
 
+    /** 界面化增改：写用户级 mcpServers 段并热加载（reconnect 只用缓存配置，故此处同步 configs）。 */
+    public synchronized Map<String, Object> upsertServer(String name, Map<String, Object> raw) {
+        if (name == null || !name.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")) {
+            throw new IllegalArgumentException("server 名非法：须字母数字开头，仅字母数字_-，≤64 字符");
+        }
+        McpServerConfig c = McpServerConfig.parse(name, raw);
+        Map<String, Object> user = userMcpSection();
+        user.put(name, raw);
+        settings.updateUserSection("mcpServers", user);
+        configs.put(name, c);
+        if (c.disabled()) {
+            McpClient old = clients.remove(name);
+            if (old != null) {
+                old.close();
+            }
+            tools.remove(name);
+            states.put(name, "disabled");
+            errors.remove(name);
+        } else {
+            reconnect(name);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("server", name);
+        out.put("state", states.get(name));
+        out.put("tool_count", toolCount(name));
+        if (errors.containsKey(name)) {
+            out.put("error", errors.get(name));
+        }
+        return out;
+    }
+
+    /** 界面化删除：仅允许删用户级条目；项目级配置请到项目 settings.json 修改。 */
+    public synchronized Map<String, Object> removeServer(String name) {
+        Map<String, Object> user = userMcpSection();
+        if (!user.containsKey(name)) {
+            throw new IllegalArgumentException("用户级配置中无此 server：" + name + "（项目级配置不可在界面删除）");
+        }
+        user.remove(name);
+        settings.updateUserSection("mcpServers", user);
+        McpClient old = clients.remove(name);
+        if (old != null) {
+            old.close();
+        }
+        configs.remove(name);
+        tools.remove(name);
+        states.remove(name);
+        errors.remove(name);
+        failures.remove(name);
+        return Map.of("deleted", name);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> userMcpSection() {
+        Object o = settings.read(settings.userSettings()).get("mcpServers");
+        return o instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : new LinkedHashMap<>();
+    }
+
     public int lazyThreshold() {
         return LAZY_THRESHOLD;
     }

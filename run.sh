@@ -63,7 +63,7 @@ echo $! > "$LOG_DIR/app.pid"
 for i in $(seq 1 60); do
   if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
     echo "就绪：http://127.0.0.1:$PORT"
-    echo "默认模型 local-stub（确定性本地桩，零依赖零 Key）。接真实模型见 README「模型与 Key」。"
+    echo "默认模型 $(curl -fsS "http://127.0.0.1:$PORT/api/health" | python3 -c 'import json,sys;print(json.load(sys.stdin)["default_model"])')（codeagent.model，可被 CODEAGENT_MODEL 覆盖）。接真实模型见 README「模型与 Key」。"
     echo "日志：$LOG_DIR/app.log   停止：./stop.sh   验收：./scripts/verify.sh"
     exit 0
   fi

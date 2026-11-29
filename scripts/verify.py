@@ -83,7 +83,13 @@ def req(port, method, path, body=None, timeout=30):
 
 
 def traj(sid, home=MAIN_HOME):
-    f = home / "sessions" / f"{sid}.jsonl"
+    root = home / "sessions"
+    f = root / f"{sid}.jsonl"
+    if not f.exists():
+        # 按项目隔离布局：sessions/p/<工作区哈希>/[archive/]<id>.jsonl
+        hits = list(root.rglob(f"{sid}.jsonl"))
+        if hits:
+            f = hits[0]
     if not f.exists():
         return []
     out = []
@@ -96,7 +102,15 @@ def traj(sid, home=MAIN_HOME):
     return out
 
 
-def new_session(port=MAIN, workspace=None, mode=None, model=None):
+def proj_dir(home, workspace):
+    """镜像 SessionStore.workspaceHash：sha256(绝对规范化路径) 前 12 hex。"""
+    import hashlib
+    h = hashlib.sha256(os.path.abspath(str(workspace)).encode()).hexdigest()[:12]
+    return home / "sessions" / "p" / h
+
+
+def new_session(port=MAIN, workspace=None, mode=None, model="local-stub"):
+    # 验收固定确定性桩，与产品默认模型解耦（产品默认可配真实模型）
     body = {}
     if workspace:
         body["workspace"] = str(workspace)
@@ -216,6 +230,7 @@ def start_aux():
         "--codeagent.max-rounds=4",
         "--codeagent.active-hard-ms=1500",
         "--codeagent.session-hard-cost=0.000001",
+        "--codeagent.model=local-stub",
     ], stdout=log, stderr=log)
     return wait_health(AUX, 90)
 
@@ -236,6 +251,7 @@ def start_headless():
         f"--codeagent.home={HEADLESS_HOME}",
         f"--codeagent.workspace={HEADLESS_HOME / 'workspace'}",
         "--codeagent.headless=true",
+        "--codeagent.model=local-stub",
     ], stdout=log, stderr=log)
     return wait_health(HEADLESS, 90)
 
@@ -282,6 +298,7 @@ def start_priced():
         f"--codeagent.workspace={PRICED_HOME / 'workspace'}",
         f"--codeagent.pricing-file={PRICED_HOME / 'pricing.json'}",
         "--codeagent.session-hard-cost=0.000001",
+        "--codeagent.model=local-stub",
     ], stdout=log, stderr=log)
     return wait_health(PRICED, 90)
 
@@ -313,6 +330,7 @@ def start_compact():
         f"--codeagent.context-window={COMPACT_WINDOW}",
         "--codeagent.active-hard-ms=0",
         "--codeagent.active-soft-ms=0",
+        "--codeagent.model=local-stub",
     ], stdout=log, stderr=log)
     return wait_health(COMPACT, 90)
 
@@ -1053,6 +1071,43 @@ def cap8_perm(ws):
 
     check("AUTO 下敏感路径红线仍生效", sensitive)
 
+    def model_crud():
+        st0, m0 = req(MAIN, "GET", "/models")
+        hidden = st0 == 200 and all(m["name"] != "local-stub" for m in m0["models"])
+        body = {"name": "verify-crud", "base_url": "https://example.invalid/v1",
+                "context_window": 32000, "api_key_env": "VERIFY_CRUD_KEY", "vision": True}
+        st1, r1 = req(MAIN, "POST", "/models", body)
+        got = r1.get("model", {}) if isinstance(r1, dict) else {}
+        created = (st1 == 200 and got.get("name") == "verify-crud"
+                   and got.get("context_window") == 32000 and got.get("vision") is True)
+        st2, m2 = req(MAIN, "GET", "/models")
+        listed = any(m["name"] == "verify-crud" for m in m2["models"])
+        st3, _ = req(MAIN, "POST", "/models", {"name": "local-stub", "base_url": "https://x.invalid"})
+        st4, _ = req(MAIN, "POST", "/models", {"name": "bad name!", "base_url": "https://x.invalid"})
+        st5, _ = req(MAIN, "POST", "/models", {"name": "verify-badurl", "base_url": "ftp://x"})
+        st6, _ = req(MAIN, "DELETE", "/models/verify-crud")
+        st7, m7 = req(MAIN, "GET", "/models")
+        gone = all(m["name"] != "verify-crud" for m in m7["models"])
+        st8, _ = req(MAIN, "DELETE", "/models/verify-crud")
+        ok = (hidden and created and listed and st3 == 400 and st4 == 400 and st5 == 400
+              and st6 == 200 and gone and st8 == 400)
+        return ok, (f"stub隐藏={hidden} 创建={created} 列表={listed} 保留名={st3} "
+                    f"非法名={st4} 非法地址={st5} 删除={st6} 删后消失={gone} 重复删除={st8}")
+
+    check("模型 CRUD：界面隐藏 local-stub + 增删查 + 非法入参拒绝", model_crud)
+
+    def model_crud_usable():
+        st1, _ = req(MAIN, "POST", "/models", {"name": "verify-use", "base_url": "https://example.invalid/v1",
+                                              "context_window": 16000})
+        sid = new_session(workspace=ws, model="verify-use")
+        st2, snap = req(MAIN, "GET", f"/sessions/{sid}")
+        used = snap.get("model") == "verify-use"
+        st3, _ = req(MAIN, "DELETE", "/models/verify-use")
+        return st1 == 200 and st2 == 200 and used and st3 == 200, \
+            f"创建={st1} 会话选用={snap.get('model')} 清理={st3}"
+
+    check("自定义模型可被新会话选用", model_crud_usable)
+
     def approval_timeout():
         sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="ASK")
         ev = turn(AUX, sid, script(("WriteFile", {"path": "timeout.txt", "content": "x"})),
@@ -1107,6 +1162,51 @@ def cap9_compact(ws):
         return ok, f"真实压缩 {len(real)} 次 kinds={kinds}（事件共 {len(comp)} 条）；恢复后可继续且无配对错误={not errs}"
 
     check("阈值触发压缩 + 压缩后配对完整可恢复", compress_and_pairing)
+
+    def compacting_auto():
+        sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        big = "填充内容 " * 400
+        ev = []
+        for batch in range(3):
+            steps = [("WriteFile", {"path": f"cfill{batch}-{i}.txt", "content": big}) for i in range(3)]
+            ev += turn(AUX, sid, script(*steps), home=AUX_HOME, timeout=120)
+        starts = [i for i, e in enumerate(ev) if e.get("event") == "compacting"]
+        dones = [i for i, e in enumerate(ev)
+                 if e.get("event") in ("compressed", "result", "error")]
+        paired = all(any(j > i for j in dones) for i in starts)
+        # kind=null 的 compressed 是「历史不足未压缩」告警通知，不伴随 compacting；
+        # 真实压缩（evict/summary）才必须先有 compacting。
+        real = [i for i, e in enumerate(ev)
+                if e.get("event") == "compressed" and e.get("kind") in ("evict", "summary")]
+        order_ok = all(any(i < j for i in starts) for j in real)
+        ok = bool(starts) and bool(real) and paired and order_ok
+        return ok, f"compacting {len(starts)} 次，均有收尾事件={paired}，真实压缩 {len(real)} 次均先有 compacting={order_ok}"
+
+    check("自动压缩先发 compacting 再发 compressed", compacting_auto)
+
+    def compacting_manual():
+        # 刚被自动摘要过的会话历史太短，会命中「不足可压缩量」守卫而不发 compacting；
+        # 必须用新会话喂足历史（每轮约 4 条，3 轮 > keepRecent+2=8）再手动压缩
+        sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        for i in range(3):
+            turn(AUX, sid, script(("Bash", {"command": f"echo warm-compact-{i}"})), home=AUX_HOME)
+        base = len(traj(sid, AUX_HOME))
+        st, r = req(AUX, "POST", f"/sessions/{sid}/commands", {"input": "/compact"})
+        deadline = time.time() + 30
+        ev = []
+        while time.time() < deadline:
+            ev = traj(sid, AUX_HOME)[base:]
+            if ev_of(ev, "command_result"):
+                break
+            time.sleep(0.2)
+        cs = ev_of(ev, "compacting")
+        ic = next((i for i, e in enumerate(ev) if e.get("event") == "compacting"), None)
+        ir = next((i for i, e in enumerate(ev) if e.get("event") == "command_result"), None)
+        ok = (st == 200 and bool(cs) and cs[0].get("trigger") == "manual"
+              and ic is not None and ir is not None and ic < ir)
+        return ok, f"st={st} trigger={cs[0].get('trigger') if cs else None} compacting先于command_result={ic is not None and ir is not None and ic < ir}"
+
+    check("/compact 发 compacting(manual) 且先于 command_result", compacting_manual)
 
     def todo_survives():
         sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
@@ -1590,12 +1690,19 @@ def cap_extra(ws):
     def session_retention():
         sdir = PRICED_HOME / "sessions"
         sdir.mkdir(parents=True, exist_ok=True)
-        for f in sdir.glob("s_fixture*.jsonl"):
+        # 隔离夹具：清掉往轮验收残留的会话轨迹（含各_project 目录顶层，不动 archive/），
+        # 否则「最旧 N 个」会命中残留会话而非本轮夹具，断言失真
+        for f in list(sdir.glob("*.jsonl")) + list(sdir.glob("*.title")):
             f.unlink()
+        for pd in (sdir / "p").glob("*"):
+            for f in list(pd.glob("*.jsonl")) + list(pd.glob("*.title")) + list(pd.glob("*.meta.json")):
+                f.unlink()
         now = time.time()
         fake_ws = str(PRICED_HOME / "workspace")
+        pdir = proj_dir(PRICED_HOME, fake_ws)
+        pdir.mkdir(parents=True, exist_ok=True)
         for i in range(52):
-            f = sdir / f"s_fixture{i:02d}.jsonl"
+            f = pdir / f"s_fixture{i:02d}.jsonl"
             f.write_text(json.dumps({"seq": 1, "event": "session_start",
                                      "session_id": f"s_fixture{i:02d}", "workspace": fake_ws}) + "\n")
             age = (52 - i) * 60
@@ -1605,8 +1712,8 @@ def cap_extra(ws):
                     {"input": "/clean sessions", "confirm": True})
         d = r.get("data", {})
         deleted = {Path(x["path"]).name for x in d.get("deleted", [])}
-        left = sorted(p.name for p in sdir.glob("s_fixture*.jsonl"))
-        live_kept = (sdir / f"{sid}.jsonl").exists()
+        left = sorted(p.name for p in pdir.glob("s_fixture*.jsonl"))
+        live_kept = (proj_dir(PRICED_HOME, PRICED_HOME / "workspace") / f"{sid}.jsonl").exists()
         ok = (deleted == {"s_fixture00.jsonl", "s_fixture01.jsonl"} and len(left) == 50
               and live_kept and not d.get("failed"))
         return ok, f"52→{len(left)}，删={sorted(deleted)}，在册活会话轨迹仍在={live_kept}"
@@ -1712,6 +1819,404 @@ def cap_extra(ws):
          "属真实模型语义行为，local-stub 无推理能力，无法断言")
 
 
+def cap_new_features(ws):
+    """本轮新增：归档目录 / 并行会话 / 任务监控数据面 / 联网搜索。"""
+    section("15 归档·并行·监控·联网搜索")
+
+    def archive_flow():
+        aws = AUX_HOME / "workspace"
+        sdir = proj_dir(AUX_HOME, aws)
+        adir = sdir / "archive"
+        sid = new_session(port=AUX, workspace=aws, mode="AUTO")
+        turn(AUX, sid, script(("Bash", {"command": "echo archive-me"})), home=AUX_HOME, timeout=60)
+        st_live, _ = req(AUX, "POST", f"/sessions/{sid}/archive")
+        req(AUX, "DELETE", f"/sessions/{sid}")
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            _, lst = req(AUX, "GET", "/sessions")
+            if not any(s["session_id"] == sid for s in lst["live"]):
+                break
+            time.sleep(0.3)
+        st_arch, _ = req(AUX, "POST", f"/sessions/{sid}/archive")
+        moved = (adir / f"{sid}.jsonl").exists() and not (sdir / f"{sid}.jsonl").exists()
+        _, lst = req(AUX, "GET", "/sessions")
+        in_archived = any(s["session_id"] == sid for s in lst["archived"])
+        not_persisted = not any(s["session_id"] == sid for s in lst["persisted"])
+        st_dup, _ = req(AUX, "POST", f"/sessions/{sid}/archive")
+        st_un, _ = req(AUX, "POST", f"/sessions/{sid}/unarchive")
+        back = (sdir / f"{sid}.jsonl").exists() and not (adir / f"{sid}.jsonl").exists()
+        req(AUX, "POST", f"/sessions/{sid}/archive")
+        # 归档态直接恢复：restore 回退读 archive 目录
+        nid = new_session(port=AUX, workspace=aws, mode="AUTO")
+        st_res, _ = req(AUX, "POST", f"/sessions/{nid}/resume", {"source_id": sid})
+        _, snap = req(AUX, "GET", f"/sessions/{nid}")
+        resumed_rounds = snap.get("rounds", 0)
+        req(AUX, "DELETE", f"/sessions/{nid}")
+        st_del, _ = req(AUX, "DELETE", f"/archive/{sid}")
+        gone = not (adir / f"{sid}.jsonl").exists()
+        st_del2, _ = req(AUX, "DELETE", f"/archive/{sid}")
+        ok = (st_live == 409 and st_arch == 200 and moved and in_archived and not_persisted
+              and st_dup == 409 and st_un == 200 and back and st_res == 200 and resumed_rounds >= 1
+              and st_del == 200 and gone and st_del2 == 400)
+        return ok, (f"在册归档={st_live}(期望409) 归档={st_arch} 移入archive={moved} 分组正确={in_archived and not_persisted} "
+                    f"重复归档={st_dup}(期望409) 恢复={st_un} 回迁={back} 归档态resume={st_res}/轮{resumed_rounds} "
+                    f"永久删除={st_del} 文件已删={gone} 再删={st_del2}(期望400)")
+
+    check("归档流程：archive 目录/列表分组/恢复/归档态 resume/永久删除", archive_flow)
+
+    def archive_bad_id():
+        st1, b1 = req(AUX, "POST", "/sessions/bad.id/archive")
+        st2, _ = req(AUX, "DELETE", "/archive/no-such-session")
+        ok = st1 == 400 and st2 == 400
+        return ok, f"非法id={st1}({b1.get('message', '')[:40]}) 不存在={st2}"
+
+    check("归档接口非法 id 与不存在轨迹均 400", archive_bad_id)
+
+    def parallel_sessions():
+        s1 = new_session(workspace=ws, mode="AUTO")
+        s2 = new_session(workspace=ws, mode="AUTO")
+        req(MAIN, "POST", f"/sessions/{s1}/message",
+            {"text": script(("Bash", {"command": "sleep 3 && echo p1"}))})
+        req(MAIN, "POST", f"/sessions/{s2}/message",
+            {"text": script(("Bash", {"command": "sleep 3 && echo p2"}))})
+        deadline = time.time() + 10
+        both_running = False
+        while time.time() < deadline:
+            _, lst = req(MAIN, "GET", "/sessions")
+            states = {s["session_id"]: s["state"] for s in lst["live"]}
+            if states.get(s1) == "RUNNING" and states.get(s2) == "RUNNING":
+                both_running = True
+                break
+            time.sleep(0.2)
+        deadline = time.time() + 60
+        r1 = r2 = None
+        while time.time() < deadline and (r1 is None or r2 is None):
+            if r1 is None:
+                got = ev_of(traj(s1), "result")
+                r1 = got[-1] if got else None
+            if r2 is None:
+                got = ev_of(traj(s2), "result")
+                r2 = got[-1] if got else None
+            time.sleep(0.3)
+        ok = (both_running and r1 and r2 and r1.get("stop_reason") == "completed"
+              and r2.get("stop_reason") == "completed")
+        return ok, (f"同时 RUNNING={both_running} s1={r1.get('stop_reason') if r1 else 'timeout'} "
+                    f"s2={r2.get('stop_reason') if r2 else 'timeout'}")
+
+    check("两个会话并行执行：同时 RUNNING 且各自 completed", parallel_sessions)
+
+    def tasks_endpoint():
+        sid = new_session(workspace=ws, mode="AUTO")
+        ev = turn(MAIN, sid, script(("Bash", {"command": "sleep 2", "run_in_background": True})))
+        texts = " ".join(tool_texts(ev))
+        st, ts = req(MAIN, "GET", f"/sessions/{sid}/tasks")
+        t = next((x for x in ts if x.get("command") == "sleep 2"), {})
+        ok = (st == 200 and len(ts) >= 1 and t.get("task_id") and t.get("status") in ("running", "exited")
+              and isinstance(t.get("elapsed_ms"), int) and t.get("task_id") in texts)
+        return ok, (f"清单 {len(ts)} 条 status={t.get('status')} exit={t.get('exit_code')} "
+                    f"elapsed={t.get('elapsed_ms')}ms tool_result 含 task_id={t.get('task_id') in texts}")
+
+    check("GET /sessions/{id}/tasks 返回后台进程状态与耗时", tasks_endpoint)
+
+    def web_search():
+        reachable = False
+        for probe in ("https://html.duckduckgo.com/html/?q=probe", "https://www.bing.com/search?q=probe"):
+            try:
+                r = urllib.request.Request(probe, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(r, timeout=8) as resp:
+                    if resp.status == 200:
+                        reachable = True
+                        break
+            except Exception:  # noqa: BLE001 - 探测失败即换下一家
+                continue
+        if not reachable:
+            return None, "外网搜索源不可达（DDG/Bing 均失败），跳过真实联网断言"
+        sid = new_session(workspace=ws, mode="ASK")
+        ev = turn(MAIN, sid, script(("WebSearch", {"query": "OpenJDK virtual threads", "max_results": 3})),
+                  timeout=90)
+        texts = " ".join(tool_texts(ev))
+        asks = ev_of(ev, "permission_ask")
+        ok = "来源" in texts and "http" in texts and not asks
+        return ok, f"只读免审批={not asks} 结果片段={texts[:180]}"
+
+    st, ev = None, None
+    try:
+        st, ev = web_search()
+    except Exception as e:  # noqa: BLE001
+        record(False, "WebSearch 真实联网返回结果且只读免审批", f"{type(e).__name__}: {e}")
+    else:
+        if st is None:
+            skip("WebSearch 真实联网返回结果且只读免审批", ev)
+        else:
+            record(bool(st), "WebSearch 真实联网返回结果且只读免审批", ev)
+
+    def web_search_spec():
+        sid = new_session(workspace=ws, mode="AUTO")
+        _, snap = req(MAIN, "GET", f"/sessions/{sid}")
+        tools = snap.get("tools", [])
+        return "WebSearch" in tools, f"会话工具目录含 WebSearch={'WebSearch' in tools}"
+
+    check("WebSearch 已注册进工具目录", web_search_spec)
+
+
+def cap_eight_blocks(ws):
+    """八块：就地加载 / 侧栏标记 / 文件浏览 / MCP CRUD / 语义检索 / 缓存断点 / 压缩配置 / WebFetch。"""
+    section("16 就地加载·标记·文件浏览·MCP·语义·缓存·压缩配置·WebFetch")
+
+    def reload_inplace():
+        aws = AUX_HOME / "workspace"
+        sid = new_session(port=AUX, workspace=aws, mode="AUTO")
+        turn(AUX, sid, script(("Bash", {"command": "echo reload-one"})), home=AUX_HOME)
+        req(AUX, "DELETE", f"/sessions/{sid}")
+        st, snap = req(AUX, "POST", f"/sessions/{sid}/reload")
+        rounds0 = snap.get("rounds", 0)
+        ev2 = turn(AUX, sid, script(("Bash", {"command": "echo reload-two"})), home=AUX_HOME)
+        ev = traj(sid, AUX_HOME)
+        seqs = [e.get("seq") for e in ev if isinstance(e.get("seq"), int)]
+        continuous = seqs == list(range(1, len(seqs) + 1))
+        blob = json.dumps(ev, ensure_ascii=False)
+        both = "reload-one" in blob and "reload-two" in blob
+        pfile = proj_dir(AUX_HOME, aws) / f"{sid}.jsonl"
+        _, lst = req(AUX, "GET", "/sessions")
+        in_live = any(s["session_id"] == sid for s in lst["live"])
+        ok = (st == 200 and rounds0 >= 1 and bool(ev_of(ev2, "result"))
+              and continuous and pfile.exists() and both and in_live)
+        return ok, (f"reload={st} 轮={rounds0} seq连续={continuous} 同轨迹含两轮={both} 在册={in_live}")
+
+    check("历史会话就地加载：原 id 续写同一轨迹、seq 连续、不产生副本", reload_inplace)
+
+    def reload_archived():
+        aws = AUX_HOME / "workspace"
+        sid = new_session(port=AUX, workspace=aws, mode="AUTO")
+        turn(AUX, sid, script(("Bash", {"command": "echo arc-reload"})), home=AUX_HOME)
+        req(AUX, "DELETE", f"/sessions/{sid}")
+        req(AUX, "POST", f"/sessions/{sid}/archive")
+        st, _ = req(AUX, "POST", f"/sessions/{sid}/reload")
+        active = (proj_dir(AUX_HOME, aws) / f"{sid}.jsonl").exists()
+        _, lst = req(AUX, "GET", "/sessions")
+        not_archived = not any(s["session_id"] == sid for s in lst["archived"])
+        ok = st == 200 and active and not_archived
+        return ok, f"归档态加载={st} 移回活跃区={active} 不再列归档={not_archived}"
+
+    check("归档态会话加载自动移回活跃区", reload_archived)
+
+    def meta_marks():
+        sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        st1, _ = req(AUX, "POST", f"/sessions/{sid}/meta",
+                     {"pinned": True, "group": "验收", "unread": True})
+        _, lst = req(AUX, "GET", "/sessions")
+        row = next((s for s in lst["live"] if s["session_id"] == sid), {})
+        m = row.get("meta", {})
+        st2, _ = req(AUX, "POST", f"/sessions/{sid}/meta", {"group": "x" * 41})
+        st3, _ = req(AUX, "POST", "/sessions/no-such/meta", {"pinned": True})
+        req(AUX, "DELETE", f"/sessions/{sid}")
+        _, lst2 = req(AUX, "GET", "/sessions")
+        prow = next((s for s in lst2["persisted"] if s["session_id"] == sid), {})
+        pm = prow.get("meta", {})
+        ok = (st1 == 200 and m.get("pinned") is True and m.get("group") == "验收"
+              and m.get("unread") is True and st2 == 400 and st3 == 400 and pm.get("pinned") is True)
+        return ok, f"live meta={m} 超长分组={st2}(期望400) 不存在={st3}(期望400) 历史列表随迁={pm}"
+
+    check("置顶/分组/未读标记写侧车并随迁历史列表", meta_marks)
+
+    def files_browse():
+        d = ws / "verify-tree-fixture"
+        (d / "sub").mkdir(parents=True, exist_ok=True)
+        (d / "alpha.txt").write_text("ALPHA-CONTENT\nline2\n")
+        (d / "sub" / "beta.md").write_text("# BETA\n")
+        (d / "bin.dat").write_bytes(b"\x00\x01binary")
+        sid = new_session(workspace=ws, mode="AUTO")
+        try:
+            st1, t = req(MAIN, "GET", f"/files/tree?session_id={sid}&path=verify-tree-fixture&depth=2")
+            names = json.dumps(t, ensure_ascii=False)
+            st2, c = req(MAIN, "GET", f"/files/content?session_id={sid}&path=verify-tree-fixture/alpha.txt")
+            st3, s = req(MAIN, "GET", f"/files/search?session_id={sid}&q=beta")
+            st4, _ = req(MAIN, "GET", f"/files/content?session_id={sid}&path=../../etc/passwd")
+            st5, _ = req(MAIN, "GET", f"/files/content?session_id={sid}&path=verify-tree-fixture/bin.dat")
+            ok = (st1 == 200 and "alpha.txt" in names and "sub" in names
+                  and st2 == 200 and "ALPHA-CONTENT" in (c.get("content") or "")
+                  and st3 == 200 and any("beta.md" in e["path"] for e in s.get("entries", []))
+                  and st4 == 400 and st5 == 400)
+            ev = f"tree={st1} preview={st2} search={st3} 越界={st4}(期望400) 二进制={st5}(期望400)"
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+            req(MAIN, "DELETE", f"/sessions/{sid}")
+        return ok, ev
+
+    check("文件树/预览/文件名搜索与越界、二进制拒绝", files_browse)
+
+    def mcp_crud():
+        cfg = {"command": "/bin/echo", "args": ["not-mcp"]}
+        st1, _ = req(MAIN, "POST", "/mcp", {"name": "verify-mcp", "config": cfg})
+        _, stt = req(MAIN, "GET", "/mcp")
+        listed = any(s["name"] == "verify-mcp" for s in stt["servers"])
+        _, gs = req(MAIN, "GET", "/settings")
+        persisted = "verify-mcp" in (gs["user"].get("mcpServers") or {})
+        st2, r2 = req(MAIN, "POST", "/mcp", {"name": "verify-mcp", "config": dict(cfg, disabled=True)})
+        st3, _ = req(MAIN, "DELETE", "/mcp/verify-mcp")
+        _, gs2 = req(MAIN, "GET", "/settings")
+        gone = "verify-mcp" not in (gs2["user"].get("mcpServers") or {})
+        st4, _ = req(MAIN, "DELETE", "/mcp/verify-mcp")
+        st5, _ = req(MAIN, "POST", "/mcp", {"name": "bad name!", "config": cfg})
+        ok = (st1 == 200 and listed and persisted and r2.get("state") == "disabled"
+              and st3 == 200 and gone and st4 == 400 and st5 == 400)
+        return ok, (f"增={st1} 在册={listed} 落用户级={persisted} 禁用={r2.get('state')} "
+                    f"删={st3} 配置已除={gone} 再删={st4}(期望400) 非法名={st5}(期望400)")
+
+    check("MCP 界面增删改：热加载/禁用/用户级落盘/非法名拒绝", mcp_crud)
+
+    def semantic_search():
+        aws = AUX_HOME / "workspace"
+        (aws / "sem-fixture.md").write_text("ZEBRA-QUOKKA semaphore retry backoff policy notes\n")
+        sid = new_session(port=AUX, workspace=aws, mode="AUTO")
+        try:
+            ev = turn(AUX, sid, script(("SemanticSearch", {"query": "ZEBRA-QUOKKA retry backoff"})),
+                      home=AUX_HOME, timeout=120)
+            txt = "\n".join(tool_texts(ev))
+            ok = bool(ev_of(ev, "tool_result")) and "sem-fixture.md" in txt
+        finally:
+            (aws / "sem-fixture.md").unlink(missing_ok=True)
+            req(AUX, "DELETE", f"/sessions/{sid}")
+        return ok, txt[:160]
+
+    check("SemanticSearch 本地兜底命中目标文件", semantic_search)
+
+    def cache_breakpoints():
+        captured = []
+
+        class Capture(BaseHTTPRequestHandler):
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0))
+                captured.append(json.loads(self.rfile.read(n) or b"{}"))
+                body = json.dumps({"id": "c1", "object": "chat.completion",
+                                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "cache-ok"},
+                                                "finish_reason": "stop"}],
+                                   "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Capture)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        _, md = req(MAIN, "GET", "/models")
+        keyfile = Path(md["key_dir"]) / "verify-cache.key"
+        keyfile.parent.mkdir(parents=True, exist_ok=True)
+        keyfile.write_text("verify-dummy-key")
+        os.chmod(keyfile, 0o600)
+        sid = None
+        try:
+            st, _ = req(MAIN, "POST", "/models", {"name": "verify-cache",
+                                                  "base_url": f"http://127.0.0.1:{port}/v1",
+                                                  "cache_style": "anthropic"})
+            sid = new_session(workspace=ws, mode="AUTO", model="verify-cache")
+            turn(MAIN, sid, script(("Bash", {"command": "echo cache-probe"})), timeout=60)
+            body = captured[0] if captured else {}
+            msgs = body.get("messages") or []
+            anth = any(m.get("role") == "system" and isinstance(m.get("content"), list)
+                       and any(isinstance(b, dict) and b.get("cache_control") for b in m["content"])
+                       for m in msgs)
+            tools = body.get("tools") or []
+            tool_bp = bool(tools) and isinstance(tools[-1], dict) and bool(tools[-1].get("cache_control"))
+            _, snap = req(MAIN, "GET", f"/sessions/{sid}")
+            rate = (snap.get("cost") or {}).get("cache_hit_rate")
+            ok = st == 200 and anth and tool_bp and rate is not None
+            ev = f"system块cache_control={anth} 末tool cache_control={tool_bp} cache_hit_rate={rate}"
+        finally:
+            if sid:
+                req(MAIN, "DELETE", f"/sessions/{sid}")
+            req(MAIN, "DELETE", "/models/verify-cache")
+            keyfile.unlink(missing_ok=True)
+            srv.shutdown()
+        return ok, ev
+
+    check("Anthropic 缓存断点进请求体且命中率进面板", cache_breakpoints)
+
+    def compact_config():
+        # fixture 文件名带本轮随机后缀：AUX workspace 跨轮不清理，重名会触发 WriteFile 读前写保护
+        nonce = os.urandom(3).hex()
+        st0, _ = req(AUX, "POST", "/settings", {"compact": {"enabled": False}})
+        sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        big = "填充内容 " * 400
+        ev = []
+        for b in range(3):
+            ev += turn(AUX, sid, script(*[("WriteFile", {"path": f"ccfg{b}-{i}-{nonce}.txt", "content": big})
+                                          for i in range(3)]), home=AUX_HOME, timeout=120)
+        no_auto = not ev_of(ev, "compacting")
+        base = len(traj(sid, AUX_HOME))
+        st1, _ = req(AUX, "POST", f"/sessions/{sid}/commands", {"input": "/compact"})
+        deadline = time.time() + 30
+        ev2 = []
+        while time.time() < deadline:
+            ev2 = traj(sid, AUX_HOME)[base:]
+            if ev_of(ev2, "command_result"):
+                break
+            time.sleep(0.2)
+        manual_ok = bool(ev_of(ev2, "compacting"))
+        st2, _ = req(AUX, "POST", "/settings",
+                     {"compact": {"enabled": True, "evict_ratio": 0.5, "summary_ratio": 0.6}})
+        sid2 = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        ev3 = []
+        for b in range(4):
+            ev3 += turn(AUX, sid2, script(*[("WriteFile", {"path": f"ccfg2-{b}-{i}-{nonce}.txt", "content": big})
+                                            for i in range(3)]), home=AUX_HOME, timeout=120)
+        comps = [e for e in ev3 if e.get("event") == "compressed" and e.get("kind") == "summary"]
+        merged = any(e.get("merged_previous_summary") is True for e in comps)
+        st3, _ = req(AUX, "POST", "/settings", {"compact": {"evict_ratio": 0.9, "summary_ratio": 0.6}})
+        req(AUX, "POST", "/settings", {"compact": {"enabled": True}})
+        ok = (st0 == 200 and no_auto and st1 == 200 and manual_ok and st2 == 200
+              and bool(comps) and merged and st3 == 400)
+        return ok, (f"关闭后无自动={no_auto} 手动仍可用={manual_ok} summary {len(comps)} 次 "
+                    f"增量合并={merged} 非法阈值={st3}(期望400)")
+
+    check("压缩开关/阈值覆盖/增量摘要合并标志", compact_config)
+
+    def webfetch_local():
+        html = ("<html><head><title>WF-TITLE</title><script>SECRET-JS</script></head><body>"
+                + "<p>WF-BODY paragraph</p>" * 300 + "</body></html>")
+
+        class WF(BaseHTTPRequestHandler):
+            def do_GET(self):
+                b = html.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def log_message(self, *a):
+                pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), WF)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        try:
+            ev = turn(AUX, sid, script(("WebFetch", {"url": f"http://127.0.0.1:{port}/page"})),
+                      home=AUX_HOME, timeout=60)
+            txt = "\n".join(tool_texts(ev))
+            clean = "WF-TITLE" in txt and "SECRET-JS" not in txt and "WF-BODY" in txt
+            ev2 = turn(AUX, sid, script(("WebFetch", {"url": f"http://127.0.0.1:{port}/page", "max_chars": 1000})),
+                       home=AUX_HOME, timeout=60)
+            trunc = "截断" in "\n".join(tool_texts(ev2))
+            ev3 = turn(AUX, sid, script(("WebFetch", {"url": "ftp://127.0.0.1/x"})),
+                       home=AUX_HOME, timeout=60)
+            bad = any(not e.get("ok") for e in ev_of(ev3, "tool_result"))
+            ok = clean and trunc and bad
+            ev = f"正文提取去脚本={clean} 截断提示={trunc} 非法协议拒绝={bad}"
+        finally:
+            srv.shutdown()
+            req(AUX, "DELETE", f"/sessions/{sid}")
+        return ok, ev
+
+    check("WebFetch 正文提取/去脚本/截断提示/协议校验", webfetch_local)
+
+
 def main():
     if not wait_health(MAIN, 10):
         print(f"主实例未就绪（端口 {MAIN}）。请先 ./run.sh", file=sys.stderr)
@@ -1745,6 +2250,8 @@ def main():
         cap12_worktree(ws)
         cap13_teams(ws)
         cap_extra(ws)
+        cap_new_features(ws)
+        cap_eight_blocks(ws)
     finally:
         stop_aux()
         stop_headless()

@@ -52,7 +52,8 @@ public class ModelCatalog {
         }
         int window = def.get("context_window") instanceof Number n ? n.intValue() : 128_000;
         boolean vision = Boolean.TRUE.equals(def.get("vision"));
-        return new OpenAiCompatChatModel(name, baseUrl, key, window, vision);
+        String cacheStyle = String.valueOf(def.getOrDefault("cache_style", "auto"));
+        return new OpenAiCompatChatModel(name, baseUrl, key, window, vision, cacheStyle);
     }
 
     @SuppressWarnings("unchecked")
@@ -83,26 +84,83 @@ public class ModelCatalog {
         return out;
     }
 
+    /** 界面目录：只列用户自定义模型，内置 local-stub 仅作内部默认与验收兜底，不对外展示。 */
     public List<Map<String, Object>> describe() {
         List<Map<String, Object>> out = new ArrayList<>();
-        for (String n : names()) {
+        for (String n : settings.section(Path.of(props.getWorkspace()), "models").keySet()) {
+            Map<String, Object> def = definition(n);
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("name", n);
-            if ("local-stub".equals(n)) {
-                m.put("kind", "本地确定性模型（非真实 LLM，免 key）");
-                m.put("context_window", stub.contextWindow());
-                m.put("vision", false);
-                m.put("measured_usage", false);
-            } else {
-                Map<String, Object> def = definition(n);
-                m.put("kind", "OpenAI 兼容远程模型");
-                m.put("context_window", def.get("context_window"));
-                m.put("vision", Boolean.TRUE.equals(def.get("vision")));
-                m.put("measured_usage", true);
-                m.put("key_configured", readKey(n, def) != null);
-            }
+            m.put("kind", "OpenAI 兼容远程模型");
+            m.put("base_url", def.getOrDefault("base_url", ""));
+            m.put("api_key_env", def.getOrDefault("api_key_env", "CODEAGENT_API_KEY"));
+            m.put("context_window", def.get("context_window"));
+            m.put("vision", Boolean.TRUE.equals(def.get("vision")));
+            m.put("cache_style", def.getOrDefault("cache_style", "auto"));
+            m.put("measured_usage", true);
+            m.put("key_configured", readKey(n, def) != null);
             out.add(m);
         }
         return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> userModels() {
+        Object o = settings.read(settings.userSettings()).get("models");
+        return o instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : new LinkedHashMap<>();
+    }
+
+    private static final java.util.regex.Pattern NAME = java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
+    private static final java.util.regex.Pattern ENV = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+
+    /** 新增/更新自定义模型（写用户级 settings.json）。密钥不入界面，只声明环境变量名或落盘文件。 */
+    public synchronized Map<String, Object> upsert(Map<String, Object> body) {
+        String name = String.valueOf(body.getOrDefault("name", "")).trim();
+        if (!NAME.matcher(name).matches()) {
+            throw new IllegalArgumentException("模型名需匹配 [A-Za-z0-9][A-Za-z0-9_-]{0,63}");
+        }
+        if ("local-stub".equals(name)) {
+            throw new IllegalArgumentException("local-stub 为内置保留名，不可配置");
+        }
+        String baseUrl = String.valueOf(body.getOrDefault("base_url", "")).trim();
+        if (!baseUrl.matches("https?://.+")) {
+            throw new IllegalArgumentException("base_url 必填，且需为 http(s) 地址");
+        }
+        int window = body.get("context_window") instanceof Number n ? n.intValue() : 128_000;
+        if (window < 1024 || window > 4_000_000) {
+            throw new IllegalArgumentException("context_window 需在 1024~4000000 之间");
+        }
+        String env = String.valueOf(body.getOrDefault("api_key_env", "CODEAGENT_API_KEY")).trim();
+        if (env.isBlank()) {
+            env = "CODEAGENT_API_KEY";
+        }
+        if (!ENV.matcher(env).matches()) {
+            throw new IllegalArgumentException("api_key_env 需为合法环境变量名");
+        }
+        String cacheStyle = String.valueOf(body.getOrDefault("cache_style", "auto")).trim();
+        if (cacheStyle.isBlank()) {
+            cacheStyle = "auto";
+        }
+        if (!"auto".equals(cacheStyle) && !"anthropic".equals(cacheStyle)) {
+            throw new IllegalArgumentException("cache_style 仅支持 auto / anthropic");
+        }
+        Map<String, Object> def = new LinkedHashMap<>();
+        def.put("base_url", baseUrl);
+        def.put("context_window", window);
+        def.put("vision", Boolean.TRUE.equals(body.get("vision")));
+        def.put("api_key_env", env);
+        def.put("cache_style", cacheStyle);
+        Map<String, Object> models = userModels();
+        models.put(name, def);
+        settings.updateUserSection("models", models);
+        return describe().stream().filter(m -> name.equals(m.get("name"))).findFirst().orElseThrow();
+    }
+
+    public synchronized void delete(String name) {
+        Map<String, Object> models = userModels();
+        if (models.remove(name) == null) {
+            throw new IllegalArgumentException("模型不存在：" + name);
+        }
+        settings.updateUserSection("models", models);
     }
 }

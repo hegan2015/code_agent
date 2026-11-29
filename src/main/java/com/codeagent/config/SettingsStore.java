@@ -40,6 +40,26 @@ public class SettingsStore {
         }
     }
 
+    /** 写入用户级 settings.json 的某个段（原子替换），供模型配置等界面管理使用。 */
+    public synchronized void updateUserSection(String key, Map<String, Object> value) {
+        Path file = userSettings();
+        Map<String, Object> all = read(file);
+        all.put(key, value);
+        try {
+            Files.createDirectories(file.getParent());
+            Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
+            Files.writeString(tmp, Json.write(all));
+            try {
+                Files.move(tmp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException("写入 " + file + " 失败：" + e.getMessage(), e);
+        }
+    }
+
     /** 项目级覆盖用户级（同名 key 整体覆盖，不做深合并，避免歧义）。 */
     public Map<String, Object> merged(Path workspace) {
         Map<String, Object> out = new LinkedHashMap<>(read(userSettings()));

@@ -392,6 +392,56 @@ public class SessionManager {
         return out;
     }
 
+    /** 原 id 就地加载历史轨迹：续写同一轨迹，不产生新会话副本；归档先移回活跃区。 */
+    public AgentSession reload(String id) {
+        AgentSession live = sessions.get(id);
+        if (live != null) {
+            return live;
+        }
+        if (store.isArchived(id)) {
+            store.unarchive(id);
+        }
+        SessionStore.Restored r = store.restore(id);
+        Path ws = Path.of(r.workspace() == null || r.workspace().isBlank() ? props.getWorkspace() : r.workspace())
+                .toAbsolutePath().normalize();
+        if (!Files.isDirectory(ws)) {
+            throw new IllegalStateException(ErrorCode.E_WORKSPACE_MISSING + ": 原工作区已不存在 " + ws
+                    + "，拒绝加载。请先恢复目录或新建会话。");
+        }
+        AgentSession s = new AgentSession(id, ws, r.model() == null || r.model().isBlank() ? props.getModel() : r.model());
+        s.mode = PermissionMode.parse(r.mode());
+        s.softCost = props.getSessionSoftCost();
+        s.hardCost = props.getSessionHardCost();
+        s.activeSoftMs = props.getActiveSoftMs();
+        s.activeHardMs = props.getActiveHardMs();
+        loadRules(s);
+        synchronized (s.history) {
+            s.history.addAll(r.history());
+        }
+        s.promptTokens = r.promptTokens();
+        s.completionTokens = r.completionTokens();
+        s.cacheHitTokens = r.cacheHit();
+        s.cacheMissTokens = r.cacheMiss();
+        s.cost = r.cost();
+        s.activeMs = r.activeMs();
+        s.rounds.set(r.rounds());
+        s.loadedSkills.addAll(r.loadedSkills());
+        s.title = store.readTitle(id);
+        s.state = SessionState.IDLE;
+        s.extra.put("reload_warnings", r.warnings());
+        s.extra.put("reload_incomplete", r.incomplete());
+        register(s);
+        Map<String, Object> start = new LinkedHashMap<>();
+        start.put("session_id", id);
+        start.put("workspace", ws.toString());
+        start.put("mode", s.mode.name());
+        start.put("model", s.modelName);
+        start.put("reloaded", true);
+        bus.emit(id, "session_start", start);
+        bus.emit(id, "phase", Map.of("state", SessionState.IDLE.name()));
+        return s;
+    }
+
     public void clear(AgentSession s) {
         synchronized (s.history) {
             s.history.clear();

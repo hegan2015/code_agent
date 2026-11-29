@@ -6,6 +6,12 @@ server:
 spring:
   application:
     name: code-agent
+  web:
+    resources:
+      cache:
+        cachecontrol:
+          # 本地工具前端迭代频繁：禁浏览器缓存，避免旧版 app.js/app.css 残留
+          no-store: true
   mvc:
     async:
       request-timeout: -1
@@ -15,7 +21,7 @@ spring:
 codeagent:
   home: ${user.home}/.codeagent
   workspace: ${user.dir}/workspace
-  model: local-stub
+  model: deepseek-flash
   max-rounds: 50
   context-window: 128000
   keep-recent: 6

@@ -2,6 +2,7 @@ package com.codeagent.context;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
+import com.codeagent.config.SettingsStore;
 import com.codeagent.hook.HookBus;
 import com.codeagent.hook.HookEvent;
 import com.codeagent.llm.ChatMessage;
@@ -35,14 +36,22 @@ public class ContextManager {
             丢弃：工具原始输出、过程性试错、已被覆盖的中间版本、寒暄。
             不要臆造未出现的信息。直接输出摘要正文。""";
 
+    private static final String MERGE_INSTRUCTION =
+            "这是上一轮摘要，请与新淘汰内容合并为一份更新摘要，保留旧摘要中仍有效的决策/路径/待办，不得逐次丢失";
+
     private final AppProps props;
+    private final SettingsStore settings;
     private final HookBus hooks;
     private final CostAccountant cost;
+    private final CompactEventBus bus;
 
-    public ContextManager(AppProps props, HookBus hooks, CostAccountant cost) {
+    public ContextManager(AppProps props, SettingsStore settings, HookBus hooks, CostAccountant cost,
+                          CompactEventBus bus) {
         this.props = props;
+        this.settings = settings;
         this.hooks = hooks;
         this.cost = cost;
+        this.bus = bus;
     }
 
     public BudgetBreakdown budget(AgentSession s, String systemPrompt, List<Map<String, Object>> toolSchemas,
@@ -100,10 +109,17 @@ public class ContextManager {
     private CompressResult compress(AgentSession s, ToolContext ctx, ChatModel model,
                                     String systemPrompt, List<Map<String, Object>> toolSchemas,
                                     String skillMeta, String memory, boolean force, String focus) {
+        CompactSettings cfg = CompactSettings.resolve(settings, s.workspace,
+                props.getCompactEvictRatio(), props.getCompactSummaryRatio());
+        bus.markMerged(s.id, false);
         List<String> warnings = new ArrayList<>();
         BudgetBreakdown b = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
         int before = b.total();
-        if (!force && b.ratio() < props.getCompactEvictRatio()) {
+        // enabled=false 只关自动压缩；force（手动 /compact）是用户显式命令，优先于开关
+        if (!force && !cfg.enabled()) {
+            return new CompressResult(false, false, null, before, before, null, warnings);
+        }
+        if (!force && b.ratio() < cfg.evictRatio()) {
             return new CompressResult(false, false, null, before, before, null, warnings);
         }
         synchronized (s.history) {
@@ -119,7 +135,7 @@ public class ContextManager {
 
         Map<String, Object> prePayload = new LinkedHashMap<>();
         prePayload.put("before_tokens", before);
-        prePayload.put("trigger", b.ratio() >= props.getCompactSummaryRatio() ? "summary" : "evict");
+        prePayload.put("trigger", b.ratio() >= cfg.summaryRatio() ? "summary" : "evict");
         HookBus.Result pre = hooks.fire(HookEvent.PRE_COMPACT, s, prePayload);
         warnings.addAll(pre.warnings());
         if (pre.blocked()) {
@@ -127,9 +143,14 @@ public class ContextManager {
             return new CompressResult(false, false, null, before, before, null, warnings);
         }
 
+        Map<String, Object> starting = new LinkedHashMap<>();
+        starting.put("before_tokens", before);
+        starting.put("trigger", force ? "manual" : prePayload.get("trigger"));
+        bus.emit(s.id, "compacting", starting);
+
         boolean evicted = evict(s);
         BudgetBreakdown afterEvict = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
-        if (!force && afterEvict.ratio() < props.getCompactSummaryRatio()) {
+        if (!force && afterEvict.ratio() < cfg.summaryRatio()) {
             if (afterEvict.ratio() >= props.getCompactRejectRatio()) {
                 return new CompressResult(true, evicted, "evict", before, afterEvict.total(), null, warnings);
             }
@@ -152,19 +173,33 @@ public class ContextManager {
             old = new ArrayList<>(s.history.subList(0, cut));
         }
         StringBuilder render = new StringBuilder();
-        for (ChatMessage m : old) {
+        // 增量摘要：history[0] 若是既有摘要则单独置顶全文渲染（不截断），且不在淘汰区重复渲染
+        boolean mergedPrevious = false;
+        int renderFrom = 0;
+        ChatMessage head = old.get(0);
+        if (head.content != null && head.content.startsWith("[早前会话摘要]")) {
+            mergedPrevious = true;
+            renderFrom = 1;
+            render.append("[上一轮摘要] ").append(head.content).append('\n');
+        }
+        for (int i = renderFrom; i < old.size(); i++) {
+            ChatMessage m = old.get(i);
             String text = m.content == null ? "" : m.content;
             if (text.length() > 1500) {
                 text = text.substring(0, 1500) + "…";
             }
             render.append('[').append(m.role).append("] ").append(text).append('\n');
         }
+        String prompt = SUMMARY_PROMPT;
+        if (mergedPrevious) {
+            prompt += "\n" + MERGE_INSTRUCTION;
+        }
+        if (focus != null && !focus.isBlank()) {
+            prompt += "\n本次压缩的聚焦指示（用户指定，优先保留相关内容）：" + focus;
+        }
         String summary;
         try {
-            ChatResponse resp = model.complete(
-                    focus == null || focus.isBlank() ? SUMMARY_PROMPT
-                            : SUMMARY_PROMPT + "\n本次压缩的聚焦指示（用户指定，优先保留相关内容）：" + focus,
-                    render.toString(), 800);
+            ChatResponse resp = model.complete(prompt, render.toString(), 800);
             summary = resp.text;
             s.compactionCalls++;
             cost.record(s, model.name(), resp.usage, "compaction");
@@ -177,6 +212,7 @@ public class ContextManager {
             s.history.add(0, ChatMessage.user("[早前会话摘要] " + summary));
         }
         BudgetBreakdown after = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
+        bus.markMerged(s.id, mergedPrevious);
         return new CompressResult(after.ratio() >= props.getCompactRejectRatio(), true, "summary",
                 before, after.total(), summary, warnings);
     }
