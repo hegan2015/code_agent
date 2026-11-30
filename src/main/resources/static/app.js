@@ -44,7 +44,8 @@ const S = {
   compactingCard: null,
   sessData: { live: [], persisted: [], archived: [] },
   workspace: null,
-  monitorTimer: null
+  monitorTimer: null,
+  panelWidths: { tree: null, preview: null, expanded: null, monitor: null }
 };
 
 function el(tag, cls, text) {
@@ -1321,6 +1322,78 @@ async function loadCommands() {
 }
 
 /* ── 会话侧栏 ───────────────────────────────────── */
+const PANEL_DEFAULT_WIDTH = { tree: 440, preview: 600, expanded: 1000, monitor: 360 };
+function panelMode() {
+  if (document.body.classList.contains('monitor-open')) return 'monitor';
+  if (!document.body.classList.contains('files-open')) return null;
+  if ($('explorer').classList.contains('preview-expanded')) return 'expanded';
+  if ($('explorer').classList.contains('preview-open')) return 'preview';
+  return 'tree';
+}
+function panelWidthLimit(mode) {
+  const left = document.body.classList.contains('docked') ? 320 : 0;
+  return Math.min(PANEL_DEFAULT_WIDTH[mode], Math.max(280, innerWidth - left - 320));
+}
+function setPanelWidth(mode, width) {
+  if (!mode || innerWidth <= 720) return;
+  const next = Math.round(Math.max(280, Math.min(panelWidthLimit(mode), width)));
+  S.panelWidths[mode] = next;
+  syncPanelWidth(mode);
+}
+function syncPanelWidth(mode = panelMode()) {
+  if (!mode || innerWidth <= 720) {
+    document.body.style.removeProperty('--right-rail');
+    return;
+  }
+  const width = Math.min(S.panelWidths[mode] || PANEL_DEFAULT_WIDTH[mode], panelWidthLimit(mode));
+  S.panelWidths[mode] = width;
+  document.body.style.setProperty('--right-rail', width + 'px');
+  const handle = mode === 'monitor' ? $('monitorResize') : $('explorerResize');
+  if (handle) {
+    handle.setAttribute('aria-valuemin', '280');
+    handle.setAttribute('aria-valuemax', String(panelWidthLimit(mode)));
+    handle.setAttribute('aria-valuenow', String(width));
+  }
+}
+function setupPanelResizer(id, modeForHandle) {
+  const handle = $(id);
+  if (!handle) return;
+  let drag = null;
+  handle.addEventListener('pointerdown', (event) => {
+    if (innerWidth <= 720 || event.button !== 0) return;
+    const mode = modeForHandle();
+    if (!mode) return;
+    drag = { mode, x: event.clientX, width: S.panelWidths[mode] || PANEL_DEFAULT_WIDTH[mode] };
+    handle.setPointerCapture(event.pointerId);
+    document.body.classList.add('panel-resizing');
+    event.preventDefault();
+  });
+  handle.addEventListener('pointermove', (event) => {
+    if (!drag) return;
+    setPanelWidth(drag.mode, drag.width - (event.clientX - drag.x));
+  });
+  const endDrag = (event) => {
+    if (!drag) return;
+    drag = null;
+    document.body.classList.remove('panel-resizing');
+    if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+  };
+  handle.addEventListener('pointerup', endDrag);
+  handle.addEventListener('pointercancel', endDrag);
+  handle.addEventListener('keydown', (event) => {
+    const mode = modeForHandle();
+    if (!mode || innerWidth <= 720) return;
+    const current = S.panelWidths[mode] || PANEL_DEFAULT_WIDTH[mode];
+    const limit = panelWidthLimit(mode);
+    if (event.key === 'ArrowRight') setPanelWidth(mode, current - 16);
+    else if (event.key === 'ArrowLeft') setPanelWidth(mode, current + 16);
+    else if (event.key === 'Home') setPanelWidth(mode, 280);
+    else if (event.key === 'End') setPanelWidth(mode, limit);
+    else return;
+    event.preventDefault();
+  });
+}
+
 /* 宽屏停靠默认展开（主内容左移），窄屏保持浮层+遮罩 */
 const wideScreen = () => window.matchMedia('(min-width: 1000px)').matches;
 function setDrawer(open) {
@@ -1329,6 +1402,7 @@ function setDrawer(open) {
   document.body.classList.toggle('docked', dock);
   $('scrim').classList.toggle('hidden', !open || dock);
   if (open) loadSessions();
+  syncPanelWidth();
 }
 function openDrawer() { setDrawer(true); }
 function closeDrawer() { setDrawer(false); }
@@ -1538,12 +1612,14 @@ function closeExplorer() {
   hidePreview();
   $('explorer').classList.add('hidden');
   document.body.classList.remove('files-open');
+  syncPanelWidth();
 }
 function closeMonitor() {
   $('monitor').classList.add('hidden');
   document.body.classList.remove('monitor-open');
   clearInterval(S.monitorTimer);
   S.monitorTimer = null;
+  syncPanelWidth();
 }
 function toggleMonitor() {
   const m = $('monitor');
@@ -1553,6 +1629,7 @@ function toggleMonitor() {
     closeExplorer();
     m.classList.remove('hidden');
     document.body.classList.add('monitor-open');
+    syncPanelWidth();
     refreshMonitor();
     S.monitorTimer = setInterval(refreshMonitor, 3000);
   } else {
@@ -1697,8 +1774,14 @@ function toggleExplorer() {
     $('fileSearch').value = '';
     hidePreview();
     paintExplorerRoot();
+    syncPanelWidth();
     loadTree('');
   }
+}
+function setTreeCollapsed(collapsed) {
+  $('explorer').classList.toggle('tree-collapsed', collapsed);
+  $('btnTreeToggle').setAttribute('aria-expanded', String(!collapsed));
+  $('btnTreeToggle').textContent = collapsed ? '展开目录' : '收起目录';
 }
 async function loadTree(path, refresh) {
   const box = $('fileTree');
@@ -1716,14 +1799,16 @@ async function loadTree(path, refresh) {
 function renderNodes(nodes, container, level) {
   nodes.forEach((n) => {
     const row = el('div', 'ft-node');
+    row.dataset.path = n.path;
     row.style.paddingLeft = (6 + level * 14) + 'px';
     if (n.dir) {
       const caret = el('span', 'ft-caret', '▸');
       row.appendChild(caret);
       row.appendChild(el('span', 'ft-name dir', n.name));
       let kids = null;
-      row.onclick = async () => {
-        if (kids) { kids.remove(); kids = null; caret.textContent = '▸'; return; }
+      row.__expand = async (open) => {
+        if (!open && kids) { kids.remove(); kids = null; caret.textContent = '▸'; return; }
+        if (open && kids) return;
         caret.textContent = '▾';
         kids = el('div', 'ft-kids');
         row.after(kids);
@@ -1735,6 +1820,7 @@ function renderNodes(nodes, container, level) {
           if (!(r.children || []).length) kids.appendChild(el('div', 'gear-mini', '空目录'));
         } catch (e) { kids.textContent = '加载失败：' + e.message; }
       };
+      row.onclick = () => row.__expand(!kids);
     } else {
       row.appendChild(el('span', 'ft-caret', ' '));
       row.appendChild(el('span', 'ft-name', n.name));
@@ -1744,13 +1830,24 @@ function renderNodes(nodes, container, level) {
     container.appendChild(row);
   });
 }
+function fileTreeRow(path) {
+  return Array.from($('fileTree').querySelectorAll('.ft-node')).find((row) => row.dataset.path === path) || null;
+}
+function selectFileTreeRow(path) {
+  $('fileTree').querySelectorAll('.ft-node.selected').forEach((row) => row.classList.remove('selected'));
+  const row = fileTreeRow(path);
+  if (row) {
+    row.classList.add('selected');
+    row.scrollIntoView({ block: 'nearest' });
+  }
+}
 function fmtBytes(n) {
   if (n < 1024) return n + 'B';
   if (n < 1048576) return (n / 1024).toFixed(1) + 'K';
   return (n / 1048576).toFixed(1) + 'M';
 }
-/* 工具卡路径 → 文件面板：开面板、定位所在目录、打开预览（workspace 外路径由服务端拒绝并明示） */
-function jumpToPreview(path) {
+/* 工具卡路径 → 文件面板：展开祖先目录、定位高亮并打开预览（workspace 外路径由服务端拒绝并明示） */
+async function jumpToPreview(path) {
   if (!S.id) { row('warn', '无法跳转', '先进入会话再浏览文件'); return; }
   let rel = path;
   const w = S.workspace || '';
@@ -1763,8 +1860,16 @@ function jumpToPreview(path) {
     paintExplorerRoot();
   }
   $('fileSearch').value = '';
-  const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
-  loadTree(dir);
+  collapsePreview();
+  setTreeCollapsed(false);
+  await loadTree('');
+  const parts = rel.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    const directory = fileTreeRow(parts.slice(0, i).join('/'));
+    if (!directory) break;
+    await directory.__expand(true);
+  }
+  selectFileTreeRow(rel);
   previewFile(rel);
 }
 const FP_IMG_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'];
@@ -1787,6 +1892,7 @@ function collapsePreview() {
   $('fpExpand').textContent = '展开';
   $('fpExpand').title = '展开预览';
   $('fpExpand').setAttribute('aria-expanded', 'false');
+  syncPanelWidth();
 }
 function hidePreview() {
   $('filePreview').classList.add('hidden');
@@ -1869,6 +1975,8 @@ async function previewFile(path) {
   pv.classList.remove('hidden');
   $('explorer').classList.add('preview-open');
   document.body.classList.add('preview-open');
+  syncPanelWidth();
+  selectFileTreeRow(path);
   $('fpPath').textContent = path;
   $('fpPath').title = path;
   $('fpNote').textContent = '';
@@ -2611,7 +2719,11 @@ $('fpExpand').onclick = () => {
   $('fpExpand').textContent = expanded ? '收起' : '展开';
   $('fpExpand').title = expanded ? '收起预览' : '展开预览';
   $('fpExpand').setAttribute('aria-expanded', String(expanded));
+  syncPanelWidth();
 };
+$('btnTreeToggle').onclick = () => setTreeCollapsed(!$('explorer').classList.contains('tree-collapsed'));
+setupPanelResizer('explorerResize', () => panelMode() === 'monitor' ? null : panelMode());
+setupPanelResizer('monitorResize', () => panelMode() === 'monitor' ? 'monitor' : null);
 $('fpToggle').onclick = () => { if (fpState && fpState.content != null) fpRenderRich(!fpState.showSource); };
 $('fileSearch').addEventListener('input', () => {
   clearTimeout(fileSearchTimer);
@@ -2664,6 +2776,7 @@ document.querySelectorAll('.starter').forEach((b) => {
   if (wideScreen()) openDrawer();
   window.addEventListener('resize', () => {
     if (!$('drawer').classList.contains('hidden')) setDrawer(true);
+    syncPanelWidth();
   });
   input.focus();
   setInterval(refresh, 5000);

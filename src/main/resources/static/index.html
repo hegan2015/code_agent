@@ -50,6 +50,7 @@
 <div id="scrim" class="scrim hidden"></div>
 
 <aside id="monitor" class="monitor hidden" aria-label="任务监控">
+  <div id="monitorResize" class="panel-resizer" role="separator" aria-label="调整监控面板宽度" aria-orientation="vertical" aria-valuemin="280" tabindex="0"></div>
   <div class="drawer-head">
     <span>任务监控</span>
     <div class="drawer-acts">
@@ -61,17 +62,21 @@
 </aside>
 
 <aside id="explorer" class="explorer hidden" aria-label="文件浏览">
+  <div id="explorerResize" class="panel-resizer" role="separator" aria-label="调整文件面板宽度" aria-orientation="vertical" aria-valuemin="280" tabindex="0"></div>
   <div class="drawer-head">
     <span>文件<span id="exRoot" class="ex-root"></span></span>
     <div class="drawer-acts">
+      <button id="btnTreeToggle" class="ghost mini" aria-controls="explorerTreeRegion" aria-expanded="true">收起目录</button>
       <button id="btnExplorerRefresh" class="ghost mini">刷新</button>
       <button id="btnExplorerClose" class="ghost icon" title="关闭">×</button>
     </div>
   </div>
-  <div class="drawer-search">
-    <input id="fileSearch" type="text" placeholder="搜索文件名…" spellcheck="false">
+  <div id="explorerTreeRegion" class="explorer-tree-region">
+    <div class="drawer-search">
+      <input id="fileSearch" type="text" placeholder="搜索文件名…" spellcheck="false">
+    </div>
+    <div id="fileTree" class="file-tree"></div>
   </div>
-  <div id="fileTree" class="file-tree"></div>
   <div id="filePreview" class="file-preview hidden">
     <div class="fp-head">
       <span id="fpPath"></span>
