@@ -896,6 +896,8 @@ details.think pre {
   padding: 6px 10px; font-size: 12px; font-family: var(--mono);
 }
 .drawer-search input:focus { outline: none; border-color: var(--accent); }
+.tree-actions { display: flex; align-items: center; gap: 6px; padding: 4px 12px 6px; }
+.tree-expand-status { min-width: 0; color: var(--dim2); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-list { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
 .sess-group { color: var(--dim2); font-size: 10px; text-transform: uppercase; letter-spacing: .8px; padding: 8px 6px 4px; }
 .sess-empty { color: var(--dim2); padding: 16px 8px; font-size: 12px; }

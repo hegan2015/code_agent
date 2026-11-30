@@ -1322,7 +1322,10 @@ async function loadCommands() {
 }
 
 /* ── 会话侧栏 ───────────────────────────────────── */
-const PANEL_DEFAULT_WIDTH = { tree: 440, preview: 600, expanded: 1000, monitor: 360 };
+const PANEL_DEFAULT_WIDTH = { tree: 440, preview: 600, monitor: 360 };
+function panelDefaultWidth(mode) {
+  return mode === 'expanded' ? Math.max(280, Math.round(innerWidth / 3)) : PANEL_DEFAULT_WIDTH[mode];
+}
 function panelMode() {
   if (document.body.classList.contains('monitor-open')) return 'monitor';
   if (!document.body.classList.contains('files-open')) return null;
@@ -1332,7 +1335,8 @@ function panelMode() {
 }
 function panelWidthLimit(mode) {
   const left = document.body.classList.contains('docked') ? 320 : 0;
-  return Math.min(PANEL_DEFAULT_WIDTH[mode], Math.max(280, innerWidth - left - 320));
+  const available = Math.max(280, innerWidth - left - 320);
+  return mode === 'expanded' ? available : Math.min(panelDefaultWidth(mode), available);
 }
 function setPanelWidth(mode, width) {
   if (!mode || innerWidth <= 720) return;
@@ -1345,7 +1349,7 @@ function syncPanelWidth(mode = panelMode()) {
     document.body.style.removeProperty('--right-rail');
     return;
   }
-  const width = Math.min(S.panelWidths[mode] || PANEL_DEFAULT_WIDTH[mode], panelWidthLimit(mode));
+  const width = Math.min(S.panelWidths[mode] || panelDefaultWidth(mode), panelWidthLimit(mode));
   S.panelWidths[mode] = width;
   document.body.style.setProperty('--right-rail', width + 'px');
   const handle = mode === 'monitor' ? $('monitorResize') : $('explorerResize');
@@ -1363,7 +1367,7 @@ function setupPanelResizer(id, modeForHandle) {
     if (innerWidth <= 720 || event.button !== 0) return;
     const mode = modeForHandle();
     if (!mode) return;
-    drag = { mode, x: event.clientX, width: S.panelWidths[mode] || PANEL_DEFAULT_WIDTH[mode] };
+    drag = { mode, x: event.clientX, width: S.panelWidths[mode] || panelDefaultWidth(mode) };
     handle.setPointerCapture(event.pointerId);
     document.body.classList.add('panel-resizing');
     event.preventDefault();
@@ -1383,7 +1387,7 @@ function setupPanelResizer(id, modeForHandle) {
   handle.addEventListener('keydown', (event) => {
     const mode = modeForHandle();
     if (!mode || innerWidth <= 720) return;
-    const current = S.panelWidths[mode] || PANEL_DEFAULT_WIDTH[mode];
+    const current = S.panelWidths[mode] || panelDefaultWidth(mode);
     const limit = panelWidthLimit(mode);
     if (event.key === 'ArrowRight') setPanelWidth(mode, current - 16);
     else if (event.key === 'ArrowLeft') setPanelWidth(mode, current + 16);
@@ -1783,18 +1787,29 @@ function setTreeCollapsed(collapsed) {
   $('btnTreeToggle').setAttribute('aria-expanded', String(!collapsed));
   $('btnTreeToggle').textContent = collapsed ? '展开目录' : '收起目录';
 }
+let treeRevision = 0;
+let treeExpandBusy = false;
+function setTreeExpandBusy(busy, status = '') {
+  treeExpandBusy = busy;
+  $('btnTreeExpandAll').disabled = busy;
+  $('btnTreeCollapseAll').disabled = busy;
+  $('treeExpandStatus').textContent = status;
+}
 async function loadTree(path, refresh) {
+  const revision = ++treeRevision;
+  setTreeExpandBusy(false);
   const box = $('fileTree');
   if (!S.id) { box.textContent = '先进入会话再浏览文件'; return; }
   box.textContent = '加载中…';
   try {
     const r = await api('/files/tree?session_id=' + S.id + '&depth=2&path=' + encodeURIComponent(path)
       + (refresh ? '&refresh=true' : ''));
+    if (revision !== treeRevision) return;
     box.textContent = '';
     renderNodes(r.children || [], box, 0);
     if (r.truncated) box.appendChild(el('div', 'gear-mini', '超大仓库：索引已截断'));
     if (!(r.children || []).length) box.appendChild(el('div', 'mon-empty', '空目录'));
-  } catch (e) { box.textContent = '加载失败：' + e.message; }
+  } catch (e) { if (revision === treeRevision) box.textContent = '加载失败：' + e.message; }
 }
 function renderNodes(nodes, container, level) {
   nodes.forEach((n) => {
@@ -1806,21 +1821,46 @@ function renderNodes(nodes, container, level) {
       row.appendChild(caret);
       row.appendChild(el('span', 'ft-name dir', n.name));
       let kids = null;
-      row.__expand = async (open) => {
-        if (!open && kids) { kids.remove(); kids = null; caret.textContent = '▸'; return; }
-        if (open && kids) return;
+      let loading = null;
+      let loaded = false;
+      let version = 0;
+      row.__expand = (open) => {
+        if (!open) {
+          version++;
+          if (kids) { kids.remove(); kids = null; }
+          loaded = false;
+          caret.textContent = '▸';
+          return Promise.resolve(true);
+        }
+        if (loaded) return Promise.resolve(true);
+        if (loading) return loading;
+        if (kids) { kids.remove(); kids = null; }
+        const revision = treeRevision;
+        const requestVersion = ++version;
         caret.textContent = '▾';
         kids = el('div', 'ft-kids');
-        row.after(kids);
-        kids.appendChild(el('div', 'gear-mini', '加载中…'));
-        try {
-          const r = await api('/files/tree?session_id=' + S.id + '&depth=1&path=' + encodeURIComponent(n.path));
-          kids.textContent = '';
-          renderNodes(r.children || [], kids, level + 1);
-          if (!(r.children || []).length) kids.appendChild(el('div', 'gear-mini', '空目录'));
-        } catch (e) { kids.textContent = '加载失败：' + e.message; }
+        const children = kids;
+        row.after(children);
+        children.appendChild(el('div', 'gear-mini', '加载中…'));
+        loading = api('/files/tree?session_id=' + S.id + '&depth=1&path=' + encodeURIComponent(n.path))
+          .then((r) => {
+            if (revision !== treeRevision || requestVersion !== version || !row.isConnected) return false;
+            children.textContent = '';
+            renderNodes(r.children || [], children, level + 1);
+            if (!(r.children || []).length) children.appendChild(el('div', 'gear-mini', '空目录'));
+            loaded = true;
+            return true;
+          })
+          .catch(() => {
+            if (revision !== treeRevision || requestVersion !== version || !row.isConnected) return false;
+            children.textContent = '加载失败，点击重试';
+            caret.textContent = '▸';
+            return false;
+          })
+          .finally(() => { loading = null; });
+        return loading;
       };
-      row.onclick = () => row.__expand(!kids);
+      row.onclick = () => row.__expand(!loaded);
     } else {
       row.appendChild(el('span', 'ft-caret', ' '));
       row.appendChild(el('span', 'ft-name', n.name));
@@ -1829,6 +1869,41 @@ function renderNodes(nodes, container, level) {
     }
     container.appendChild(row);
   });
+}
+async function expandWholeTree() {
+  if (treeExpandBusy) return;
+  setTreeCollapsed(false);
+  const revision = treeRevision;
+  const queue = Array.from($('fileTree').querySelectorAll('.ft-node'))
+    .filter((row) => typeof row.__expand === 'function');
+  let cursor = 0;
+  let expanded = 0;
+  let failed = 0;
+  setTreeExpandBusy(true, '正在展开…');
+  const worker = async () => {
+    while (revision === treeRevision && cursor < queue.length) {
+      const row = queue[cursor++];
+      if (!(await row.__expand(true))) { if (revision === treeRevision) failed++; continue; }
+      expanded++;
+      const children = row.nextElementSibling;
+      if (children?.classList.contains('ft-kids')) {
+        children.querySelectorAll('.ft-node').forEach((child) => {
+          if (typeof child.__expand === 'function') queue.push(child);
+        });
+      }
+      if (revision === treeRevision) setTreeExpandBusy(true, '已展开 ' + expanded + ' 个目录');
+    }
+  };
+  await Promise.all(Array.from({ length: 4 }, worker));
+  if (revision !== treeRevision) return;
+  setTreeExpandBusy(false, failed ? '已展开 ' + expanded + ' 个目录，' + failed + ' 个失败' : '已展开 ' + expanded + ' 个目录');
+}
+function collapseWholeTree() {
+  treeRevision++;
+  $('fileTree').querySelectorAll('.ft-node').forEach((row) => {
+    if (typeof row.__expand === 'function') row.__expand(false);
+  });
+  setTreeExpandBusy(false, '已全部收起');
 }
 function fileTreeRow(path) {
   return Array.from($('fileTree').querySelectorAll('.ft-node')).find((row) => row.dataset.path === path) || null;
@@ -2722,6 +2797,8 @@ $('fpExpand').onclick = () => {
   syncPanelWidth();
 };
 $('btnTreeToggle').onclick = () => setTreeCollapsed(!$('explorer').classList.contains('tree-collapsed'));
+$('btnTreeExpandAll').onclick = expandWholeTree;
+$('btnTreeCollapseAll').onclick = collapseWholeTree;
 setupPanelResizer('explorerResize', () => panelMode() === 'monitor' ? null : panelMode());
 setupPanelResizer('monitorResize', () => panelMode() === 'monitor' ? 'monitor' : null);
 $('fpToggle').onclick = () => { if (fpState && fpState.content != null) fpRenderRich(!fpState.showSource); };
