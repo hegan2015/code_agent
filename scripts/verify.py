@@ -494,6 +494,25 @@ def cap1_terminal(ws):
 
     check("运行中追加输入入队", queued)
 
+    def queued_promote():
+        sid = new_session(workspace=ws, mode="AUTO")
+        req(MAIN, "POST", f"/sessions/{sid}/message",
+            {"text": script(("Bash", {"command": "sleep 8"}))})
+        time.sleep(1.0)
+        first = req(MAIN, "POST", f"/sessions/{sid}/message", {"text": "普通一"})[1]["queue_id"]
+        second = req(MAIN, "POST", f"/sessions/{sid}/message", {"text": "普通二"})[1]["queue_id"]
+        st, promoted = req(MAIN, "POST", f"/sessions/{sid}/queue/{second}/promote")
+        snapshot = req(MAIN, "GET", f"/sessions/{sid}")[1]
+        missing = req(MAIN, "POST", f"/sessions/{sid}/queue/missing/promote")[1]
+        items = snapshot.get("queued_messages", [])
+        ok = (st == 200 and promoted.get("promoted") is True and missing.get("promoted") is False
+              and [item.get("id") for item in items] == [first, second]
+              and [item.get("priority") for item in items] == ["NORMAL", "HIGH"]
+              and [item.get("position") for item in items] == [1, 2])
+        return ok, f"第二条 priority={items[1].get('priority') if len(items) > 1 else None}，位置保持不变"
+
+    check("已入队消息可提升为 HIGH 插队", queued_promote)
+
     def interrupt():
         sid = new_session(workspace=ws, mode="AUTO")
         req(MAIN, "POST", f"/sessions/{sid}/message",

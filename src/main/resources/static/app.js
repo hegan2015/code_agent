@@ -636,7 +636,16 @@ function renderQueue(items) {
     remove.title = '从待发送队列移除';
     remove.setAttribute('aria-label', '移除待发送消息：' + item.text);
     remove.onclick = () => removeQueued(item.id, remove);
-    actions.append(edit, remove);
+    if (item.priority === 'HIGH') {
+      actions.append(edit, remove);
+    } else {
+      const promote = el('button', 'queue-promote', '插队');
+      promote.type = 'button';
+      promote.title = '在下一轮次边界提前执行';
+      promote.setAttribute('aria-label', '插队提前执行：' + item.text);
+      promote.onclick = () => promoteQueued(item.id, promote);
+      actions.append(promote, edit, remove);
+    }
     row.append(order, text, status, actions);
     box.appendChild(row);
     if (S.queueEditing === item.id) beginQueueEdit(item, row);
@@ -703,6 +712,20 @@ async function saveQueueEdit(queueId, button) {
   } catch (e) {
     button.disabled = false;
     row('error', '编辑失败', e.message);
+  }
+}
+
+async function promoteQueued(queueId, button) {
+  if (!S.id || !queueId) return;
+  button.disabled = true;
+  try {
+    const result = await api('/sessions/' + S.id + '/queue/' + encodeURIComponent(queueId) + '/promote',
+      { method: 'POST' });
+    if (!result.promoted) row('warn', '消息已出队', '该消息已开始执行或已被移除，插队未生效。');
+    renderQueue(result.queued_messages || S.queue);
+  } catch (e) {
+    button.disabled = false;
+    row('error', '插队失败', e.message);
   }
 }
 

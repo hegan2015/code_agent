@@ -215,6 +215,14 @@ public class SessionManager {
                 "queued", s.queue.size(), "queued_messages", s.queuedMessages());
     }
 
+    public Map<String, Object> promoteQueued(String id, String queueId) {
+        AgentSession s = get(id);
+        AgentSession.UserInput promoted = s.promoteQueued(queueId);
+        emitQueueChanged(s);
+        return Map.of("session_id", id, "queue_id", queueId, "promoted", promoted != null,
+                "queued", s.queue.size(), "queued_messages", s.queuedMessages());
+    }
+
     public Map<String, Object> removeQueued(String id, String queueId) {
         AgentSession s = get(id);
         boolean removed = s.queue.removeIf(input -> input.id().equals(queueId));

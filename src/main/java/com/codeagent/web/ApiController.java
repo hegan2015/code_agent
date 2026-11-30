@@ -181,6 +181,11 @@ public class ApiController {
         return sessions.updateQueued(id, queueId, str(body.get("text")));
     }
 
+    @PostMapping("/sessions/{id}/queue/{queueId}/promote")
+    public Map<String, Object> promoteQueued(@PathVariable String id, @PathVariable String queueId) {
+        return sessions.promoteQueued(id, queueId);
+    }
+
     @DeleteMapping("/sessions/{id}/queue/{queueId}")
     public Map<String, Object> removeQueued(@PathVariable String id, @PathVariable String queueId) {
         return sessions.removeQueued(id, queueId);

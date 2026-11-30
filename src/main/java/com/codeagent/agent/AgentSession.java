@@ -131,7 +131,7 @@ public class AgentSession {
     public static final class UserInput {
         public final String id;
         public volatile String text;
-        private final boolean highPriority;
+        private volatile boolean highPriority;
         private final List<String> attachments;
 
         private UserInput(String id, String text, boolean highPriority, List<String> attachments) {
@@ -158,6 +158,16 @@ public class AgentSession {
         for (UserInput input : queue) {
             if (input.id().equals(queueId)) {
                 input.text = text;
+                return input;
+            }
+        }
+        return null;
+    }
+
+    public UserInput promoteQueued(String queueId) {
+        for (UserInput input : queue) {
+            if (input.id().equals(queueId)) {
+                input.highPriority = true;
                 return input;
             }
         }

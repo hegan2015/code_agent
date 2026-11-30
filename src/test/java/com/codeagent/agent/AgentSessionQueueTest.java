@@ -7,7 +7,9 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AgentSessionQueueTest {
 
@@ -35,6 +37,22 @@ class AgentSessionQueueTest {
         assertThrows(IllegalArgumentException.class, () -> session.updateQueued(input.id(), "  \n"));
         assertNull(session.updateQueued("missing", "replacement"));
         assertEquals("original", session.queuedMessages().getFirst().get("text"));
+    }
+
+    @Test
+    void promotingQueuedMessageKeepsIdentityAndOrder() {
+        AgentSession session = session();
+        AgentSession.UserInput first = add(session, "first", false);
+        AgentSession.UserInput second = add(session, "second", false);
+
+        AgentSession.UserInput promoted = session.promoteQueued(second.id());
+
+        assertSame(second, promoted);
+        assertTrue(promoted.highPriority());
+        assertEquals(List.of(first.id(), second.id()), session.queue.stream().map(AgentSession.UserInput::id).toList());
+        assertEquals(List.of("NORMAL", "HIGH"), session.queuedMessages().stream().map(item -> item.get("priority")).toList());
+        assertSame(second, session.promoteQueued(second.id()));
+        assertNull(session.promoteQueued("missing"));
     }
 
     private static AgentSession session() {

@@ -447,7 +447,7 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 .queue-status { color: var(--dim); font-size: 10px; white-space: nowrap; }
 .queue-status.high { color: var(--warn); }
 .queue-actions { display: flex; align-items: center; gap: 2px; }
-.queue-edit, .queue-remove, .queue-save, .queue-cancel {
+.queue-edit, .queue-promote, .queue-remove, .queue-save, .queue-cancel {
   padding: 3px 7px;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
@@ -457,8 +457,9 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   font-size: 10px;
   cursor: pointer;
 }
-.queue-edit:hover, .queue-remove:hover, .queue-save:hover, .queue-cancel:hover { border-color: var(--line2); background: var(--panel3); color: var(--fg); }
-.queue-edit:disabled, .queue-remove:disabled, .queue-save:disabled, .queue-cancel:disabled { opacity: .45; cursor: wait; }
+.queue-edit:hover, .queue-promote:hover, .queue-remove:hover, .queue-save:hover, .queue-cancel:hover { border-color: var(--line2); background: var(--panel3); color: var(--fg); }
+.queue-edit:disabled, .queue-promote:disabled, .queue-remove:disabled, .queue-save:disabled, .queue-cancel:disabled { opacity: .45; cursor: wait; }
+.queue-promote { color: var(--warn); }
 .queue-save { color: var(--accent2); }
 .queue-item.editing { align-items: start; }
 .queue-editor {
