@@ -45,24 +45,32 @@ public class SessionApprovalHost implements ApprovalHost {
         AgentSession.ApprovalRequest req = new AgentSession.ApprovalRequest();
         req.requestId = "ap_" + UUID.randomUUID().toString().substring(0, 8);
         req.tool = tool;
+        req.requestedBy = session;
         req.args = args;
         req.reason = reason;
         req.detail = detail;
         req.expiresAt = req.requestedAt + timeoutMs;
-        session.approvals.put(req.requestId, req);
+        AgentSession owner = session.ownerSession();
+        owner.approvals.put(req.requestId, req);
         session.extra.put("last_approval_id", req.requestId);
+        owner.extra.put("last_approval_id", req.requestId);
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("request_id", req.requestId);
+        payload.put("session_id", owner.id);
+        payload.put("requester_session_id", session.id);
         payload.put("tool", tool);
         payload.put("args", args);
         payload.put("reason", reason);
         payload.put("detail", detail);
         payload.put("timeout_ms", timeoutMs);
         payload.put("expires_at", req.expiresAt);
+        if (session != owner) {
+            payload.put("task_id", session.id);
+        }
         session.leaveRunning(SessionState.AWAITING_APPROVAL);
         bus.emit(session.id, "phase", Map.of("state", SessionState.AWAITING_APPROVAL.name()));
-        bus.emit(session.id, "permission_ask", payload);
+        bus.emit(owner.id, "permission_ask", payload);
         hooks.fire(com.codeagent.hook.HookEvent.PERMISSION_REQUEST, session, payload);
 
         try {

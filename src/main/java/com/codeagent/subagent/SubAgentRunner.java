@@ -1,6 +1,7 @@
 package com.codeagent.subagent;
 
 import com.codeagent.agent.AgentLoop;
+import com.codeagent.agent.AgentEventListener;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.agent.ResultStatus;
 import com.codeagent.agent.SessionEventBus;
@@ -121,9 +122,12 @@ public class SubAgentRunner {
         String taskId = "task_" + UUID.randomUUID().toString().substring(0, 8);
         AgentSession child = new AgentSession(taskId, wt == null ? parent.workspace : wt.path(), parent.modelName);
         child.parentId = parent.id;
+        child.ownerSession = parent.ownerSession();
         child.depth = parent.depth + 1;
         child.subagentType = kind;
         child.mode = parent.mode;
+        child.persistTrajectory = false;
+        child.approvalTimeoutMs = parent.approvalTimeoutMs;
         child.allowRules.addAll(parent.allowRules);
         child.denyRules.addAll(parent.denyRules);
         child.askRules.addAll(parent.askRules);
@@ -136,33 +140,39 @@ public class SubAgentRunner {
             child.extra.put("tool_narrowing", new ArrayList<Object>(List.of(custom.get(kind).tools())));
             child.extra.put("role_prompt", custom.get(kind).rolePrompt());
         }
-        sessions.register(child);
-        final WorktreeManager.Worktree worktree = wt;
-        Map<String, Object> start = new LinkedHashMap<>();
-        start.put("task_id", taskId);
-        start.put("type", kind);
-        start.put("workspace", child.workspace.toString());
-        start.put("depth", child.depth);
-        bus.emit(parent.id, "subagent_start", start);
+        AgentSession owner = child.ownerSession();
+        AgentSession.SubAgentTask task = new AgentSession.SubAgentTask(taskId, kind, description, child);
+        owner.subagentTasks.put(taskId, task);
+        AgentEventListener bridge = (event, payload) -> forwardChildEvent(owner, task, event, payload);
+        bus.subscribe(child.id, bridge);
+        bus.emit(owner.id, "subagent_start", task.snapshot());
 
+        final WorktreeManager.Worktree worktree = wt;
         Runnable job = () -> {
             try {
                 slots.acquire();
                 try {
+                    if (task.execution.cancelled.get()) {
+                        finish(parent, child, owner, task, worktree,
+                                new AgentLoop.Turn(StopReason.cancelled, "", 0), null);
+                        return;
+                    }
+                    task.markRunning();
+                    emitProgress(owner, task, "started");
                     AgentLoop.Turn turn = loop.getObject().run(child, prompt);
-                    Map<String, Object> summary = collect(parent, child, taskId, kind, turn, worktree);
-                    summaries.put(taskId, summary);
-                    bus.emit(parent.id, "subagent_done", Map.of("task_id", taskId, "summary", summary,
-                            "changed_files", summary.getOrDefault("changed_files", List.of())));
-                    hooks.fire(HookEvent.SUBAGENT_STOP, child, summary);
-                    parent.queue.add(AgentSession.UserInput.queued(
-                            "[子任务 " + taskId + " 回执]\n" + Json.write(summary), true, List.of()));
+                    finish(parent, child, owner, task, worktree, turn, null);
                 } finally {
                     slots.release();
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                finish(parent, child, owner, task, worktree,
+                        new AgentLoop.Turn(StopReason.cancelled, "", 0), "子任务等待执行槽位时被中断");
+            } catch (RuntimeException e) {
+                finish(parent, child, owner, task, worktree,
+                        new AgentLoop.Turn(StopReason.error, "", 0), e.getMessage());
             } finally {
+                bus.unsubscribe(child.id, bridge);
                 inflight.decrementAndGet();
             }
         };
@@ -183,6 +193,138 @@ public class SubAgentRunner {
             return new Dispatch(taskId, "前台子任务执行异常：" + e.getMessage(), null);
         }
         return new Dispatch(taskId, null, summaries.get(taskId));
+    }
+
+    private void forwardChildEvent(AgentSession owner, AgentSession.SubAgentTask task,
+                                   String event, Map<String, Object> payload) {
+        switch (event) {
+            case "budget" -> {
+                task.round = intValue(payload.get("turn_rounds"), task.round);
+                task.maxRounds = intValue(payload.get("max_rounds"), task.maxRounds);
+                task.activity = "第 " + Math.max(1, task.round) + "/" + task.maxRounds + " 轮";
+            }
+            case "tool_call" -> {
+                task.round = intValue(payload.get("round"), task.round);
+                String tool = String.valueOf(payload.getOrDefault("name", "工具"));
+                task.currentTool = tool;
+                task.lastTool = tool;
+                task.toolCalls++;
+                task.activity = "正在执行 " + tool;
+            }
+            case "tool_result" -> {
+                if (Boolean.TRUE.equals(payload.get("ok"))) {
+                    task.completedTools++;
+                    task.activity = (task.lastTool == null ? "工具" : task.lastTool) + " 执行完成";
+                } else {
+                    task.failedTools++;
+                    task.activity = (task.lastTool == null ? "工具" : task.lastTool) + " 执行失败";
+                }
+                task.currentTool = null;
+            }
+            case "phase" -> {
+                String state = String.valueOf(payload.getOrDefault("state", ""));
+                if ("AWAITING_APPROVAL".equals(state)) {
+                    task.activity = "等待权限审批";
+                } else if ("RUNNING".equals(state)) {
+                    task.activity = task.activity.contains("等待") || "开始执行".equals(task.activity)
+                            ? "正在运行" : task.activity;
+                }
+            }
+            case "compressed" -> task.activity = "正在压缩上下文";
+            case "thinking" -> {
+                if (!"正在生成回复".equals(task.activity)) {
+                    task.activity = "正在生成回复";
+                }
+            }
+            case "token" -> {
+                if (!"正在生成回复".equals(task.activity)) {
+                    task.activity = "正在生成回复";
+                }
+            }
+            case "error" -> {
+                task.error = String.valueOf(payload.getOrDefault("message", "子任务运行出错"));
+                task.activity = "运行出错，正在收尾";
+            }
+            case "result" -> {
+                task.round = intValue(payload.get("turn_rounds"), task.round);
+                task.promptTokens = longValue(payload.get("prompt_tokens"), task.promptTokens);
+                task.completionTokens = longValue(payload.get("completion_tokens"), task.completionTokens);
+                task.activity = "正在汇总结果";
+            }
+            case "permission_result" -> {
+                Map<String, Object> result = new LinkedHashMap<>(payload);
+                result.put("task_id", task.taskId);
+                bus.emit(owner.id, "permission_result", result);
+                task.activity = "allow".equals(result.get("decision"))
+                        ? "审批已通过，继续执行" : "审批未通过，正在收尾";
+            }
+            default -> {
+                return;
+            }
+        }
+        task.promptTokens = task.execution.promptTokens;
+        task.completionTokens = task.execution.completionTokens;
+        emitProgress(owner, task, event);
+    }
+
+    private void emitProgress(AgentSession owner, AgentSession.SubAgentTask task, String event) {
+        Map<String, Object> progress = task.snapshot();
+        progress.put("last_event", event);
+        bus.emit(owner.id, "subagent_progress", progress);
+    }
+
+    private void finish(AgentSession parent, AgentSession child, AgentSession owner,
+                        AgentSession.SubAgentTask task, WorktreeManager.Worktree worktree,
+                        AgentLoop.Turn turn, String failure) {
+        Map<String, Object> summary = failure == null && !child.cancelled.get()
+                ? collect(parent, child, task.taskId, task.type, turn, worktree)
+                : failureSummary(parent, child, task, turn, failure);
+        summaries.put(task.taskId, summary);
+        String terminal = String.valueOf(summary.get("status"));
+        String conclusion = String.valueOf(summary.getOrDefault("conclusion", ""));
+        String error = failure != null ? failure : summary.get("error") instanceof String s ? s : null;
+        task.finish(terminal, conclusion, error, summary.get("changed_files") instanceof List<?> files ? files : List.of());
+        emitProgress(owner, task, "done");
+        Map<String, Object> done = new LinkedHashMap<>();
+        done.put("task_id", task.taskId);
+        done.put("summary", summary);
+        done.put("changed_files", summary.getOrDefault("changed_files", List.of()));
+        bus.emit(owner.id, "subagent_done", done);
+        hooks.fire(HookEvent.SUBAGENT_STOP, child, summary);
+        parent.queue.add(AgentSession.UserInput.queued(
+                "[子任务 " + task.taskId + " 回执]\n" + Json.write(summary), true, List.of()));
+    }
+
+    private Map<String, Object> failureSummary(AgentSession parent, AgentSession child, AgentSession.SubAgentTask task,
+                                               AgentLoop.Turn turn, String failure) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        StopReason reason = child.cancelled.get() ? StopReason.cancelled : turn.reason();
+        out.put("task_id", task.taskId);
+        out.put("status", statusOf(reason).name());
+        out.put("type", task.type);
+        out.put("conclusion", turn.finalText() == null ? "" : turn.finalText());
+        out.put("changed_files", List.of());
+        out.put("evidence", List.of());
+        out.put("open_questions", List.of(failure == null ? "子任务未完成" : failure));
+        out.put("usage", Map.of("rounds", child.rounds.get(), "prompt_tokens", child.promptTokens,
+                "completion_tokens", child.completionTokens));
+        out.put("stop_reason", reason.name());
+        out.put("result_status", reason.status().name());
+        out.put("error", failure == null ? "子任务已中断" : failure);
+        cost.rollUpToParent(child, parent);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tokens = (Map<String, Object>) parent.extra.computeIfAbsent(
+                "subagent_tokens", k -> new LinkedHashMap<String, Object>());
+        tokens.put(task.taskId, out.get("usage"));
+        return out;
+    }
+
+    private int intValue(Object value, int fallback) {
+        return value instanceof Number n ? n.intValue() : fallback;
+    }
+
+    private long longValue(Object value, long fallback) {
+        return value instanceof Number n ? n.longValue() : fallback;
     }
 
     @SuppressWarnings("unchecked")

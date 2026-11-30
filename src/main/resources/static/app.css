@@ -622,6 +622,8 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   .brand { display: none; }
   .title-chip { max-width: 120px; }
   #btnMonitor { display: none; }
+  #bar > .budget { min-width: 100%; overflow: hidden; }
+  .budget .track { min-width: 0; }
   .budget { min-width: 100%; order: 5; max-width: none; }
   .cost { width: 100%; order: 6; justify-content: space-between; }
   .cost span + span { border-left: none; padding-left: 0; }
@@ -1062,10 +1064,23 @@ details.think pre {
 .sess-menu.hidden { display: none; }
 #btnNeeds.hot { color: var(--warn, #e5b567); border-color: var(--warn, #e5b567); }
 
-/* ── 宽屏会话侧栏停靠：默认展开，主内容让位 ─────── */
+/* ── 主工作区与左右面板联动 ─────────────────────── */
+@media (min-width: 721px) {
+  body { --left-rail: 0px; --right-rail: 0px; }
+  body.docked { --left-rail: 320px; }
+  body.files-open { --right-rail: min(440px, max(280px, calc(100vw - var(--left-rail) - 320px))); }
+  body.files-open.preview-open { --right-rail: min(600px, max(280px, calc(100vw - var(--left-rail) - 320px))); }
+  body.files-open.preview-expanded { --right-rail: min(1000px, max(280px, calc(100vw - var(--left-rail) - 320px))); }
+  body.monitor-open { --right-rail: min(360px, max(280px, calc(100vw - var(--left-rail) - 320px))); }
+  #stream, #turnSummary, #approvals, #composer {
+    margin-left: var(--left-rail);
+    margin-right: var(--right-rail);
+  }
+  body.files-open .explorer { width: var(--right-rail); }
+  body.monitor-open .monitor { width: var(--right-rail); }
+}
 @media (min-width: 1000px) {
   body.docked #drawer { top: 46px; box-shadow: none; z-index: 20; }
-  body.docked #stream, body.docked #turnSummary, body.docked #approvals, body.docked #composer { margin-left: 320px; }
 }
 @media (max-width: 480px) {
   .queue-item { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; }

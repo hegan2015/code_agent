@@ -42,6 +42,8 @@ public class AgentSession {
     public final Map<String, String> sessionAllows = new ConcurrentHashMap<>();
     public final Map<String, ApprovalRequest> approvals = new ConcurrentHashMap<>();
     public final Map<String, BackgroundTask> tasks = new ConcurrentHashMap<>();
+    public final Map<String, SubAgentTask> subagentTasks = new ConcurrentHashMap<>();
+    public volatile boolean persistTrajectory = true;
     public final Map<String, Integer> signatureCounts = new ConcurrentHashMap<>();
     public final Map<String, Object> fileLocks = new ConcurrentHashMap<>();
     public final Set<String> loadedSkills = Collections.synchronizedSet(new LinkedHashSet<>());
@@ -71,6 +73,7 @@ public class AgentSession {
     public volatile int lastTotalChars = 0;
 
     public volatile String parentId;
+    public volatile AgentSession ownerSession;
     public volatile int depth = 0;
     public volatile String subagentType;
     public volatile String teamId;
@@ -90,6 +93,16 @@ public class AgentSession {
         this.id = id;
         this.workspace = workspace;
         this.modelName = modelName;
+    }
+
+    public AgentSession ownerSession() {
+        return ownerSession == null ? this : ownerSession;
+    }
+
+    public List<Map<String, Object>> subagentTaskSnapshots() {
+        return subagentTasks.values().stream()
+                .sorted(java.util.Comparator.comparingLong(SubAgentTask::createdAt))
+                .map(SubAgentTask::snapshot).toList();
     }
 
     public synchronized void enterRunning() {
@@ -190,6 +203,7 @@ public class AgentSession {
 
     public static class ApprovalRequest {
         public String requestId;
+        public volatile AgentSession requestedBy;
         public String tool;
         public Map<String, Object> args = new LinkedHashMap<>();
         public String reason;
@@ -202,6 +216,107 @@ public class AgentSession {
         public volatile String by;
         public volatile String userReason;
         public final java.util.concurrent.CompletableFuture<Boolean> future = new java.util.concurrent.CompletableFuture<>();
+    }
+
+    public static final class SubAgentTask {
+        public final String taskId;
+        public final String type;
+        public final String description;
+        public final String workspace;
+        public final int depth;
+        public final long createdAt = System.currentTimeMillis();
+        public volatile long startedAt;
+        public volatile long finishedAt;
+        public volatile String status = "queued";
+        public volatile String activity = "等待可用执行槽位";
+        public volatile int round;
+        public volatile int maxRounds = 30;
+        public volatile String currentTool;
+        public volatile String lastTool;
+        public volatile int toolCalls;
+        public volatile int completedTools;
+        public volatile int failedTools;
+        public volatile long promptTokens;
+        public volatile long completionTokens;
+        public volatile String conclusion;
+        public volatile String error;
+        public volatile List<?> changedFiles = List.of();
+        public volatile AgentSession execution;
+
+        public SubAgentTask(String taskId, String type, String description, AgentSession execution) {
+            this.taskId = taskId;
+            this.type = type;
+            this.description = description;
+            this.workspace = execution.workspace.toString();
+            this.depth = execution.depth;
+            this.execution = execution;
+        }
+
+        public long createdAt() {
+            return createdAt;
+        }
+
+        public synchronized void markRunning() {
+            if ("queued".equals(status)) {
+                status = "running";
+                startedAt = System.currentTimeMillis();
+                activity = "开始执行";
+            }
+        }
+
+        public synchronized void requestCancel() {
+            if (List.of("completed", "failed", "timeout", "cancelled").contains(status)) {
+                return;
+            }
+            status = "cancelled";
+            finishedAt = System.currentTimeMillis();
+            activity = "已随父会话中断";
+        }
+
+        public synchronized void finish(String status, String conclusion, String error, List<?> changedFiles) {
+            if (!List.of("completed", "failed", "timeout", "cancelled").contains(this.status)) {
+                this.status = status;
+            }
+            finishedAt = System.currentTimeMillis();
+            this.conclusion = conclusion;
+            this.error = error;
+            this.changedFiles = changedFiles == null ? List.of() : List.copyOf(changedFiles);
+            this.activity = switch (this.status) {
+                case "completed" -> "已完成";
+                case "failed" -> "执行失败";
+                case "timeout" -> "已超时";
+                default -> "已取消";
+            };
+        }
+
+        public synchronized Map<String, Object> snapshot() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("task_id", taskId);
+            m.put("type", type);
+            m.put("description", description);
+            m.put("workspace", workspace);
+            m.put("depth", depth);
+            m.put("status", status);
+            m.put("activity", activity);
+            m.put("round", round);
+            m.put("max_rounds", maxRounds);
+            m.put("current_tool", currentTool);
+            m.put("last_tool", lastTool);
+            m.put("tool_calls", toolCalls);
+            m.put("completed_tools", completedTools);
+            m.put("failed_tools", failedTools);
+            m.put("prompt_tokens", promptTokens);
+            m.put("completion_tokens", completionTokens);
+            m.put("conclusion", conclusion);
+            m.put("error", error);
+            m.put("changed_files", changedFiles);
+            m.put("created_at", createdAt);
+            m.put("started_at", startedAt);
+            m.put("finished_at", finishedAt);
+            long end = finishedAt > 0 ? finishedAt : System.currentTimeMillis();
+            m.put("elapsed_ms", Math.max(0, end - (startedAt > 0 ? startedAt : createdAt)));
+            return m;
+        }
     }
 
     public static class BackgroundTask {

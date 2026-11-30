@@ -94,6 +94,9 @@ public class ApiController {
         List<Map<String, Object>> live = new ArrayList<>();
         Set<String> liveIds = new HashSet<>();
         for (AgentSession s : sessions.all()) {
+            if (s.subagentType != null || s.id.startsWith("task_")) {
+                continue;
+            }
             liveIds.add(s.id);
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("session_id", s.id);
@@ -115,8 +118,14 @@ public class ApiController {
         }
         List<Map<String, Object>> persisted = store.list().stream()
                 .filter(row -> !liveIds.contains(String.valueOf(row.get("session_id"))))
+                .filter(ApiController::visibleSessionRow)
                 .toList();
-        return Map.of("live", live, "persisted", persisted, "archived", store.listArchived());
+        return Map.of("live", live, "persisted", persisted,
+                "archived", store.listArchived().stream().filter(ApiController::visibleSessionRow).toList());
+    }
+
+    private static boolean visibleSessionRow(Map<String, Object> row) {
+        return !String.valueOf(row.getOrDefault("session_id", "")).startsWith("task_");
     }
 
     @GetMapping("/sessions/{id}")
@@ -229,13 +238,14 @@ public class ApiController {
         return Map.of("session_id", id, "deleted", true);
     }
 
-    /** 任务监控：本会话后台进程清单（状态/退出码/耗时）。 */
+    /** 任务监控：本会话后台进程与 SubAgent 的统一进展清单。 */
     @GetMapping("/sessions/{id}/tasks")
     public List<Map<String, Object>> tasks(@PathVariable String id) {
         AgentSession s = sessions.get(id);
         List<Map<String, Object>> out = new ArrayList<>();
         for (AgentSession.BackgroundTask t : s.tasks.values()) {
             Map<String, Object> m = new LinkedHashMap<>();
+            m.put("kind", "bash");
             m.put("task_id", t.taskId);
             m.put("command", t.command);
             m.put("status", t.status);
@@ -244,6 +254,11 @@ public class ApiController {
             m.put("started_at", t.startedAt);
             m.put("elapsed_ms", System.currentTimeMillis() - t.startedAt);
             m.put("log_file", t.logFile == null ? null : t.logFile.toString());
+            out.add(m);
+        }
+        for (Map<String, Object> snapshot : s.subagentTaskSnapshots()) {
+            Map<String, Object> m = new LinkedHashMap<>(snapshot);
+            m.put("kind", "subagent");
             out.add(m);
         }
         return out;

@@ -292,6 +292,9 @@ public class SessionStore {
     }
 
     public void append(AgentSession session, String event, Map<String, Object> payload) {
+        if (!session.persistTrajectory) {
+            return;
+        }
         if ("token".equals(event) || "thinking".equals(event)) {
             if ("token".equals(event)) {
                 String mid = String.valueOf(payload.getOrDefault("message_id", "m"));

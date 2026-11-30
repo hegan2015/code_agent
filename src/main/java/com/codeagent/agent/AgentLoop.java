@@ -104,6 +104,7 @@ public class AgentLoop {
         m.put("tools", registry.visible(ctx).stream().map(Tool::name).toList());
         m.put("pending_approvals", s.approvals.values().stream().filter(a -> "pending".equals(a.status))
                 .map(a -> a.requestId).toList());
+        m.put("subagent_tasks", s.subagentTaskSnapshots());
         m.put("depth", s.depth);
         m.put("team_id", s.teamId);
         m.put("member", s.memberName);

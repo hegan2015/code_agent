@@ -11,6 +11,7 @@ const S = {
   lastEventId: 0,
   live: {},
   cards: {},
+  subagents: {},
   changes: {},
   steps: {},
   activeStep: null,
@@ -592,6 +593,51 @@ function paintSnapshot(s) {
   }
   renderQueue(s.queued_messages || []);
   syncApprovals(s.pending_approvals || []);
+  (s.subagent_tasks || []).forEach(paintSubAgent);
+}
+
+function paintSubAgent(p, doneSummary) {
+  const id = p.task_id;
+  if (!id) return;
+  const summary = doneSummary || p.summary || {};
+  if (S.subagents[id]) p = { ...S.subagents[id].task, ...p };
+  const status = summary.status || p.status || 'running';
+  const labels = { queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', timeout: '超时', cancelled: '已取消' };
+  const tone = status === 'completed' ? 'ok' : ['failed', 'timeout'].includes(status) ? 'error'
+    : status === 'cancelled' ? 'warn' : 'running';
+  let record = S.subagents[id];
+  if (!record) {
+    const ev = eventCard('subagent', tone, p.description || '子 Agent 任务', '◇', labels[status] || status);
+    ev.card.dataset.subagentId = id;
+    record = S.subagents[id] = ev;
+  }
+  record.task = p;
+  record.card.className = 'card event-card event-subagent tone-' + tone;
+  record.card.querySelector('.event-title').textContent = p.description || '子 Agent 任务';
+  record.card.querySelector('.event-glyph').textContent = status === 'completed' ? '✓' : ['failed', 'timeout'].includes(status) ? '×' : '◇';
+  if (record.badge) record.badge.textContent = labels[status] || status;
+  let meta = record.head.querySelector('.event-meta');
+  if (!meta) { meta = el('span', 'event-meta'); record.head.insertBefore(meta, record.badge); }
+  const usage = summary.usage || {};
+  meta.textContent = [id, p.type || '子任务', '轮 ' + (usage.rounds || p.round || 0) + '/' + (p.max_rounds || 30),
+    '工具 ' + (p.completed_tools || 0) + (p.failed_tools ? '/' + p.failed_tools + ' 失败' : ''),
+    'Token ' + fmtEventNumber(Number(usage.prompt_tokens || p.prompt_tokens || 0)
+      + Number(usage.completion_tokens || p.completion_tokens || 0)),
+    ((p.elapsed_ms || 0) / 1000).toFixed(1) + 's'].join(' · ');
+  record.body.textContent = '';
+  const activity = summary.conclusion || p.activity || p.error || summary.error;
+  if (activity) record.body.appendChild(el('div', 'event-message', activity));
+  const bits = [];
+  if (p.current_tool) bits.push('当前工具：' + p.current_tool);
+  if (p.last_tool) bits.push('最近工具：' + p.last_tool);
+  if (p.workspace) bits.push('工作区：' + p.workspace);
+  if (bits.length) record.body.appendChild(el('div', 'event-meta', bits.join(' · ')));
+  const changed = p.changed_files || summary.changed_files || [];
+  if (changed.length) record.body.appendChild(eventDetails('修改文件 ' + changed.length, changed.join('\n')));
+  if (summary.open_questions && summary.open_questions.length) {
+    record.body.appendChild(eventDetails('待解决问题 ' + summary.open_questions.length, summary.open_questions.join('\n'), true));
+  }
+  scrollStick();
 }
 
 function syncApprovals(ids) {
@@ -763,7 +809,7 @@ function connect() {
   es.onerror = () => { };
   const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
     'message', 'budget', 'compacting', 'compressed', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
-    'error', 'result', 'command_result', 'subagent_start', 'subagent_done'];
+    'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
     if (ev.lastEventId && /^\d+$/.test(ev.lastEventId)) S.lastEventId = Number(ev.lastEventId);
     let p = {};
@@ -1000,33 +1046,13 @@ function handle(name, p) {
       refresh();
       break;
     }
-    case 'subagent_start': {
-      const ev = eventCard('subagent', 'running', '子 Agent 派发', '◇', '运行中');
-      eventMeta(ev.head, p.task_id || '');
-      eventMeta(ev.head, p.type || '子任务');
-      ev.body.appendChild(eventMetrics([
-        ['层级深度', fmtEventNumber(p.depth || 0)]
-      ]));
-      if (p.workspace) ev.body.appendChild(eventDetails('工作区', String(p.workspace)));
+    case 'subagent_start':
+    case 'subagent_progress': {
+      paintSubAgent(p);
       break;
     }
     case 'subagent_done': {
-      const summary = p.summary || {};
-      const completed = summary.status === 'completed';
-      const ev = eventCard('subagent', completed ? 'ok' : 'error', '子 Agent 回执', completed ? '✓' : '×', ({
-        completed: '已完成', failed: '失败', timeout: '超时', cancelled: '已取消'
-      })[summary.status] || summary.status || '已结束');
-      eventMeta(ev.head, p.task_id || '');
-      const usage = summary.usage || {};
-      ev.body.appendChild(eventMetrics([
-        ['修改文件', fmtEventNumber((p.changed_files || summary.changed_files || []).length)],
-        ['轮次', fmtEventNumber(usage.rounds)],
-        ['Token', fmtEventNumber(Number(usage.prompt_tokens || 0) + Number(usage.completion_tokens || 0))]
-      ]));
-      if (summary.conclusion) ev.body.appendChild(eventDetails('子任务结论', summary.conclusion));
-      if (summary.open_questions && summary.open_questions.length) {
-        ev.body.appendChild(eventDetails('待解决问题 ' + summary.open_questions.length, summary.open_questions.join('\n'), true));
-      }
+      paintSubAgent(p, p.summary || {});
       break;
     }
     default: break;
@@ -1190,7 +1216,7 @@ function adoptSession(s) {
   input.placeholder = '给 code-agent 发消息…';
   S.id = s.session_id;
   S.lastEventId = 0;
-  S.live = {}; S.cards = {}; S.think = null;
+  S.live = {}; S.cards = {}; S.subagents = {}; S.think = null;
   Object.keys(S.approvals).forEach(removeApproval);
   paintSnapshot(s);
   connect();
@@ -1204,7 +1230,7 @@ function resetStream() {
   S.changes = {};
   S.pendingApprovals = new Set();
   input.placeholder = '给 code-agent 发消息…';
-  S.live = {}; S.cards = {}; S.think = null;
+  S.live = {}; S.cards = {}; S.subagents = {}; S.think = null;
   Object.keys(S.approvals).forEach(removeApproval);
 }
 async function startFresh() {
@@ -1232,7 +1258,7 @@ function clearCurrentSession() {
   $('queueHint').textContent = '';
   renderQueue([]);
   if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; }
-  $('monitor').classList.add('hidden');
+  closeMonitor();
   relocateExplorer();
   showWelcome();
   input.focus();
@@ -1329,7 +1355,8 @@ function renderSessionList() {
   const list = $('sessionList');
   list.textContent = '';
   const q = ($('sessSearch').value || '').trim().toLowerCase();
-  const match = (s) => !q || [s.title, s.session_id, s.model, s.mode].join(' ').toLowerCase().includes(q);
+  const match = (s) => !String(s.session_id || '').startsWith('task_')
+    && (!q || [s.title, s.session_id, s.model, s.mode].join(' ').toLowerCase().includes(q));
   const meta = (s) => s.meta || {};
   const live = S.sessData.live.filter(match);
   const liveIds = new Set(live.map((s) => s.session_id));
@@ -1507,8 +1534,14 @@ function paintMonitorBadge() {
   $('btnMonitor').textContent = hot ? '监控 · ' + hot : '监控';
   $('btnMonitor').classList.toggle('hot', hot > 0);
 }
+function closeExplorer() {
+  hidePreview();
+  $('explorer').classList.add('hidden');
+  document.body.classList.remove('files-open');
+}
 function closeMonitor() {
   $('monitor').classList.add('hidden');
+  document.body.classList.remove('monitor-open');
   clearInterval(S.monitorTimer);
   S.monitorTimer = null;
 }
@@ -1517,8 +1550,9 @@ function toggleMonitor() {
   const willOpen = m.classList.contains('hidden');
   closeMenus();
   if (willOpen) {
-    $('explorer').classList.add('hidden');
+    closeExplorer();
     m.classList.remove('hidden');
+    document.body.classList.add('monitor-open');
     refreshMonitor();
     S.monitorTimer = setInterval(refreshMonitor, 3000);
   } else {
@@ -1548,7 +1582,6 @@ async function refreshMonitor() {
     head.appendChild(el('span', 'sess-state' + (running ? ' running' : ' live'), s.state));
     r.appendChild(head);
     const bits = ['轮 ' + (s.rounds || 0), '¥' + Number(s.cost || 0).toFixed(4)];
-    if (s.parent_id) bits.push('子代理');
     if (s.team_id) bits.push('团队 ' + s.team_id);
     if (s.pending_approvals > 0) bits.push('待审批 ' + s.pending_approvals);
     const sub = el('div', 'mon-sub', bits.join(' · '));
@@ -1571,14 +1604,19 @@ async function refreshMonitor() {
     sessions.appendChild(r);
   });
 
-  const tasks = sec('后台进程' + (S.id ? ' · 当前会话' : ''));
+  const processes = sec('后台进程' + (S.id ? ' · 当前会话' : ''));
+  const subagents = sec('SubAgent 任务' + (S.id ? ' · 当前会话' : ''));
   if (!S.id) {
-    tasks.appendChild(el('div', 'mon-empty', '进入会话后展示其后台进程'));
+    processes.appendChild(el('div', 'mon-empty', '进入会话后展示其后台进程'));
+    subagents.appendChild(el('div', 'mon-empty', '进入会话后展示其 SubAgent 任务'));
   } else {
     try {
       const ts = await api('/sessions/' + S.id + '/tasks');
-      if (!ts.length) tasks.appendChild(el('div', 'mon-empty', '无后台进程'));
-      ts.forEach((t) => {
+      const bashTasks = ts.filter((t) => t.kind !== 'subagent');
+      const agentTasks = ts.filter((t) => t.kind === 'subagent');
+      if (!bashTasks.length) processes.appendChild(el('div', 'mon-empty', '无后台进程'));
+      if (!agentTasks.length) subagents.appendChild(el('div', 'mon-empty', '无 SubAgent 任务'));
+      bashTasks.forEach((t) => {
         const r = el('div', 'mon-row');
         const head = el('div', 'mon-head');
         if (t.status === 'running') head.appendChild(el('span', 'spinner'));
@@ -1588,9 +1626,31 @@ async function refreshMonitor() {
         r.appendChild(head);
         r.appendChild(el('div', 'mon-sub', '已运行 ' + Math.round((t.elapsed_ms || 0) / 1000) + 's'
           + (t.lost ? ' · 进程句柄丢失' : '')));
-        tasks.appendChild(r);
+        processes.appendChild(r);
       });
-    } catch (e) { tasks.appendChild(el('div', 'mon-empty', '加载失败：' + e.message)); }
+      agentTasks.forEach((t) => {
+        const r = el('div', 'mon-row');
+        r.dataset.taskId = t.task_id || '';
+        const head = el('div', 'mon-head');
+        if (['queued', 'running'].includes(t.status)) head.appendChild(el('span', 'spinner'));
+        head.appendChild(el('span', 'mon-title', t.description || t.task_id || 'SubAgent 任务'));
+        head.appendChild(el('span', 'sess-state' + (['queued', 'running'].includes(t.status) ? ' running' : ''), t.status));
+        r.appendChild(head);
+        const labels = { queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', timeout: '超时', cancelled: '已取消' };
+        const bits = [t.task_id, t.type, labels[t.status] || t.status,
+          '轮 ' + (t.round || 0) + '/' + (t.max_rounds || 30),
+          '工具 ' + (t.completed_tools || 0) + (t.failed_tools ? '/' + t.failed_tools + ' 失败' : ''),
+          'Token ' + fmtEventNumber(Number(t.prompt_tokens || 0) + Number(t.completion_tokens || 0)),
+          ((t.elapsed_ms || 0) / 1000).toFixed(1) + 's'];
+        if (t.current_tool) bits.push('当前 ' + t.current_tool);
+        r.appendChild(el('div', 'mon-sub', bits.join(' · ')));
+        if (t.activity || t.error || t.conclusion) r.appendChild(el('div', 'mon-sub', t.error || t.conclusion || t.activity));
+        subagents.appendChild(r);
+      });
+    } catch (e) {
+      processes.appendChild(el('div', 'mon-empty', '加载失败：' + e.message));
+      subagents.appendChild(el('div', 'mon-empty', '加载失败：' + e.message));
+    }
   }
 
   try {
@@ -1630,10 +1690,10 @@ function toggleExplorer() {
   closeMenus();
   const ex = $('explorer');
   const willOpen = ex.classList.contains('hidden');
-  ex.classList.toggle('hidden');
+  ex.classList.toggle('hidden', !willOpen);
+  document.body.classList.toggle('files-open', willOpen);
   if (willOpen) {
-    $('monitor').classList.add('hidden');
-    if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; }
+    closeMonitor();
     $('fileSearch').value = '';
     hidePreview();
     paintExplorerRoot();
@@ -1697,9 +1757,9 @@ function jumpToPreview(path) {
   if (w && rel.startsWith(w + '/')) rel = rel.slice(w.length + 1);
   const ex = $('explorer');
   if (ex.classList.contains('hidden')) {
+    closeMonitor();
     ex.classList.remove('hidden');
-    $('monitor').classList.add('hidden');
-    if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; }
+    document.body.classList.add('files-open');
     paintExplorerRoot();
   }
   $('fileSearch').value = '';
@@ -1723,6 +1783,7 @@ function fpExt(path) { const i = path.lastIndexOf('.'); return i < 0 ? '' : path
 function fpBase(path) { return path.split('/').pop().toLowerCase(); }
 function collapsePreview() {
   $('explorer').classList.remove('preview-expanded');
+  document.body.classList.remove('preview-expanded');
   $('fpExpand').textContent = '展开';
   $('fpExpand').title = '展开预览';
   $('fpExpand').setAttribute('aria-expanded', 'false');
@@ -1731,6 +1792,7 @@ function hidePreview() {
   $('filePreview').classList.add('hidden');
   $('fpRich').textContent = '';
   $('explorer').classList.remove('preview-open');
+  document.body.classList.remove('preview-open');
   collapsePreview();
 }
 function fpHighlight(code, ext) {
@@ -1806,6 +1868,7 @@ async function previewFile(path) {
   const pv = $('filePreview');
   pv.classList.remove('hidden');
   $('explorer').classList.add('preview-open');
+  document.body.classList.add('preview-open');
   $('fpPath').textContent = path;
   $('fpPath').title = path;
   $('fpNote').textContent = '';
@@ -2536,14 +2599,15 @@ $('btnNew').onclick = startFresh;
 $('btnSessions').onclick = () => { $('drawer').classList.contains('hidden') ? openDrawer() : closeDrawer(); };
 $('btnDrawerClose').onclick = closeDrawer;
 $('btnDrawerNew').onclick = () => { closeDrawerIfOverlay(); startFresh(); };
-$('scrim').onclick = () => { closeDrawer(); $('monitor').classList.add('hidden'); if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; } };
+$('scrim').onclick = () => { closeDrawer(); closeMonitor(); closeExplorer(); };
 $('btnNeeds').onclick = (ev) => { ev.stopPropagation(); openDrawer(); };
 $('btnFiles').onclick = (ev) => { ev.stopPropagation(); toggleExplorer(); };
-$('btnExplorerClose').onclick = () => { hidePreview(); $('explorer').classList.add('hidden'); };
+$('btnExplorerClose').onclick = closeExplorer;
 $('btnExplorerRefresh').onclick = () => { $('fileSearch').value = ''; loadTree('', true); };
 $('fpClose').onclick = hidePreview;
 $('fpExpand').onclick = () => {
   const expanded = $('explorer').classList.toggle('preview-expanded');
+  document.body.classList.toggle('preview-expanded', expanded);
   $('fpExpand').textContent = expanded ? '收起' : '展开';
   $('fpExpand').title = expanded ? '收起预览' : '展开预览';
   $('fpExpand').setAttribute('aria-expanded', String(expanded));
@@ -2555,7 +2619,7 @@ $('fileSearch').addEventListener('input', () => {
 });
 $('btnMonitor').onclick = (ev) => { ev.stopPropagation(); toggleMonitor(); };
 $('btnMonitorRefresh').onclick = refreshMonitor;
-$('btnMonitorClose').onclick = () => { $('monitor').classList.add('hidden'); clearInterval(S.monitorTimer); S.monitorTimer = null; };
+$('btnMonitorClose').onclick = closeMonitor;
 $('turnSummaryToggle').onclick = toggleTurnSummary;
 $('turnStepsToggle').onclick = toggleAllSteps;
 $('sessSearch').addEventListener('input', renderSessionList);

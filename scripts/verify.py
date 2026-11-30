@@ -1449,11 +1449,24 @@ def cap11_subagent(ws):
                 if "PARENT-SECRET" in json.dumps(r, ensure_ascii=False) and r.get("event") == "message" \
                         and r.get("role") == "user" and "是否含" not in str(r.get("content", "")):
                     leak = True
+        progress = ev_of(ev, "subagent_progress")
         size_ok = all(len(json.dumps(e, ensure_ascii=False)) <= 4000 for e in done)
-        return bool(child_ids) and not leak and size_ok, \
-            f"子会话 {child_ids}，父历史泄漏={leak}，回执事件数={len(done)}，摘要长度受限={size_ok}"
+        listed = req(MAIN, "GET", "/sessions")[1]
+        visible_ids = {s.get("session_id") for key in ("live", "persisted", "archived")
+                       for s in listed.get(key, [])}
+        hidden = all(cid not in visible_ids and not traj(cid) for cid in child_ids)
+        task_rows = req(MAIN, "GET", f"/sessions/{sid}/tasks")[1]
+        subagent_rows = [t for t in task_rows if t.get("kind") == "subagent"]
+        monitored = bool(subagent_rows) and all(
+            any(t.get("task_id") == cid and t.get("status") in
+                ("completed", "failed", "timeout", "cancelled") for t in subagent_rows)
+            for cid in child_ids)
+        ok = bool(child_ids) and bool(progress) and hidden and monitored and not leak and size_ok
+        return ok, (f"子任务 {child_ids}，左侧/历史可见={not hidden}，独立轨迹为空={hidden}，"
+                    f"进展事件数={len(progress)}，监控归集={monitored}，父历史泄漏={leak}，"
+                    f"回执事件数={len(done)}，摘要长度受限={size_ok}")
 
-    check("子会话不含父历史 / 父只收结构化摘要", isolation_and_summary)
+    check("子任务无独立会话/轨迹，父会话与监控可见实时进展", isolation_and_summary)
 
     def explore_cannot_write():
         sid = new_session(workspace=ws, mode="AUTO")

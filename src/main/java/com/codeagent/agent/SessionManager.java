@@ -287,12 +287,33 @@ public class SessionManager {
     public void interrupt(String id) {
         AgentSession s = get(id);
         s.interruptRequested.set(true);
+        denyPendingApprovals(s, "用户中断，挂起审批按拒绝处理");
+        for (AgentSession.SubAgentTask task : s.subagentTasks.values()) {
+            AgentSession child = task.execution;
+            if (child == null || child.cancelled.get()) {
+                continue;
+            }
+            child.cancelled.set(true);
+            child.interruptRequested.set(true);
+            task.requestCancel();
+            denyPendingApprovals(child, "父会话中断，子任务挂起审批按拒绝处理");
+            for (AgentSession.BackgroundTask background : child.tasks.values()) {
+                if (background.process != null && background.process.isAlive()) {
+                    background.process.descendants().forEach(ProcessHandle::destroyForcibly);
+                    background.process.destroyForcibly();
+                    background.status = "cancelled";
+                }
+            }
+        }
+    }
+
+    private void denyPendingApprovals(AgentSession s, String reason) {
         for (AgentSession.ApprovalRequest r : s.approvals.values()) {
             if ("pending".equals(r.status)) {
                 r.status = "denied";
                 r.decision = "deny";
                 r.by = "user";
-                r.userReason = "用户中断，挂起审批按拒绝处理";
+                r.userReason = reason;
                 r.future.complete(false);
             }
         }
@@ -352,9 +373,16 @@ public class SessionManager {
         if ("allow".equals(decision) && "always".equals(sc)) {
             String rule = r.tool;
             s.allowRules.add(rule);
+            if (r.requestedBy != null && r.requestedBy != s) {
+                r.requestedBy.allowRules.add(rule);
+            }
             persistRule(s.workspace, rule);
         } else if ("allow".equals(decision) && "session".equals(sc)) {
-            s.sessionAllows.put(PermissionChain.signature(r.tool, r.args), r.tool);
+            String signature = PermissionChain.signature(r.tool, r.args);
+            s.sessionAllows.put(signature, r.tool);
+            if (r.requestedBy != null && r.requestedBy != s) {
+                r.requestedBy.sessionAllows.put(signature, r.tool);
+            }
         }
         r.future.complete("allow".equals(decision));
         Map<String, Object> out = new LinkedHashMap<>();
