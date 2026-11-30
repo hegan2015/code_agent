@@ -128,7 +128,24 @@ public class AgentSession {
     public record ReadState(long mtime, String hash) {
     }
 
-    public record UserInput(String text, boolean highPriority, List<String> attachments) {
+    public record UserInput(String id, String text, boolean highPriority, List<String> attachments) {
+        public static UserInput queued(String text, boolean highPriority, List<String> attachments) {
+            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, highPriority, attachments);
+        }
+    }
+
+    public List<Map<String, Object>> queuedMessages() {
+        List<Map<String, Object>> items = new ArrayList<>();
+        int position = 1;
+        for (UserInput input : queue) {
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", input.id());
+            item.put("text", input.text());
+            item.put("priority", input.highPriority() ? "HIGH" : "NORMAL");
+            item.put("position", position++);
+            items.add(item);
+        }
+        return items;
     }
 
     public static class ApprovalRequest {

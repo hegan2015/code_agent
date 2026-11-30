@@ -174,6 +174,11 @@ public class ApiController {
         return sessions.submit(id, str(body.get("text")), high, images);
     }
 
+    @DeleteMapping("/sessions/{id}/queue/{queueId}")
+    public Map<String, Object> removeQueued(@PathVariable String id, @PathVariable String queueId) {
+        return sessions.removeQueued(id, queueId);
+    }
+
     @PostMapping("/sessions/{id}/interrupt")
     public Map<String, Object> interrupt(@PathVariable String id) {
         sessions.interrupt(id);

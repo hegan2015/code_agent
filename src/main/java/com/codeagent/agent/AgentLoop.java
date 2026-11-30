@@ -95,6 +95,7 @@ public class AgentLoop {
         m.put("last_stop_reason", s.lastStopReason);
         m.put("can_continue", s.state == SessionState.IDLE && !s.cancelled.get());
         m.put("queued", s.queue.size());
+        m.put("queued_messages", s.queuedMessages());
         m.put("tools_withdrawn", s.toolsWithdrawn);
         m.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem)));
         m.put("cost", cost.summary(s));
@@ -394,7 +395,10 @@ public class AgentLoop {
             ChatMessage m = ChatMessage.user(u.text());
             s.history.add(m);
             store.recordMessage(s, m, "u_" + shortId());
-            bus.emit(s.id, "user_message", Map.of("text", u.text(), "queued", false, "steered", true));
+            bus.emit(s.id, "user_message", Map.of("queue_id", u.id(), "text", u.text(), "queued", false, "steered", true));
+        }
+        if (!high.isEmpty()) {
+            bus.emit(s.id, "queue_changed", Map.of("queued", s.queue.size(), "queued_messages", s.queuedMessages()));
         }
     }
 

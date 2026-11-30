@@ -155,7 +155,7 @@ public class SubAgentRunner {
                     bus.emit(parent.id, "subagent_done", Map.of("task_id", taskId, "summary", summary,
                             "changed_files", summary.getOrDefault("changed_files", List.of())));
                     hooks.fire(HookEvent.SUBAGENT_STOP, child, summary);
-                    parent.queue.add(new AgentSession.UserInput(
+                    parent.queue.add(AgentSession.UserInput.queued(
                             "[子任务 " + taskId + " 回执]\n" + Json.write(summary), true, List.of()));
                 } finally {
                     slots.release();

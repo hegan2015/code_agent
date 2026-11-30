@@ -180,9 +180,12 @@ public class SessionManager {
         ack.put("queued", running);
         ack.put("priority", highPriority ? "HIGH" : "NORMAL");
         if (running) {
-            s.queue.add(new AgentSession.UserInput(expanded, highPriority, List.of()));
-            bus.emit(id, "user_message", Map.of("text", expanded, "queued", true,
+            AgentSession.UserInput input = AgentSession.UserInput.queued(expanded, highPriority, List.of());
+            ack.put("queue_id", input.id());
+            s.queue.add(input);
+            bus.emit(id, "user_message", Map.of("queue_id", input.id(), "text", expanded, "queued", true,
                     "steered", highPriority));
+            emitQueueChanged(s);
             return ack;
         }
         bus.emit(id, "user_message", Map.of("text", expanded, "queued", false));
@@ -198,9 +201,24 @@ public class SessionManager {
             AgentSession.UserInput queued = s.queue.poll();
             next = queued == null ? null : queued.text();
             if (next != null) {
-                bus.emit(s.id, "user_message", Map.of("text", next, "queued", false, "dequeued", true));
+                bus.emit(s.id, "user_message", Map.of("queue_id", queued.id(), "text", next, "queued", false, "dequeued", true));
+                emitQueueChanged(s);
             }
         }
+    }
+
+    public Map<String, Object> removeQueued(String id, String queueId) {
+        AgentSession s = get(id);
+        boolean removed = s.queue.removeIf(input -> input.id().equals(queueId));
+        emitQueueChanged(s);
+        return Map.of("session_id", id, "queue_id", queueId, "removed", removed);
+    }
+
+    public void emitQueueChanged(AgentSession s) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("queued", s.queue.size());
+        payload.put("queued_messages", s.queuedMessages());
+        bus.emit(s.id, "queue_changed", payload);
     }
 
     /** @ 引用展开：小文件注入全文并计入 messages 预算，大文件只给路径。 */

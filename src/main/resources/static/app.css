@@ -418,6 +418,46 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   box-shadow: 0 -6px 18px rgba(0, 0, 0, .25);
 }
 .input-row { display: flex; gap: 8px; align-items: flex-end; }
+.message-queue {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 188px;
+  overflow-y: auto;
+  margin-bottom: 10px;
+  padding: 8px;
+  border: 1px solid var(--line2);
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--panel2) 82%, transparent);
+}
+.queue-head { display: flex; align-items: center; gap: 8px; padding: 0 3px 2px; color: var(--dim); font-size: 11px; }
+.queue-count { color: var(--accent2); }
+.queue-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--panel);
+}
+.queue-order { color: var(--dim2); font-size: 10px; font-variant-numeric: tabular-nums; }
+.queue-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-size: 12px; }
+.queue-status { color: var(--dim); font-size: 10px; white-space: nowrap; }
+.queue-status.high { color: var(--warn); }
+.queue-remove {
+  padding: 3px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 10px;
+  cursor: pointer;
+}
+.queue-remove:hover { border-color: var(--line2); background: var(--panel3); color: var(--fg); }
+.queue-remove:disabled { opacity: .45; cursor: wait; }
 .prompt { color: var(--accent); padding-bottom: 9px; font-weight: 700; }
 
 #input {
@@ -1004,4 +1044,10 @@ details.think pre {
 @media (min-width: 1000px) {
   body.docked #drawer { top: 46px; box-shadow: none; z-index: 20; }
   body.docked #stream, body.docked #turnSummary, body.docked #approvals, body.docked #composer { margin-left: 320px; }
+}
+@media (max-width: 480px) {
+  .queue-item { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; }
+  .queue-order { display: none; }
+  .queue-status { grid-column: 2; grid-row: 2; }
+  .queue-remove { grid-column: 3; grid-row: 1 / span 2; }
 }

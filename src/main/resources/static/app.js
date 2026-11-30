@@ -30,6 +30,7 @@ const S = {
   sugKind: null,
   paste: null,
   images: [],
+  queue: [],
   busy: false,
   continueBtn: null,
   turnRounds: null,
@@ -587,7 +588,7 @@ function paintSnapshot(s) {
     $('roundText').textContent = '轮 ' + S.turnRounds + '/' + S.maxRounds + '（累计 ' + (s.rounds || 0) + '）';
     ensureContinueAction();
   }
-  $('queueHint').textContent = s.queued ? '排队 ' + s.queued + ' 条' : '';
+  renderQueue(s.queued_messages || []);
   syncApprovals(s.pending_approvals || []);
 }
 
@@ -596,6 +597,50 @@ function syncApprovals(ids) {
   Object.keys(S.approvals).forEach((id) => {
     if (!S.pendingApprovals.has(id)) removeApproval(id);
   });
+}
+
+function renderQueue(items) {
+  S.queue = items;
+  const box = $('messageQueue');
+  box.replaceChildren();
+  if (!items.length) {
+    box.classList.add('hidden');
+    $('queueHint').textContent = '';
+    return;
+  }
+  const head = el('div', 'queue-head', '待发送');
+  const count = el('span', 'queue-count', items.length + ' 条');
+  head.appendChild(count);
+  box.appendChild(head);
+  items.forEach((item) => {
+    const row = el('div', 'queue-item');
+    row.dataset.id = item.id;
+    const order = el('span', 'queue-order', String(item.position).padStart(2, '0'));
+    const text = el('span', 'queue-text', item.text);
+    text.title = item.text;
+    const status = el('span', 'queue-status' + (item.priority === 'HIGH' ? ' high' : ''),
+      item.priority === 'HIGH' ? '轮次边界插入' : '当前轮结束后');
+    const remove = el('button', 'queue-remove', '移除');
+    remove.type = 'button';
+    remove.title = '从待发送队列移除';
+    remove.setAttribute('aria-label', '移除待发送消息：' + item.text);
+    remove.onclick = () => removeQueued(item.id, remove);
+    row.append(order, text, status, remove);
+    box.appendChild(row);
+  });
+  box.classList.remove('hidden');
+  $('queueHint').textContent = items.length + ' 条待发送';
+}
+
+async function removeQueued(queueId, button) {
+  if (!S.id || !queueId) return;
+  button.disabled = true;
+  try {
+    await api('/sessions/' + S.id + '/queue/' + encodeURIComponent(queueId), { method: 'DELETE' });
+  } catch (e) {
+    button.disabled = false;
+    row('error', '移除失败', e.message);
+  }
 }
 
 function paintState(state) {
@@ -619,7 +664,7 @@ function connect() {
   const es = new EventSource(url);
   S.es = es;
   es.onerror = () => { };
-  const names = ['hello', 'replay_notice', 'session_start', 'phase', 'user_message', 'token', 'thinking',
+  const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
     'message', 'budget', 'compacting', 'compressed', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_done'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
@@ -671,10 +716,12 @@ function handle(name, p) {
       refresh();
       break;
     case 'phase': paintState(p.state); break;
+    case 'queue_changed': renderQueue(p.queued_messages || []); break;
     case 'user_message':
+      if (p.queued) break;
       hideWelcome();
-      if (!p.queued) resetStepTracking();
-      row('user', p.queued ? (p.steered ? '你（插话·已入队）' : '你（已入队）') : '你', p.text);
+      resetStepTracking();
+      row('user', '你', p.text);
       break;
     case 'token': {
       hideWelcome();
@@ -1086,6 +1133,7 @@ function clearCurrentSession() {
   $('cacheText').textContent = ''; $('timeText').textContent = '活跃 0s';
   $('roundText').textContent = '轮 0'; $('roundText').classList.remove('warn'); $('roundText').removeAttribute('title');
   $('queueHint').textContent = '';
+  renderQueue([]);
   if (S.monitorTimer) { clearInterval(S.monitorTimer); S.monitorTimer = null; }
   $('monitor').classList.add('hidden');
   relocateExplorer();

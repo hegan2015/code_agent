@@ -153,7 +153,7 @@ public class TeamRunner {
             return;
         }
         if (target.state == SessionState.RUNNING || target.state == SessionState.AWAITING_APPROVAL) {
-            target.queue.add(new AgentSession.UserInput(text, true, List.of()));
+            target.queue.add(AgentSession.UserInput.queued(text, true, List.of()));
             return;
         }
         pool.submit(() -> {
@@ -229,7 +229,7 @@ public class TeamRunner {
             AgentSession parent = sessions.all().stream().filter(x -> x.id.equals(parentId)).findFirst().orElse(null);
             if (parent != null) {
                 parent.childCost += money;
-                parent.queue.add(new AgentSession.UserInput(
+                parent.queue.add(AgentSession.UserInput.queued(
                         "[团队 " + teamId + " 汇总]\n" + com.codeagent.util.Json.write(out), true, List.of()));
             }
         }
