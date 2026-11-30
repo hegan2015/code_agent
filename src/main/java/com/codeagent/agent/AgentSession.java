@@ -128,10 +128,40 @@ public class AgentSession {
     public record ReadState(long mtime, String hash) {
     }
 
-    public record UserInput(String id, String text, boolean highPriority, List<String> attachments) {
+    public static final class UserInput {
+        public final String id;
+        public volatile String text;
+        private final boolean highPriority;
+        private final List<String> attachments;
+
+        private UserInput(String id, String text, boolean highPriority, List<String> attachments) {
+            this.id = id;
+            this.text = text;
+            this.highPriority = highPriority;
+            this.attachments = attachments;
+        }
+
         public static UserInput queued(String text, boolean highPriority, List<String> attachments) {
             return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, highPriority, attachments);
         }
+
+        public String id() { return id; }
+        public String text() { return text; }
+        public boolean highPriority() { return highPriority; }
+        public List<String> attachments() { return attachments; }
+    }
+
+    public UserInput updateQueued(String queueId, String text) {
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException("待发送消息不能为空");
+        }
+        for (UserInput input : queue) {
+            if (input.id().equals(queueId)) {
+                input.text = text;
+                return input;
+            }
+        }
+        return null;
     }
 
     public List<Map<String, Object>> queuedMessages() {

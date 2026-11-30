@@ -1,56 +1,72 @@
 # code-agent
 
-用 Java / Spring Boot 实现的**终端型 Coding Agent**：给目标，它自己读代码、改文件、跑命令、看结果、再决策，直到任务收敛。
+用 Java / Spring Boot 实现的 **Web 终端型 Coding Agent**：给目标，它自己读代码、改文件、跑命令、看结果、再决策，直到任务收敛。
 
-> **当前状态：P0 + P1 + P2 全部 13 项能力已实现并可运行。**
-> 默认模型是 `local-stub`——一个**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 地跑通并验证全套内核机制。
-> 要让它真的写代码，必须按 §5 接一个真实模型端点。
+产品默认模型为 **`deepseek-flash`**（真实 OpenAI 兼容模型，需要 Key 与外网）；`local-stub` 是隐藏的**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 的离线演示和自动化验收。
+
+> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取 3 项增量能力均已实现。** 最新核心验收：102 项，PASS 99 / FAIL 0 / SKIP 3；队列、步骤、监控、文件预览等交互另有真实 Chrome 复验。
 
 ---
 
-## 1 快速开始（开箱即用）
+## 1 快速开始
 
 ```bash
-./run.sh              # 自动选 JDK 21+、按需构建、后台起服务、等健康检查通过
+./run.sh                  # 自动选 JDK 21+、按需构建、后台起服务、等健康检查通过
 open http://127.0.0.1:8104
-./scripts/verify.sh   # 逐项真实断言验收，产出 target/verify-report.json
+./scripts/verify.sh       # 全隔离验收，产出 target/verify-report.json
 ./stop.sh
 ```
 
-`run.sh` 不需要任何 Key、不需要 Docker、不需要外网。首次构建约 1–2 分钟。
+首次构建约 1–2 分钟。**默认真实模型需先按 §6 配置 Key**；离线体验可显式使用 `CODEAGENT_MODEL=local-stub ./run.sh`。不需要 Docker，服务默认仅绑定本机。
 
 | 项 | 实际值 |
 |---|---|
-| 端口 | **8104**（验收另临时用 8105-8108 四个隔离实例，结束自动关闭） |
-| 形态 | Spring Boot + Web 终端页面（DOM 实现，非 xterm.js、非真实 CLI） |
+| 端口 | **8104**（验收使用独立端口，结束自动关闭） |
+| 形态 | Spring Boot + 事件驱动的 Web 终端页面（DOM 实现，非 xterm.js、非真实 CLI） |
 | JDK | **编译目标 Java 21**（虚拟线程）；实测运行在 corretto-26 |
 | 数据目录 | `~/.codeagent/`（会话轨迹 / 用户级技能 / 命令 / 记忆） |
-| 工作区 | `./workspace/`（gitignore；可用 `POST /api/sessions {"workspace": "..."}` 指定任意目录） |
+| 工作区 | `./workspace/`（gitignore；可用 `POST /api/sessions {"workspace": "..."}` 指定目录） |
 | 日志 / PID | `logs/app.log`、`logs/app.pid` |
 | 密钥 | `~/.config/code-agent/<model>.key`（600，**仓库外**）或环境变量 |
-| 单价配置 | `~/.config/code-agent/pricing.json`（**仓库外**，可用 `--codeagent.pricing-file` 覆盖），仓库只留 [config/pricing.example.json](config/pricing.example.json) |
+| 单价配置 | `~/.config/code-agent/pricing.json`（**仓库外**；可用 `--codeagent.pricing-file` 覆盖），仓库只留 [config/pricing.example.json](config/pricing.example.json) |
 
 ---
 
-## 2 文档索引
+## 2 界面与交互
+
+- **终端体验**：流式输出、思考折叠、Markdown 渲染、`@` 文件补全、`/` 命令补全、长粘贴折叠、历史输入召回、图片附件（需视觉模型）。
+- **待发送队列**：运行中继续输入会进入输入框上方的独立托盘，显示顺序、普通/插话执行时机，支持原地「编辑」「保存」「取消」和单条「移除」；编辑保留顺序与优先级，消息真正出队后才进入对话流。普通消息在本轮结束后执行，HIGH 消息在轮次边界插入。
+- **工具与步骤**：工具独立成卡；文件修改按 Agent 轮次生成扁平步骤，显示修改文件数与同路径净增删，支持每次修改独立对比、路径跳转预览、步骤折叠和底部总览。
+- **关键状态卡**：上下文压缩、权限判定、轮次预警/上限、本轮结束、命令结果、子 Agent 生命周期统一展示，长输出可展开并滚动。
+- **会话侧栏**：宽屏默认展开，支持 Needs Me 待审批、搜索、置顶、分组、未读、进行中/已暂停/已归档分区；删除进行中会话即归档，重启保留为已暂停，归档可就地加载续聊。
+- **任务监控**：查看全部会话、后台进程与团队；当前会话显示「当前」，其他会话可「查看」切换或「中断」。
+- **文件浏览**：目录懒加载、文件名搜索、工作区边界防护；支持常见代码/文本高亮、JSON 美化、CSV/TSV 表格、图片、PDF、Markdown 渲染和 HTML 沙箱预览；小窗与展开大窗独立滚动。
+- **设置菜单**：会话级审批超时、轮次上限（默认 100，可设 20–200）、金额软/硬闸、Allow/Ask/Deny、MCP 管理、压缩与语义检索配置；模型和模式使用输入区内联选择器。
+- **会话续跑**：轮次耗尽后在原会话收尾，继续输入即可恢复工具，无需新建会话。
+
+详细操作见 [操作手册](docs/操作手册.md)。
+
+---
+
+## 3 文档索引
 
 | 文档 | 内容 | 什么时候读 |
 |---|---|---|
-| [docs/功能说明.md](docs/功能说明.md) | 需求规格：13 项能力逐项的「用户怎么用 → 系统行为 → 边界 → 验收」 | 想知道能干什么 |
-| [docs/架构设计.md](docs/架构设计.md) | 边界与不变量：3 内核 + 10 扩展点、模块划分、核心接口、Turn 时序、选型 tradeoff、原型 vs 生产差距、19 条红线 | 动手前必读，尤其 §11 红线 |
-| [docs/详细设计.md](docs/详细设计.md) | 参数与协议契约：工具 schema、SSE 事件与错误码、会话恢复、权限链、五闸、记忆、Skill、命令、Hook、MCP、SubAgent、Worktree、Teams、验收判据 | 写代码时逐节对照 |
-| [docs/操作手册.md](docs/操作手册.md) | 实操：启停、接 DeepSeek、Web 页面、权限审批、13 命令、可复制 curl、ops-pro 纳管、验收、故障排查、安全红线 | 拿到仓库要跑起来/用时 |
+| [docs/功能说明.md](docs/功能说明.md) | 16 项能力逐项的「用户怎么用 → 系统行为 → 边界 → 验收」与优化交付清单 | 想知道能干什么、确认功能是否已交付 |
+| [docs/架构设计.md](docs/架构设计.md) | 3 内核 + 扩展点、模块划分、核心接口、Turn 时序、选型 tradeoff、原型 vs 生产差距、红线 | 动手前必读，尤其 §11 红线 |
+| [docs/详细设计.md](docs/详细设计.md) | 工具 schema、SSE 事件与错误码、会话恢复与归档、权限链、五闸、记忆、Skill、命令、Hook、MCP、SubAgent、Worktree、Teams | 写代码时逐节对照 |
+| [docs/操作手册.md](docs/操作手册.md) | 启停、接 DeepSeek、Web 页面、审批、命令、curl、运维、验收、故障排查 | 拿到仓库要跑起来/用时 |
 | [COLLABORATION.md](COLLABORATION.md) | 与同工作区其他系统并行开发的资源边界与提交纪律 | 任何会话开工前 |
 
-三份文档是同一套规格的三个层次，**不得只改一份**。
+三份设计文档是同一套规格的三个层次，**不得只改一份**。
 
 ---
 
-## 3 已实现的 13 项能力
+## 4 已实现的 16 项能力
 
 | # | 能力 | 落地位置 |
 |---|---|---|
-| 1 | 终端交互（流式 / 排队 / 插话 / 中断 / 恢复 / `@` 引用 / 长粘贴折叠 / 历史召回） | `web/`、`static/app.js`、`agent/SessionManager` |
+| 1 | 终端交互（流式 / 待发送队列 / 插话 / 中断 / 恢复 / `@` 引用 / 历史召回） | `web/`、`static/app.js`、`agent/SessionManager` |
 | 2 | 六工具 ReadFile / WriteFile / EditFile / Bash / Glob / Grep（+ 后台任务、待办、审批查询） | `tool/builtin/` |
 | 3 | 自主 Agent Loop（轮次 / 熔断 / 五闸 / 收敛） | `agent/AgentLoop` |
 | 4 | MCP（stdio + Streamable HTTP，懒加载三元工具） | `mcp/` |
@@ -63,6 +79,9 @@ open http://127.0.0.1:8104
 | 11 | SubAgent 派发（类型工具集 / 深度 / 并发闸 / 结构化回执） | `subagent/` |
 | 12 | Git Worktree 隔离（磁盘预检 / 冲突预测 / 不自动 merge） | `subagent/WorktreeManager` |
 | 13 | Agent Teams（owns 边界 / 消息总线 / 环路防护 / 构建锁 / 总量闸） | `team/` |
+| 14 | 会话并行与任务监控（会话切换 / 后台进程 / 团队 / 归档恢复） | `web/`、`agent/SessionManager` |
+| 15 | 联网搜索 WebSearch（只读免审批，多搜索源降级） | `tool/builtin/WebSearchTool` |
+| 16 | 网页正文抓取 WebFetch（正文提取 / 显式截断 / 只读免审批） | `tool/builtin/WebFetchTool` |
 
 ### 不变量（改代码前先读）
 
@@ -76,72 +95,81 @@ open http://127.0.0.1:8104
 
 ---
 
-## 4 HTTP / SSE 接口
+## 5 HTTP / SSE 接口
+
+统一前缀 `/api`，错误统一为 `{code, message, recoverable}`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/sessions` | 建会话，可传 `workspace` / `mode` / `model` |
-| GET | `/api/sessions` | 在跑的 + 已落盘的会话清单 |
-| GET | `/api/sessions/{id}` | 只读快照：状态 / 全口径预算 / 成本 / 活跃时长 / 可见工具 |
-| GET | `/api/sessions/{id}/events` | **SSE**；支持 `Last-Event-ID` 头或 `last_event_id` 参数续传 |
-| POST | `/api/sessions/{id}/message` | 提交输入，`priority=HIGH` 走轮次边界插话 |
-| POST | `/api/sessions/{id}/interrupt` | 中断本轮（挂起审批按拒绝） |
-| DELETE | `/api/sessions/{id}` | 销毁会话并强杀其后台进程 |
-| GET / POST | `/api/sessions/{id}/approvals[/{requestId}]` | 查挂起审批 / 裁决（`decision`、`scope=once\|session\|always`） |
-| POST | `/api/sessions/{id}/commands` | 命令派发；控制类直接执行，提示类展开后提交 |
-| POST | `/api/sessions/{id}/resume` | 从 `source_id` 恢复，重建累计额度 |
-| GET | `/api/commands` `/api/skills` `/api/mcp` `/api/models` `/api/teams` `/api/files` `/api/health` | 目录与状态 |
+| POST | `/sessions` | 建会话，可传 `workspace` / `mode` / `model` |
+| GET | `/sessions` | 在跑的 + 已落盘的会话清单 |
+| GET / POST | `/sessions/{id}/meta` | 会话标记：置顶、分组、未读 |
+| GET | `/sessions/{id}` | 只读快照：状态 / 全口径预算 / 成本 / 活跃时长 / 可见工具 / `queued_messages` |
+| GET | `/sessions/{id}/events` | **SSE**；支持 `Last-Event-ID` 或 `last_event_id` 续传 |
+| POST | `/sessions/{id}/message` | 提交输入；`priority=HIGH` 走轮次边界插话；运行中入队并返回 `queue_id` |
+| PATCH | `/sessions/{id}/queue/{queueId}` | 编辑待发送文本，保留 ID、顺序与优先级；返回 `updated` 和队列快照 |
+| DELETE | `/sessions/{id}/queue/{queueId}` | 按稳定 ID 单条移除待发送消息 |
+| POST | `/sessions/{id}/interrupt` | 中断本轮（挂起审批按拒绝） |
+| DELETE | `/sessions/{id}` | 结束进行中会话并移入归档 |
+| POST | `/sessions/{id}/archive` `/unarchive` | 归档 / 恢复 |
+| DELETE | `/archive/{id}` | 永久删除归档（不可恢复） |
+| POST | `/sessions/{id}/reload` | 以原 ID 就地加载暂停/归档会话并继续 |
+| POST | `/sessions/{id}/resume` | 复制恢复为新会话，重建累计额度 |
+| GET | `/sessions/{id}/tasks` | 当前会话后台任务与团队监控 |
+| GET / POST | `/sessions/{id}/approvals[/{requestId}]` | 查挂起审批 / 裁决（`decision`、`scope=once\|session\|always`） |
+| POST | `/sessions/{id}/title` | 修改会话标题 |
+| GET / POST | `/sessions/{id}/settings` | 会话级轮次、审批、金额与权限设置 |
+| POST | `/sessions/{id}/commands` | 命令派发；控制类直接执行，提示类展开后提交 |
+| GET | `/files` `/files/tree` `/files/search` `/files/content` `/files/raw` | 文件补全、目录树、搜索、内容与原始资源 |
+| GET / POST | `/mcp` | MCP 清单 / 新增或更新服务 |
+| POST | `/mcp/{server}/reconnect` | 重连指定 MCP 服务 |
+| DELETE | `/mcp/{server}` | 删除指定 MCP 服务 |
+| GET / POST | `/models`；DELETE `/models/{name}` | 模型目录管理 |
+| GET | `/commands` `/skills` `/teams` `/health` | 目录与状态 |
+| GET | `/sessions/{id}/export` | 导出会话轨迹 |
 
-错误统一为 `{code, message, recoverable}`。
+权威队列变化通过 `queue_changed` SSE 事件推送，载荷包含 `queued` 与 `queued_messages`；入队/出队通过 `user_message` 中的 `queued` / `dequeued` 区分。
 
 ---
 
-## 5 模型与 Key
+## 6 模型与 Key
 
-默认 `local-stub`：按显式脚本 `<script>[{"name":"工具","args":{...}}]</script>` 或中英文意图启发式驱动工具，**不具备真实推理能力**。验收脚本正是靠显式脚本做确定性断言。
+**默认 `deepseek-flash`**：真实 OpenAI 兼容模型，需外网与 Key。
 
-接真实模型（OpenAI 兼容端点）：
-
-1. 在 `~/.codeagent/settings.json` 的 `models` 段声明端点（照抄 [config/settings.example.json](config/settings.example.json)）。
-2. Key 放 `~/.config/code-agent/<name>.key`（`chmod 600`）或对应环境变量。**仓库内不存任何凭据，接口也不回显 Key。**
+1. 在 `~/.codeagent/settings.json` 的 `models` 段声明端点（参考 [config/settings.example.json](config/settings.example.json)）。
+2. Key 放 `~/.config/code-agent/<name>.key`（`chmod 600`）或对应环境变量。**仓库内不存任何凭据，接口和日志不回显 Key。**
 3. `POST /api/sessions {"model":"<name>"}` 或会话内 `/model <name>`。
 
-`local-stub` 无视觉能力：提交图片会被**明确拒绝**并说明原因，不静默丢弃。
+`local-stub` 按显式脚本 `<script>[{"name":"工具","args":{...}}]</script>` 或中英文意图启发式驱动工具，**不具备真实推理能力**。验收脚本固定使用它，与产品默认模型解耦；不要手动把验收会话切到真实模型。
+
+DeepSeek 与 `local-stub` 均无视觉能力：提交图片会被**明确拒绝**并说明原因，不静默丢弃。
 
 ---
 
-## 6 验收
+## 7 验收
 
 ```bash
 ./scripts/verify.sh
+python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 ```
 
-真实执行、真实断言，逐项对应 [详细设计 §13](docs/详细设计.md)。它会：
+验收真实执行、真实断言，逐项对应 [详细设计 §13](docs/详细设计.md)：
 
-- 用主实例（8104）验终端 / 工具 / 权限 / 技能 / 命令 / Hook / 记忆 / SubAgent / Worktree / Teams；
-- 另起四个**隔离实例**（各自独立 home，验收结束自动关闭）：
-  - 8105：窗口 6000、审批超时 2s、轮次上限 4、活跃硬闸 1.5s，用来构造超时 / 轮次 / 熔断 / 压缩分支；
-  - 8106：`headless=true`，验红线 3「无人可问时 Ask 转 Deny」；
-  - 8111：带**合成单价表**（`target/verify-priced-home/pricing.json`，非任何厂商报价）+ 硬闸 1e-6，
-    用来真实触发金额闸并逐位核对手工折算；无单价的「闸门如实失效」分支由 8106 覆盖；
-  - 8108：窗口 6000 但放开轮次与时长闸，用来分别命中 70% 降级与 85% 摘要两档；
-- 自带 stdio 与 Streamable HTTP 两个本地 MCP 测试服务器（纯标准库，免 Key、不出网）；
-- 需要审批的分支走**真实裁决接口**（`POST /approvals/{id}`），不靠干等 300s 超时。
+- 主实例验终端 / 工具 / 权限 / 技能 / 命令 / Hook / 记忆 / SubAgent / Worktree / Teams / 文件浏览 / 归档与监控 / 联网工具。
+- 另起隔离实例构造窗口、审批超时、轮次、活跃时长、金额闸与压缩分支；自带 stdio 和 Streamable HTTP 两个本地 MCP 测试服务器（纯标准库、免 Key、不出网）。
+- **所有验收 home 与 workspace 均固定在 `target/verify-*`，不读写用户 `~/.codeagent` 或产品 `workspace/`。**
+- 需要审批的分支走真实裁决接口，不靠干等超时。
 
-明细落 `target/verify-report.json`，每项标 PASS / FAIL / SKIP，**SKIP 必须写明原因且不计入通过**。
-最近一次实测：**76 项，PASS 73 / FAIL 0 / SKIP 3**。
-[详细设计 §13](docs/详细设计.md) 的判据仍有 3 项未自动化，在报告里显式记 SKIP 并写明原因：
+最近一次核心实测（2026-11-30）：**102 项，PASS 99 / FAIL 0 / SKIP 3**。SKIP 必须写明原因且不计入通过，目前 3 项分别涉及本机无法安全构造磁盘将满、`team_terminated` 会话级 `stop_reason`、以及需要真实模型语义的记忆纠正。
 
-| 未覆盖项 | 原因 |
-|---|---|
-| `team_terminated` 作为**会话级** `stop_reason` | 目前只作为团队事件出现；其余 9 个取值已逐一构造并核对 `status` 映射 |
-| 磁盘将满时 worktree 创建被拒 | 无法在本机安全构造磁盘将满场景 |
-| 记忆提到的已删除函数在推荐前被核实纠正 | 属真实模型语义行为，`local-stub` 无推理能力 |
+真实 Chrome 追加复验覆盖：桌面与 390px 待发送队列（含编辑/保存/取消）、步骤折叠与键盘交互、文件独立对比与净增删、底部总览、任务监控「查看」、多格式文件预览、小窗/展开窗滚动、480px 窄屏无横向溢出、减少动态效果与流式无闪烁光标。
 
 ---
 
-## 7 明确不做
+## 8 安全边界与明确不做
 
-IDE 内联补全、图形化 diff/合并工具、自动合并分支、完整 bash 语法支持、多租户 SaaS、沙箱隔离、二进制文件编辑、旧 HTTP+SSE 双端点 MCP 传输（已于 2025-03-26 弃用）。
+**定位是本地单用户工具**：默认只绑定 `127.0.0.1`，API 与消息/审批端点无鉴权，共享同一信任模型。**Bash 工具等于远程命令执行，绝不裸暴露公网**；跨机或多用户场景须自行增加反向代理鉴权。
 
-原型态与生产态的差距清单见 [架构设计 §10](docs/架构设计.md)。**Bash 工具等于远程命令执行，绝不裸暴露公网。**
+明确不做：IDE 内联补全、图形化 diff/合并工具、自动合并分支、完整 bash 语法支持、多租户 SaaS、沙箱隔离、二进制文件编辑、旧 HTTP+SSE 双端点 MCP 传输（已于 2025-03-26 弃用）。
+
+原型态与生产态的差距清单见 [架构设计 §10](docs/架构设计.md)。

@@ -23,6 +23,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -172,6 +173,12 @@ public class ApiController {
                 ? l.stream().map(String::valueOf).toList() : List.of();
         boolean high = "HIGH".equalsIgnoreCase(str(body.get("priority"))) || Boolean.TRUE.equals(body.get("steer"));
         return sessions.submit(id, str(body.get("text")), high, images);
+    }
+
+    @PatchMapping("/sessions/{id}/queue/{queueId}")
+    public Map<String, Object> updateQueued(@PathVariable String id, @PathVariable String queueId,
+                                            @RequestBody Map<String, Object> body) {
+        return sessions.updateQueued(id, queueId, str(body.get("text")));
     }
 
     @DeleteMapping("/sessions/{id}/queue/{queueId}")

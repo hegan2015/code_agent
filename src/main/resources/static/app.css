@@ -446,7 +446,8 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 .queue-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-size: 12px; }
 .queue-status { color: var(--dim); font-size: 10px; white-space: nowrap; }
 .queue-status.high { color: var(--warn); }
-.queue-remove {
+.queue-actions { display: flex; align-items: center; gap: 2px; }
+.queue-edit, .queue-remove, .queue-save, .queue-cancel {
   padding: 3px 7px;
   border: 1px solid transparent;
   border-radius: var(--r-sm);
@@ -456,8 +457,28 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   font-size: 10px;
   cursor: pointer;
 }
-.queue-remove:hover { border-color: var(--line2); background: var(--panel3); color: var(--fg); }
-.queue-remove:disabled { opacity: .45; cursor: wait; }
+.queue-edit:hover, .queue-remove:hover, .queue-save:hover, .queue-cancel:hover { border-color: var(--line2); background: var(--panel3); color: var(--fg); }
+.queue-edit:disabled, .queue-remove:disabled, .queue-save:disabled, .queue-cancel:disabled { opacity: .45; cursor: wait; }
+.queue-save { color: var(--accent2); }
+.queue-item.editing { align-items: start; }
+.queue-editor {
+  grid-column: 2;
+  grid-row: 1;
+  width: 100%;
+  min-height: 52px;
+  resize: vertical;
+  border: 1px solid var(--accent);
+  border-radius: var(--r-sm);
+  background: var(--panel2);
+  color: var(--fg);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.queue-editor:focus { outline: none; box-shadow: 0 0 0 2px var(--ring); }
+.queue-item.editing .queue-status { grid-column: 2; grid-row: 2; }
+.queue-item.editing .queue-actions { grid-column: 4; grid-row: 1 / span 2; }
 .prompt { color: var(--accent); padding-bottom: 9px; font-weight: 700; }
 
 #input {
@@ -1049,5 +1070,6 @@ details.think pre {
   .queue-item { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px; }
   .queue-order { display: none; }
   .queue-status { grid-column: 2; grid-row: 2; }
-  .queue-remove { grid-column: 3; grid-row: 1 / span 2; }
+  .queue-actions { grid-column: 3; grid-row: 1 / span 2; }
+  .queue-item.editing .queue-actions { grid-column: 3; grid-row: 1 / span 2; }
 }
