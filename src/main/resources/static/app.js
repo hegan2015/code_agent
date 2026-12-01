@@ -3149,15 +3149,15 @@ async function toggleGear() {
   const secRounds = el('div', 'gear-sec');
   secRounds.appendChild(el('div', 'gear-label', '本轮轮次上限' + (cfg.max_rounds_overridden ? '（已覆盖）' : '（默认）')));
   const rounds = el('input', 'gear-input');
-  rounds.type = 'number'; rounds.min = '20'; rounds.max = '200'; rounds.step = '1'; rounds.value = cfg.max_rounds;
+  rounds.type = 'number'; rounds.min = '20'; rounds.max = '500'; rounds.step = '1'; rounds.value = cfg.max_rounds;
   const roundsRow = el('div', 'gear-row');
-  roundsRow.append(el('span', 'gear-mini', '轮'), rounds, el('span', 'gear-mini', '20–200'));
+  roundsRow.append(el('span', 'gear-mini', '轮'), rounds, el('span', 'gear-mini', '20–500'));
   secRounds.appendChild(roundsRow);
   const saveRounds = el('button', 'ghost mini', '保存轮次上限');
   saveRounds.onclick = async () => {
     const value = Number(rounds.value);
-    if (!Number.isInteger(value) || value < 20 || value > 200) {
-      row('error', '设置失败', '轮次上限需为 20–200 的整数');
+    if (!Number.isInteger(value) || value < 20 || value > 500) {
+      row('error', '设置失败', '轮次上限需为 20–500 的整数');
       return;
     }
     try {
