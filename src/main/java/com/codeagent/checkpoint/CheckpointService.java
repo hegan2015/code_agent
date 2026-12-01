@@ -155,6 +155,10 @@ public class CheckpointService {
                             errors.add("快照路径越界已跳过：" + rel);
                             continue;
                         }
+                        if (!insideRealWorkspace(workspace, target)) {
+                            errors.add("快照路径经符号链接越界已跳过：" + rel);
+                            continue;
+                        }
                         Map<String, Object> row = new LinkedHashMap<>();
                         row.put("path", rel);
                         row.put("round", e.getKey());
@@ -198,6 +202,22 @@ public class CheckpointService {
             throw new IllegalArgumentException("非法会话 id：" + sessionId);
         }
         return root.resolve(id);
+    }
+
+    /** 词法越界之外再按真实路径校验：最近已存在祖先（含目标本身）解析符号链接后必须仍在工作区内。 */
+    private boolean insideRealWorkspace(Path workspace, Path target) {
+        try {
+            Path probe = target;
+            while (probe != null && !Files.exists(probe, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                probe = probe.getParent();
+            }
+            if (probe == null || !Files.exists(probe)) {
+                return false;
+            }
+            return probe.toRealPath().startsWith(workspace.toRealPath());
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private int roundOf(String name) {

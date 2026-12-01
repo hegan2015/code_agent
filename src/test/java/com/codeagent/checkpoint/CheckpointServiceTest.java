@@ -9,6 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -78,5 +79,27 @@ class CheckpointServiceTest {
         assertNull(service.capture(ctx, Map.of("path", outside.toString()), 1));
         assertNull(service.capture(ctx, Map.of("path", "../outside.txt"), 1));
         assertTrue(service.list(session.id).isEmpty());
+    }
+
+    @Test
+    void revertRejectsSymlinkEscape() throws Exception {
+        Path outside = Files.createDirectories(temp.resolve("outside"));
+        Files.writeString(outside.resolve("secret.txt"), "original\n");
+        Files.createSymbolicLink(ws.resolve("link"), outside);
+
+        Path rdir = temp.resolve("home").resolve("checkpoints").resolve(session.id).resolve("r1");
+        Files.createDirectories(rdir);
+        Files.writeString(rdir.resolve("0000000000000000001-000001.json"),
+                "{\"path\":\"link/secret.txt\",\"round\":1,\"created_at\":1,\"existed\":true,\"bytes\":7,"
+                        + "\"content_b64\":\"" + Base64.getEncoder().encodeToString("hacked\n".getBytes()) + "\"}");
+        Files.writeString(rdir.resolve("0000000000000000002-000002.json"),
+                "{\"path\":\"link/new.txt\",\"round\":1,\"created_at\":2,\"existed\":false}");
+
+        Map<String, Object> out = service.revert(session, 1);
+
+        assertEquals("original\n", Files.readString(outside.resolve("secret.txt")));
+        assertFalse(Files.exists(outside.resolve("new.txt")));
+        assertFalse(((List<?>) out.get("errors")).isEmpty());
+        assertTrue(((List<?>) out.get("restored")).isEmpty());
     }
 }
