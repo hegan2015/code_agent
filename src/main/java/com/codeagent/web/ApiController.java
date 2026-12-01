@@ -61,11 +61,14 @@ public class ApiController {
     private final AppProps props;
     private final FileIndex fileIndex;
     private final SettingsStore settings;
+    private final com.codeagent.checkpoint.CheckpointService checkpoints;
+    private final com.codeagent.git.GitService git;
 
     public ApiController(SessionManager sessions, AgentLoop loop, SseHub hub, SessionEventBus bus,
                          CommandRegistry commands, SessionStore store, SkillsLoader skills, McpManager mcp,
                          ModelCatalog models, TeamRunner teams, AppProps props, FileIndex fileIndex,
-                         SettingsStore settings) {
+                         SettingsStore settings, com.codeagent.checkpoint.CheckpointService checkpoints,
+                         com.codeagent.git.GitService git) {
         this.sessions = sessions;
         this.loop = loop;
         this.hub = hub;
@@ -79,6 +82,8 @@ public class ApiController {
         this.props = props;
         this.fileIndex = fileIndex;
         this.settings = settings;
+        this.checkpoints = checkpoints;
+        this.git = git;
     }
 
     @PostMapping("/sessions")
@@ -750,6 +755,87 @@ public class ApiController {
             // SVG 可携带脚本，sandbox 使其即使被直接打开也不执行
             headers.set("Content-Security-Policy", "sandbox");
         }
+        return new ResponseEntity<>(Files.readAllBytes(f), headers, HttpStatus.OK);
+    }
+
+    /** 检查点清单：按全局轮次分组，供回退界面选择。 */
+    @GetMapping("/sessions/{id}/checkpoints")
+    public Map<String, Object> checkpointList(@PathVariable String id) {
+        AgentSession s = sessions.get(id);
+        return Map.of("session_id", id, "checkpoints", checkpoints.list(s.id));
+    }
+
+    /** 回退：恢复 from_round 及之后所有写前快照。运行中拒绝，避免与写入竞争。 */
+    @PostMapping("/sessions/{id}/checkpoints/{round}/revert")
+    public Map<String, Object> revert(@PathVariable String id, @PathVariable String round) {
+        AgentSession s = sessions.get(id);
+        if (s.state == SessionState.RUNNING || s.state == SessionState.AWAITING_APPROVAL) {
+            throw new IllegalStateException("会话正在运行，无法回退；请先中断或等本轮结束");
+        }
+        int from;
+        try {
+            from = Integer.parseInt(round);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("轮次必须是整数：" + round);
+        }
+        if (from < 1) {
+            throw new IllegalArgumentException("轮次必须大于 0");
+        }
+        Map<String, Object> out = checkpoints.revert(s, from);
+        bus.emit(id, "checkpoint_reverted", out);
+        return out;
+    }
+
+    /** 勾选文件提交/推送：路径与说明全部校验，执行过程逐步回传。 */
+    @PostMapping("/sessions/{id}/git/commit")
+    public Map<String, Object> gitCommit(@PathVariable String id, @RequestBody Map<String, Object> body) {
+        AgentSession s = sessions.get(id);
+        List<String> files = body.get("files") instanceof List<?> l
+                ? l.stream().map(String::valueOf).toList() : List.of();
+        boolean push = Boolean.TRUE.equals(body.get("push")) || "true".equalsIgnoreCase(str(body.get("push")));
+        Map<String, Object> out = git.commit(s.workspace, files, str(body.get("message")), push);
+        bus.emit(id, "git_commit", out);
+        return out;
+    }
+
+    /** 计划确认：PLAN → ASK 由用户显式点击触发，然后立即提交执行指令。 */
+    @PostMapping("/sessions/{id}/plan/approve")
+    public Map<String, Object> planApprove(@PathVariable String id, @RequestBody(required = false) Map<String, Object> body) {
+        AgentSession s = sessions.get(id);
+        if (s.mode != com.codeagent.permission.PermissionMode.PLAN) {
+            throw new IllegalStateException("当前不是 PLAN 模式（" + s.mode + "），无需确认计划");
+        }
+        if (s.state == SessionState.RUNNING || s.state == SessionState.AWAITING_APPROVAL) {
+            throw new IllegalStateException("会话正在运行，无法确认计划");
+        }
+        s.mode = com.codeagent.permission.PermissionMode.ASK;
+        String text = body != null && str(body.get("text")) != null && !str(body.get("text")).isBlank()
+                ? str(body.get("text")) : "已确认上一条计划，按计划开始执行。";
+        bus.emit(id, "plan_approved", Map.of("session_id", id, "mode", s.mode.name(), "text", text));
+        Map<String, Object> submit = sessions.submit(id, text, false, List.of());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("session_id", id);
+        out.put("mode", s.mode.name());
+        out.put("submit", submit);
+        return out;
+    }
+
+    /** 浏览器截图回传：仅限 home/screenshots/<会话>/ 下的 png。 */
+    @GetMapping("/sessions/{id}/screenshots/{name}")
+    public ResponseEntity<byte[]> screenshot(@PathVariable String id, @PathVariable String name) throws Exception {
+        if (!name.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\\.png")) {
+            throw new IllegalArgumentException("非法截图名：" + name);
+        }
+        String safe = id.replaceAll("[^A-Za-z0-9_-]", "_");
+        Path dir = Path.of(props.getHome(), "screenshots", safe).toAbsolutePath().normalize();
+        Path f = dir.resolve(name).normalize();
+        if (!f.startsWith(dir) || !Files.isRegularFile(f)) {
+            throw new IllegalArgumentException("截图不存在：" + name);
+        }
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("Content-Type", "image/png");
+        headers.set("Cache-Control", "no-store");
+        headers.set("X-Content-Type-Options", "nosniff");
         return new ResponseEntity<>(Files.readAllBytes(f), headers, HttpStatus.OK);
     }
 

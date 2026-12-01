@@ -51,6 +51,18 @@ public final class SystemPrompts {
         if (!ctx.additionalDirectories.isEmpty()) {
             sb.append("- 附加可访问目录：").append(ctx.additionalDirectories).append('\n');
         }
+        if (s.mode == com.codeagent.permission.PermissionMode.PLAN) {
+            sb.append("""
+                    \n[计划模式]
+                    当前权限模式是 PLAN：只能用只读工具调研，写文件与命令会被权限链拒绝。
+                    本轮只输出一份可执行计划，包含：目标、分步动作、涉及文件（给路径）、风险与验证方式。
+                    计划写成正文即可；计划末尾提示用户「确认计划后切换到 ASK 执行」。不要尝试绕过权限。
+                    """);
+        }
+        String projectRules = com.codeagent.project.ProjectRules.render(ctx.workspaceRoot);
+        if (!projectRules.isBlank()) {
+            sb.append('\n').append(projectRules).append('\n');
+        }
         if (s.subagentType != null) {
             sb.append("\n你是子 Agent（类型 ").append(s.subagentType).append("，深度 ").append(s.depth)
                     .append("）。看不到父会话历史，只能依据本次 prompt。结束后只回一段结构化摘要。\n");

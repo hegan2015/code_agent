@@ -40,6 +40,12 @@ COMPACT = int(os.environ.get("COMPACT_PORT", "8108"))
 COMPACT_HOME = ROOT / "target" / "verify-compact-home"
 COMPACT_PROC = None
 COMPACT_WINDOW = 6000
+# 配置语义（压缩开关/阈值/增量合并）用独立中窗口实例：6000 窗口下固定开销已占 2/3，
+# 摘要后的剩余消息会贴着 95% 拒绝线，导致「是否来得及发生第二次摘要」受环境抖动影响。
+CFG = int(os.environ.get("CFG_PORT", "8112"))
+CFG_HOME = ROOT / "target" / "verify-cfg-home"
+CFG_WINDOW = 12000
+CFG_PROC = None
 STRAY = int(os.environ.get("STRAY_PORT", "8110"))
 STRAY_HOME = ROOT / "target" / "verify-stray-home"
 WS = ROOT / "target" / "verify-ws"
@@ -381,6 +387,38 @@ def stop_compact():
             COMPACT_PROC.wait(timeout=20)
         except subprocess.TimeoutExpired:
             COMPACT_PROC.kill()
+
+
+def start_cfg():
+    """压缩配置语义实例：中窗口、无时长闸，避免固定开销把摘要后的上下文顶在拒绝线。"""
+    global CFG_PROC
+    jar = ROOT / "target" / "code-agent-1.0.0.jar"
+    if not jar.exists():
+        return False
+    (CFG_HOME / "workspace").mkdir(parents=True, exist_ok=True)
+    java = os.environ.get("JAVA_HOME", "")
+    exe = str(Path(java) / "bin" / "java") if java else "java"
+    log = open(ROOT / "target" / "verify-cfg.log", "w")
+    CFG_PROC = subprocess.Popen([
+        exe, "-jar", str(jar),
+        f"--server.port={CFG}",
+        f"--codeagent.home={CFG_HOME}",
+        f"--codeagent.workspace={CFG_HOME / 'workspace'}",
+        f"--codeagent.context-window={CFG_WINDOW}",
+        "--codeagent.active-hard-ms=0",
+        "--codeagent.active-soft-ms=0",
+        "--codeagent.model=local-stub",
+    ], stdout=log, stderr=log)
+    return wait_health(CFG, 90)
+
+
+def stop_cfg():
+    if CFG_PROC and CFG_PROC.poll() is None:
+        CFG_PROC.send_signal(signal.SIGTERM)
+        try:
+            CFG_PROC.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            CFG_PROC.kill()
 
 
 # ---------------------------------------------------------------- MCP 测试服务器
@@ -2486,35 +2524,35 @@ def cap_eight_blocks(ws):
     def compact_config():
         # fixture 文件名带本轮随机后缀：AUX workspace 跨轮不清理，重名会触发 WriteFile 读前写保护
         nonce = os.urandom(3).hex()
-        st0, _ = req(AUX, "POST", "/settings", {"compact": {"enabled": False}})
-        sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        st0, _ = req(CFG, "POST", "/settings", {"compact": {"enabled": False}})
+        sid = new_session(port=CFG, workspace=CFG_HOME / "workspace", mode="AUTO")
         big = "填充内容 " * 400
         ev = []
         for b in range(3):
-            ev += turn(AUX, sid, script(*[("WriteFile", {"path": f"ccfg{b}-{i}-{nonce}.txt", "content": big})
-                                          for i in range(3)]), home=AUX_HOME, timeout=120)
+            ev += turn(CFG, sid, script(*[("WriteFile", {"path": f"ccfg{b}-{i}-{nonce}.txt", "content": big})
+                                          for i in range(3)]), home=CFG_HOME, timeout=120)
         no_auto = not ev_of(ev, "compacting")
-        base = len(traj(sid, AUX_HOME))
-        st1, _ = req(AUX, "POST", f"/sessions/{sid}/commands", {"input": "/compact"})
+        base = len(traj(sid, CFG_HOME))
+        st1, _ = req(CFG, "POST", f"/sessions/{sid}/commands", {"input": "/compact"})
         deadline = time.time() + 30
         ev2 = []
         while time.time() < deadline:
-            ev2 = traj(sid, AUX_HOME)[base:]
+            ev2 = traj(sid, CFG_HOME)[base:]
             if ev_of(ev2, "command_result"):
                 break
             time.sleep(0.2)
         manual_ok = bool(ev_of(ev2, "compacting"))
-        st2, _ = req(AUX, "POST", "/settings",
+        st2, _ = req(CFG, "POST", "/settings",
                      {"compact": {"enabled": True, "evict_ratio": 0.5, "summary_ratio": 0.6}})
-        sid2 = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
+        sid2 = new_session(port=CFG, workspace=CFG_HOME / "workspace", mode="AUTO")
         ev3 = []
-        for b in range(4):
-            ev3 += turn(AUX, sid2, script(*[("WriteFile", {"path": f"ccfg2-{b}-{i}-{nonce}.txt", "content": big})
-                                            for i in range(3)]), home=AUX_HOME, timeout=120)
+        for b in range(5):
+            ev3 += turn(CFG, sid2, script(*[("WriteFile", {"path": f"ccfg2-{b}-{i}-{nonce}.txt", "content": big})
+                                            for i in range(3)]), home=CFG_HOME, timeout=120)
         comps = [e for e in ev3 if e.get("event") == "compressed" and e.get("kind") == "summary"]
         merged = any(e.get("merged_previous_summary") is True for e in comps)
-        st3, _ = req(AUX, "POST", "/settings", {"compact": {"evict_ratio": 0.9, "summary_ratio": 0.6}})
-        req(AUX, "POST", "/settings", {"compact": {"enabled": True}})
+        st3, _ = req(CFG, "POST", "/settings", {"compact": {"evict_ratio": 0.9, "summary_ratio": 0.6}})
+        req(CFG, "POST", "/settings", {"compact": {"enabled": True}})
         ok = (st0 == 200 and no_auto and st1 == 200 and manual_ok and st2 == 200
               and bool(comps) and merged and st3 == 400)
         return ok, (f"关闭后无自动={no_auto} 手动仍可用={manual_ok} summary {len(comps)} 次 "
@@ -2578,6 +2616,7 @@ def main():
     start_headless()
     start_priced()
     start_compact()
+    start_cfg()
     if not aux_ok:
         print("辅助实例启动失败：涉及小窗口/短超时/闸门的项将记 SKIP", file=sys.stderr)
 
@@ -2604,6 +2643,7 @@ def main():
         stop_headless()
         stop_priced()
         stop_compact()
+        stop_cfg()
         if MCP_HTTPD is not None:
             MCP_HTTPD.shutdown()
 

@@ -29,6 +29,7 @@
   </div>
   <button id="btnNeeds" class="ghost hidden" title="跨会话待审批收件箱">Needs Me</button>
   <button id="btnFiles" class="ghost" title="文件浏览：目录树 / 文件名搜索 / 预览">文件</button>
+  <button id="btnChanges" class="ghost" title="执行与变更：步骤 / 实时进展 / 变更文件 / 全量对比">变更</button>
   <button id="btnMonitor" class="ghost" title="任务监控：并行会话 / 后台进程 / 团队">监控</button>
   <button id="btnInterrupt" class="ghost" title="Esc">中断</button>
   <button id="btnNew" class="ghost">新会话</button>
@@ -108,6 +109,15 @@
   </div>
 </main>
 
+<section id="todoPanel" class="todo-panel hidden" aria-label="本轮待办">
+  <button id="todoHead" class="todo-head" type="button" aria-expanded="true" aria-controls="todoList">
+    <span class="todo-title">待办</span>
+    <span id="todoProgress" class="todo-progress"></span>
+    <span id="todoChev" class="todo-chev" aria-hidden="true">▾</span>
+  </button>
+  <div id="todoList" class="todo-list"></div>
+</section>
+
 <div id="turnSummary" class="turn-summary hidden">
   <button id="turnSummaryToggle" class="turn-summary-bar" type="button" aria-expanded="false" aria-controls="turnSummaryPopover">
     <span class="turn-summary-progress"><span class="turn-summary-spinner" aria-hidden="true"></span><span id="turnSummaryStep">步骤 1</span></span>
@@ -118,13 +128,67 @@
   <div id="turnSummaryPopover" class="turn-summary-popover hidden" role="region" aria-label="本轮文件变更">
     <div class="turn-summary-popover-head">
       <span>本轮文件变更</span>
-      <button id="turnStepsToggle" class="ghost mini" type="button">展开全部步骤</button>
+      <span class="turn-summary-popover-acts">
+        <button id="turnChangesOpen" class="ghost mini" type="button">全部变更</button>
+        <button id="turnStepsToggle" class="ghost mini" type="button">展开全部步骤</button>
+      </span>
     </div>
     <div id="turnSummaryFilesList" class="turn-summary-file-list"></div>
   </div>
 </div>
 
 <section id="approvals"></section>
+
+<div id="changesModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="执行与变更">
+  <div class="modal-card changes-card">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <span class="modal-kicker">执行与变更</span>
+        <span id="chgState" class="chg-state" data-state="idle">待开始</span>
+        <span id="chgElapsed" class="chg-meta">0秒</span>
+      </div>
+      <div id="chgHeadStats" class="chg-head-stats"></div>
+      <button id="chgClose" class="ghost icon" title="关闭">×</button>
+    </div>
+    <div class="chg-body">
+      <aside class="chg-side" aria-label="步骤与变更文件">
+        <section class="chg-sec">
+          <div class="chg-sec-head"><span>步骤</span><span id="chgStepMeta" class="chg-sec-meta"></span></div>
+          <div id="chgSteps" class="chg-steps"></div>
+        </section>
+        <section class="chg-sec chg-sec-files">
+          <div class="chg-sec-head"><span>变更文件</span><span id="chgFileMeta" class="chg-sec-meta"></span></div>
+          <div id="chgFiles" class="chg-files"></div>
+        </section>
+        <section class="chg-sec chg-sec-commit">
+          <div class="chg-sec-head"><span>提交选中文件</span><span id="chgSelMeta" class="chg-sec-meta"></span></div>
+          <div class="chg-commit">
+            <input id="chgMsg" class="chg-msg" type="text" placeholder="提交说明（必填）" spellcheck="false" />
+            <div class="chg-commit-acts">
+              <button id="chgCommit" class="ghost mini" type="button">提交</button>
+              <button id="chgCommitPush" class="mini" type="button">提交并推送</button>
+            </div>
+            <pre id="chgCommitOut" class="chg-commit-out hidden" aria-live="polite"></pre>
+          </div>
+        </section>
+      </aside>
+      <section class="chg-main" aria-label="文件差异">
+        <div class="chg-main-head">
+          <span id="chgPath" class="chg-path">选择左侧文件查看差异</span>
+          <div class="chg-main-acts">
+            <div class="chg-seg" role="group" aria-label="对比范围">
+              <button id="chgModeFull" class="chg-seg-btn on" type="button" aria-pressed="true">全量</button>
+              <button id="chgModeDiff" class="chg-seg-btn" type="button" aria-pressed="false">仅变更</button>
+            </div>
+            <button id="chgPreview" class="ghost mini hidden" type="button">打开文件预览</button>
+          </div>
+        </div>
+        <div id="chgMeta" class="diff-meta"></div>
+        <div id="chgDiff" class="diff-body chg-diff"></div>
+      </section>
+    </div>
+  </div>
+</div>
 
 <div id="diffModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="diffPath">
   <div class="modal-card diff-modal">

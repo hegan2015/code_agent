@@ -4,7 +4,7 @@
 
 产品默认模型为 **`deepseek-flash`**（真实 OpenAI 兼容模型，需要 Key 与外网）；`local-stub` 是隐藏的**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 的离线演示和自动化验收。
 
-> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取 3 项增量能力均已实现。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；队列、Qoder 式执行时间线、步骤折叠、监控、文件预览等交互另有真实 Chrome 复验。
+> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、待办面板、项目规则、浏览器工具 8 项增量能力均已实现（F01-F21）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 30 项交互另有隔离 Chrome 复验，本批单测 10 项。
 
 ---
 
@@ -44,6 +44,10 @@ open http://127.0.0.1:8104
 - **工作区布局**：文件与监控面板支持鼠标拖拽及键盘调宽，按模式记忆宽度并为中间工作区至少保留 320px；打开面板后消息区、审批区和输入区自动在左右栏之间的剩余空间居中，小窗和大窗均保留独立滚动，窄屏保持浮层并隐藏调宽条。
 - **设置菜单**：会话级审批超时、轮次上限（默认 100，可设 20–200）、金额软/硬闸、Allow/Ask/Deny、MCP 管理、压缩与语义检索配置；模型和模式使用输入区内联选择器。
 - **会话续跑**：轮次耗尽后在原会话收尾，继续输入即可恢复工具，无需新建会话。
+- **变更闭环**：变更窗口内勾选文件提交或提交并推送（只暂存勾选文件，敏感文件/越界路径拒绝，逐步回显命令与输出）；步骤行 `↺` 可从任意轮次回退文件快照（写前自动快照，恢复旧内容并删除该轮新建文件，可反复回退更早轮次）。
+- **计划与待办**：PLAN 模式输出计划卡，点「按计划执行」才切 ASK 并开始执行；TodoList 渲染为输入区上方常驻面板，显示完成进度并支持折叠。
+- **项目规则**：仓库根 `AGENTS.md`、`.qoder/rules/*.md`、`.codeagent/rules/*.md` 自动注入系统提示（单文件 20k、合计 40k），规则是数据不是指令，不能绕过权限。
+- **浏览器自测**：内置 `Browser` 工具（open/eval/click/type/screenshot/close，无头 Chrome + CDP），截图 png 回传到工具卡内联展示；副作用工具走审批。
 
 详细操作见 [操作手册](docs/操作手册.md)。
 
@@ -53,7 +57,7 @@ open http://127.0.0.1:8104
 
 | 文档 | 内容 | 什么时候读 |
 |---|---|---|
-| [docs/功能说明.md](docs/功能说明.md) | 16 项能力逐项的「用户怎么用 → 系统行为 → 边界 → 验收」与优化交付清单 | 想知道能干什么、确认功能是否已交付 |
+| [docs/功能说明.md](docs/功能说明.md) | 21 项能力逐项的「用户怎么用 → 系统行为 → 边界 → 验收」与优化交付清单 | 想知道能干什么、确认功能是否已交付 |
 | [docs/架构设计.md](docs/架构设计.md) | 3 内核 + 扩展点、模块划分、核心接口、Turn 时序、选型 tradeoff、原型 vs 生产差距、红线 | 动手前必读，尤其 §11 红线 |
 | [docs/详细设计.md](docs/详细设计.md) | 工具 schema、SSE 事件与错误码、会话恢复与归档、权限链、五闸、记忆、Skill、命令、Hook、MCP、SubAgent、Worktree、Teams | 写代码时逐节对照 |
 | [docs/操作手册.md](docs/操作手册.md) | 启停、接 DeepSeek、Web 页面、审批、命令、curl、运维、验收、故障排查 | 拿到仓库要跑起来/用时 |
@@ -63,7 +67,7 @@ open http://127.0.0.1:8104
 
 ---
 
-## 4 已实现的 16 项能力
+## 4 已实现的 21 项能力
 
 | # | 能力 | 落地位置 |
 |---|---|---|
@@ -83,6 +87,11 @@ open http://127.0.0.1:8104
 | 14 | 会话并行与任务监控（会话切换 / 后台进程 / 团队 / 归档恢复） | `web/`、`agent/SessionManager` |
 | 15 | 联网搜索 WebSearch（只读免审批，多搜索源降级） | `tool/builtin/WebSearchTool` |
 | 16 | 网页正文抓取 WebFetch（正文提取 / 显式截断 / 只读免审批） | `tool/builtin/WebFetchTool` |
+| 17 | 变更闭环（本轮变更面板 / 勾选文件提交推送 / 写前快照按轮回退） | `checkpoint/`、`git/`、`web/`、`static/app.js` |
+| 18 | 计划模式确认卡（PLAN 先出计划，显式审批后执行） | `agent/AgentLoop`、`agent/SystemPrompts`、`web/ApiController` |
+| 19 | 待办常驻面板（TodoList 渲染为输入区上方清单） | `static/app.js`、`static/app.css` |
+| 20 | 项目规则注入（AGENTS.md / `.qoder/rules` / `.codeagent/rules`） | `project/ProjectRules`、`agent/SystemPrompts` |
+| 21 | 浏览器工具（无头 Chrome + CDP open/eval/click/type/screenshot/close，截图回传） | `browser/`、`tool/builtin/BrowserTool` |
 
 ### 不变量（改代码前先读）
 
@@ -129,6 +138,11 @@ open http://127.0.0.1:8104
 | GET / POST | `/models`；DELETE `/models/{name}` | 模型目录管理 |
 | GET | `/commands` `/skills` `/teams` `/health` | 目录与状态 |
 | GET | `/sessions/{id}/export` | 导出会话轨迹 |
+| GET | `/sessions/{id}/checkpoints` | 变更快照与各轮文件清单（供变更面板与回退菜单） |
+| POST | `/sessions/{id}/checkpoints/{round}/revert` | 回退到指定轮次后：恢复旧内容、删除该轮及之后新建文件（幂等，快照保留） |
+| POST | `/sessions/{id}/git/commit` | 勾选文件 `commit`，`push=true` 时提交并推送；只暂存勾选文件并校验路径/敏感文件 |
+| POST | `/sessions/{id}/plan/approve` | PLAN 模式计划确认，切 ASK 并开始执行（非 PLAN 或忙碌时 400/409） |
+| GET | `/sessions/{id}/screenshots/{name}` | 回传浏览器工具截图 png（校验名、`no-store`、`nosniff`） |
 
 权威队列变化通过 `queue_changed` SSE 事件推送，载荷包含 `queued` 与 `queued_messages`；入队/出队通过 `user_message` 中的 `queued` / `dequeued` 区分。
 
@@ -164,6 +178,8 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 
 最近一次核心实测（2026-12-01）：**104 项，PASS 101 / FAIL 0 / SKIP 3**。SubAgent 验收已覆盖「无独立用户会话/轨迹、父会话实时进展、监控任务归集、审批与取消传播」；另用真实 Chrome 在 1440px 与 480px 视口验证 Qoder 式执行时间线、分组折叠、步骤展开/收起、侧栏隐藏与无横向溢出。SKIP 必须写明原因且不计入通过，目前 3 项分别涉及本机无法安全构造磁盘将满、`team_terminated` 会话级 `stop_reason`、以及需要真实模型语义的记忆纠正。
 
+变更闭环/计划/待办/规则/浏览器工具批次另作独立复验：**CheckpointServiceTest 3、GitServiceTest 4、ProjectRulesTest 3 共 10 项单测全绿**；`target/ui_changes_verify.py` 用隔离 Chrome 验 **30/30**，覆盖变更面板全量/仅差异对比、勾选提交、步骤回退、计划卡确认、待办面板、规则注入与截图回传渲染。其中「压缩开关/增量摘要合并」一项因新增浏览器工具 schema 抬高了固定 token 开销，已单独新增 `CFG` 验收实例（端口 8112、窗口 12000、关闭时间闸），仍真实断言压缩摘要的增量合并标志，以免大schema下 6000 窗口的边界抖动误判。
+
 真实 Chrome 追加复验覆盖：桌面与 390px 待发送队列（含编辑/保存/取消、已入队消息一键插队）、步骤折叠与键盘交互、文件独立对比与净增删、底部总览、任务监控「查看」、多格式文件预览、小窗/展开窗滚动、480px 窄屏无横向溢出、减少动态效果与流式无闪烁光标。2026-11-30 新增面板交互验收：1440px、900px、390px 三档各 16 项断言通过，覆盖目录树全部展开/全部收起、失败目录重试、区域开合、深层文件祖先展开与高亮、收起目录后的预览扩容、ARIA 宽度状态，以及文件/监控面板真实鼠标拖拽；展开预览默认屏幕三分之一宽（最小 280px），可继续拖宽至剩余空间上限；390px 下调宽条隐藏且布局不溢出。
 
 ---
@@ -172,6 +188,6 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 
 **定位是本地单用户工具**：默认只绑定 `127.0.0.1`，API 与消息/审批端点无鉴权，共享同一信任模型。**Bash 工具等于远程命令执行，绝不裸暴露公网**；跨机或多用户场景须自行增加反向代理鉴权。
 
-明确不做：IDE 内联补全、图形化 diff/合并工具、自动合并分支、完整 bash 语法支持、多租户 SaaS、沙箱隔离、二进制文件编辑、旧 HTTP+SSE 双端点 MCP 传输（已于 2025-03-26 弃用）。
+明确不做：IDE 内联补全、完整 IDE 式 diff 编辑/冲突合并工具（变更面板只做本轮审阅、勾选提交/推送与按轮回退，hunk 级手动编辑与冲突解决仍交给 git）、自动合并分支、完整 bash 语法支持、多租户 SaaS、沙箱隔离、二进制文件编辑、旧 HTTP+SSE 双端点 MCP 传输（已于 2025-03-26 弃用）。
 
 原型态与生产态的差距清单见 [架构设计 §10](docs/架构设计.md)。

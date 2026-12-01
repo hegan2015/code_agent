@@ -2,6 +2,7 @@ package com.codeagent.tool;
 
 import com.codeagent.agent.AgentEventListener;
 import com.codeagent.agent.AgentSession;
+import com.codeagent.checkpoint.CheckpointService;
 import com.codeagent.error.ErrorCode;
 import com.codeagent.hook.HookBus;
 import com.codeagent.hook.HookEvent;
@@ -15,6 +16,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -32,13 +34,19 @@ public class ToolExecutor {
     private final PermissionChain chain;
     private final ApprovalHost approvalHost;
     private final HookBus hooks;
+    private final CheckpointService checkpoints;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
 
-    public ToolExecutor(ToolRegistry registry, PermissionChain chain, ApprovalHost approvalHost, HookBus hooks) {
+    /** 只有内容型写工具做写前快照；Bash 等副作用路径不在回退范围内。 */
+    private static final Set<String> SNAPSHOT_TOOLS = Set.of("WriteFile", "EditFile");
+
+    public ToolExecutor(ToolRegistry registry, PermissionChain chain, ApprovalHost approvalHost, HookBus hooks,
+                        CheckpointService checkpoints) {
         this.registry = registry;
         this.chain = chain;
         this.approvalHost = approvalHost;
         this.hooks = hooks;
+        this.checkpoints = checkpoints;
     }
 
     public ToolResult execute(AgentSession session, ToolContext ctx, ToolCall call, int round,
@@ -90,6 +98,8 @@ public class ToolExecutor {
         }
 
         ToolResult result;
+        Integer checkpoint = SNAPSHOT_TOOLS.contains(tool.name())
+                ? checkpoints.capture(ctx, call.arguments, session.rounds.get()) : null;
         try {
             long timeout = tool.timeoutMs() > 0 ? tool.timeoutMs() : 120_000L;
             Callable<ToolResult> task = () -> tool.execute(ctx, call.arguments);
@@ -143,8 +153,22 @@ public class ToolExecutor {
         tr.put("duration_ms", duration);
         tr.put("truncated", result.truncated);
         tr.put("warnings", warnings);
-        if (result.change != null) tr.put("change", result.change);
+        if (result.change != null) {
+            if (checkpoint != null) {
+                result.change.put("checkpoint", checkpoint);
+            }
+            tr.put("change", result.change);
+        }
+        if (result.images != null && !result.images.isEmpty()) {
+            tr.put("images", result.images);
+        }
         emit(listener, "tool_result", tr);
+        if ("TodoList".equals(tool.name()) && result.ok) {
+            Map<String, Object> todos = new LinkedHashMap<>();
+            todos.put("todos", com.codeagent.tool.builtin.TodoListTool.load(
+                    com.codeagent.tool.builtin.TodoListTool.todoFile(ctx)));
+            emit(listener, "todos", todos);
+        }
         return result;
     }
 

@@ -111,6 +111,8 @@ public class AgentLoop {
         m.put("owns", s.owns);
         m.put("compaction_calls", s.compactionCalls);
         m.put("usage_measured", s.usageMeasured);
+        m.put("todos", com.codeagent.tool.builtin.TodoListTool.load(
+                com.codeagent.tool.builtin.TodoListTool.todoFile(ctx)));
         return m;
     }
 

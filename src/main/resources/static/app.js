@@ -20,7 +20,13 @@ const S = {
   timelineTimer: 0,
   activeRound: null,
   turnTotal: null,
+  turnStartedAt: null,
+  turnElapsedMs: null,
   turnFinished: false,
+  chg: { open: false, selected: null, follow: true, mode: 'full', timer: 0, unchecked: new Set(), busy: false },
+  todos: [],
+  todoCollapsed: false,
+  planCard: null,
   hasTools: false,
   turnTools: new Set(),
   approvals: {},
@@ -148,9 +154,13 @@ function resetStepTracking() {
   S.think = null;
   S.activeRound = null;
   S.turnTotal = null;
+  S.turnStartedAt = null;
+  S.turnElapsedMs = null;
   S.turnFinished = false;
   S.hasTools = false;
   S.turnTools = new Set();
+  S.chg.unchecked = new Set();
+  S.planCard = null;
   $('turnSummary').classList.add('hidden');
   $('turnSummaryPopover').classList.add('hidden');
   $('turnSummaryToggle').setAttribute('aria-expanded', 'false');
@@ -262,10 +272,12 @@ function renderTurnSummaryFiles(files) {
   files.forEach((file) => {
     const row = el('button', 'summary-file');
     row.type = 'button';
+    row.appendChild(el('span', 'chg-file-kind ' + (file.kind === 'created' ? 'created' : 'modified'),
+      file.kind === 'created' ? '新增' : '修改'));
     const path = el('span', 'summary-file-path', file.path);
-    path.title = '跳到文件预览：' + file.path;
+    path.title = '在变更窗口中查看完整对比：' + file.path;
     row.append(path, el('span', 'change-stat add', '+' + file.added), el('span', 'change-stat del', '−' + file.removed));
-    row.onclick = () => jumpToPreview(file.path);
+    row.onclick = () => { closeTurnSummary(); openChangesPanel(file.path); };
     list.appendChild(row);
   });
 }
@@ -305,6 +317,447 @@ function toggleAllSteps() {
   const open = steps.some((step) => !step.open);
   steps.forEach((step) => { step.open = open; });
   $('turnStepsToggle').textContent = open ? '收起全部步骤' : '展开全部步骤';
+}
+
+/* ── 执行与变更窗口 ───────────────────────────────── */
+const CHG_LINE_CAP = 6000;
+const CHG_CONTEXT = 3;
+
+function turnElapsedMs() {
+  if (S.turnFinished && S.turnElapsedMs != null) return S.turnElapsedMs;
+  if (!S.turnStartedAt) return 0;
+  return Date.now() - S.turnStartedAt;
+}
+function fmtElapsed(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return s + '秒';
+  return Math.floor(s / 60) + '分' + String(s % 60).padStart(2, '0') + '秒';
+}
+function collectTurnChanges() {
+  const net = new Map();
+  const failed = [];
+  const running = [];
+  S.stepList.forEach((step) => {
+    [...step._list.querySelectorAll('.change-item')].forEach((item) => {
+      if (item.classList.contains('running')) {
+        if (!running.some((r) => r.path === item._path)) running.push({ path: item._path, round: step._round });
+        return;
+      }
+      if (item.classList.contains('fail')) {
+        if (!failed.some((f) => f.path === item._path)) failed.push({ path: item._path, round: step._round });
+        return;
+      }
+      const ch = item._change;
+      if (!ch) return;
+      const prev = net.get(item._path);
+      if (prev) {
+        prev.change.after = ch.after;
+        prev.change.after_truncated = ch.after_truncated;
+      } else {
+        net.set(item._path, { path: item._path, round: step._round, change: Object.assign({}, ch) });
+      }
+    });
+  });
+  const files = [...net.values()].map((f) => Object.assign(f, changeStats(f.change.before, f.change.after)));
+  const added = files.reduce((n, f) => n + f.added, 0);
+  const removed = files.reduce((n, f) => n + f.removed, 0);
+  return { files, failed, running, added, removed };
+}
+function turnStatus() {
+  const changes = collectTurnChanges();
+  const toolFail = [...S.turnTools].filter((card) => card.classList.contains('fail')).length;
+  const failed = changes.failed.length + toolFail;
+  if (!S.hasTools && !S.turnFinished) return { key: 'idle', text: '待开始', failed };
+  if (S.turnFinished) return { key: failed ? 'fail' : 'ok', text: failed ? '失败' : '已完成', failed };
+  return { key: 'running', text: '运行中', failed };
+}
+function chgStepTotal() {
+  return Math.max(1, Number(S.turnTotal) || 0, ...S.stepList.map((step) => step._round || 1));
+}
+function renderChangesPanel() {
+  if (!S.chg.open) return;
+  const changes = collectTurnChanges();
+  const status = turnStatus();
+  const stateEl = $('chgState');
+  stateEl.textContent = status.text;
+  stateEl.dataset.state = status.key;
+  $('chgElapsed').textContent = status.key === 'idle' ? '0秒' : fmtElapsed(turnElapsedMs());
+
+  const head = $('chgHeadStats');
+  head.textContent = '';
+  const chip = (label, value) => {
+    const c = el('span', 'chg-chip', label);
+    if (value !== undefined) c.appendChild(el('b', null, String(value)));
+    head.appendChild(c);
+  };
+  const total = chgStepTotal();
+  chip('步骤', S.turnFinished ? total + '/' + total : Math.min(Math.max(1, S.activeRound || 1), total));
+  chip('工具', S.turnTools.size);
+  chip('文件', changes.files.length);
+  if (changes.files.length) {
+    const diffChip = el('span', 'chg-chip');
+    diffChip.appendChild(el('span', 'change-stat add', '+' + changes.added));
+    diffChip.appendChild(el('span', 'change-stat del', '−' + changes.removed));
+    head.appendChild(diffChip);
+  }
+  if (status.failed) chip('失败', status.failed);
+
+  const stepsBox = $('chgSteps');
+  stepsBox.textContent = '';
+  $('chgStepMeta').textContent = S.stepList.length ? S.stepList.length + ' 步' : '';
+  if (!S.stepList.length) {
+    stepsBox.appendChild(el('div', 'chg-empty',
+      S.hasTools ? '本轮暂无文件步骤，工具调用 ' + S.turnTools.size + ' 次。' : '本轮尚未开始。'));
+  }
+  S.stepList.forEach((step) => {
+    const stats = summarizeFileChanges([...step._list.querySelectorAll('.change-item')]);
+    const rowEl = el('div', 'chg-step');
+    rowEl.setAttribute('role', 'button');
+    rowEl.tabIndex = 0;
+    rowEl.dataset.status = step.dataset.status || 'running';
+    rowEl.appendChild(el('span', 'chg-step-dot'));
+    const main = el('span', 'chg-step-main');
+    main.appendChild(el('span', 'chg-step-title', '步骤 ' + step._round + '/' + total));
+    main.appendChild(el('span', 'chg-step-sub', stats.count ? stats.count + ' 个文件 · '
+      + (step.dataset.status === 'running' ? '进行中' : step.dataset.status === 'fail' ? '有失败' : '完成')
+      : '无文件变更'));
+    rowEl.appendChild(main);
+    const statsEl = el('span', 'chg-step-stats');
+    statsEl.appendChild(el('span', 'change-stat add', '+' + stats.added));
+    statsEl.appendChild(el('span', 'change-stat del', '−' + stats.removed));
+    rowEl.appendChild(statsEl);
+    const from = stepCheckpointRound(step);
+    if (from != null) {
+      const rv = el('button', 'chg-step-revert', '↺');
+      rv.type = 'button';
+      rv.title = '回退：恢复步骤 ' + from + ' 及之后每次写入前的文件快照';
+      rv.setAttribute('aria-label', '回退到步骤 ' + from + ' 之前');
+      rv.onclick = (ev) => { ev.stopPropagation(); revertToRound(from); };
+      rowEl.appendChild(rv);
+    }
+    const go = () => {
+      closeChangesPanel();
+      step.open = true;
+      step.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    };
+    rowEl.onclick = (ev) => { if (ev.target.closest('.chg-step-revert')) return; go(); };
+    rowEl.onkeydown = (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } };
+    stepsBox.appendChild(rowEl);
+  });
+
+  const rows = [];
+  changes.files.forEach((f) => rows.push({
+    path: f.path, kind: f.change.kind === 'created' ? 'created' : 'modified',
+    label: f.change.kind === 'created' ? '新增' : '修改',
+    add: f.added, del: f.removed, selectable: true
+  }));
+  changes.running.forEach((r) => {
+    if (!rows.some((x) => x.path === r.path)) rows.push({ path: r.path, kind: 'running', label: '进行中', selectable: false });
+  });
+  changes.failed.forEach((f) => {
+    const hit = rows.find((x) => x.path === f.path);
+    if (hit) { hit.kind = 'failed'; hit.label = '失败'; hit.selectable = false; }
+    else rows.push({ path: f.path, kind: 'failed', label: '失败', selectable: false });
+  });
+
+  const filesBox = $('chgFiles');
+  filesBox.textContent = '';
+  $('chgFileMeta').textContent = changes.files.length
+    + (changes.running.length ? ' · ' + changes.running.length + ' 进行中' : '')
+    + (changes.failed.length ? ' · ' + changes.failed.length + ' 失败' : '');
+  if (!rows.length) filesBox.appendChild(el('div', 'chg-empty', '本轮暂无文件变更。'));
+  rows.forEach((r) => {
+    const rowEl = el('div', 'chg-file');
+    rowEl.setAttribute('role', 'button');
+    rowEl.tabIndex = r.selectable ? 0 : -1;
+    if (!r.selectable) rowEl.dataset.disabled = 'true';
+    const check = el('input', 'chg-check');
+    check.type = 'checkbox';
+    check.checked = r.selectable && !S.chg.unchecked.has(r.path);
+    check.disabled = !r.selectable;
+    check.setAttribute('aria-label', '勾选提交 ' + r.path);
+    check.onclick = (ev) => ev.stopPropagation();
+    check.onchange = () => {
+      if (check.checked) S.chg.unchecked.delete(r.path);
+      else S.chg.unchecked.add(r.path);
+      renderCommitMeta();
+    };
+    rowEl.appendChild(check);
+    rowEl.appendChild(el('span', 'chg-file-kind ' + r.kind, r.label));
+    const main = el('span', 'chg-file-main');
+    const pathEl = el('span', 'chg-file-path', r.path);
+    pathEl.title = r.path;
+    main.appendChild(pathEl);
+    main.appendChild(el('span', 'chg-file-sub',
+      r.kind === 'running' ? '写入中…' : r.kind === 'failed' ? '未获得可对比内容' : '点击查看完整对比'));
+    rowEl.appendChild(main);
+    if (r.add != null) {
+      const statsEl = el('span', 'chg-file-stats');
+      statsEl.appendChild(el('span', 'change-stat add', '+' + r.add));
+      statsEl.appendChild(el('span', 'change-stat del', '−' + r.del));
+      rowEl.appendChild(statsEl);
+    }
+    rowEl.setAttribute('aria-current', String(S.chg.selected === r.path));
+    if (r.selectable) {
+      const pick = () => { S.chg.selected = r.path; S.chg.follow = false; renderChangesPanel(); };
+      rowEl.onclick = (ev) => { if (ev.target === check) return; pick(); };
+      rowEl.onkeydown = (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); pick(); } };
+    }
+    filesBox.appendChild(rowEl);
+  });
+
+  if (S.chg.follow) {
+    const last = [...rows].reverse().find((r) => r.selectable);
+    if (last) S.chg.selected = last.path;
+  }
+  if (!rows.some((r) => r.path === S.chg.selected && r.selectable)) {
+    const last = [...rows].reverse().find((r) => r.selectable);
+    S.chg.selected = last ? last.path : null;
+  }
+  renderChangesDiff(changes);
+  renderCommitMeta();
+}
+
+/* ── 变更闭环：回退与提交 ─────────────────────────── */
+function stepCheckpointRound(step) {
+  const rounds = [];
+  [...step._list.querySelectorAll('.change-item')].forEach((item) => {
+    if (item.classList.contains('ok') && item._change && typeof item._change.checkpoint === 'number') {
+      rounds.push(item._change.checkpoint);
+    }
+  });
+  return rounds.length ? Math.min(...rounds) : null;
+}
+async function revertToRound(from) {
+  const ok = window.confirm('回退会把工作区文件恢复到「步骤 ' + from + '」及之后每次写入前的快照：\n\n'
+    + '· 已写入的内容会被覆盖\n· 之后新建的文件会被删除\n· 该操作无法撤销（快照保留，可重复回退）\n\n确认回退？');
+  if (!ok) return;
+  try {
+    await api('/sessions/' + S.id + '/checkpoints/' + from + '/revert', { method: 'POST' });
+  } catch (e) { row('error', '回退失败', e.message); }
+}
+function selectedCommitFiles() {
+  return collectTurnChanges().files.map((f) => f.path).filter((p) => !S.chg.unchecked.has(p));
+}
+function renderCommitMeta() {
+  const all = collectTurnChanges().files.length;
+  const picked = selectedCommitFiles().length;
+  $('chgSelMeta').textContent = all ? picked + ' / ' + all + ' 已勾选' : '暂无文件';
+  [['chgCommit', false], ['chgCommitPush', true]].forEach(([id]) => {
+    const btn = $(id);
+    if (btn) btn.disabled = S.chg.busy || picked === 0;
+  });
+}
+function showCommitOut(text) {
+  const out = $('chgCommitOut');
+  out.textContent = text;
+  out.classList.toggle('hidden', !text);
+}
+async function commitChanges(push) {
+  if (S.chg.busy) return;
+  const files = selectedCommitFiles();
+  const message = ($('chgMsg').value || '').trim();
+  if (!files.length) { showCommitOut('请先勾选要提交的文件。'); return; }
+  if (!message) { showCommitOut('请填写提交说明。'); $('chgMsg').focus(); return; }
+  S.chg.busy = true;
+  renderCommitMeta();
+  showCommitOut('正在' + (push ? '提交并推送' : '提交') + '…');
+  try {
+    const r = await api('/sessions/' + S.id + '/git/commit', {
+      method: 'POST', body: JSON.stringify({ files, message, push })
+    });
+    const lines = [r.message || (r.ok ? '已提交' : '提交失败')];
+    (r.steps || []).forEach((s) => lines.push('$ ' + s.cmd + ' → exit ' + s.exit
+      + (s.output ? '\n' + s.output : '')));
+    showCommitOut(lines.join('\n'));
+    if (r.committed) {
+      row(r.ok ? 'system' : 'warn', '提交', (r.message || '已提交 ' + r.commit)
+        + (r.commit ? '（' + r.commit + '）' : ''));
+      files.forEach((f) => S.chg.unchecked.add(f));
+      $('chgMsg').value = '';
+    } else {
+      row('error', '提交失败', r.message || '未产生提交');
+    }
+  } catch (e) {
+    showCommitOut('提交失败：' + e.message);
+    row('error', '提交失败', e.message);
+  } finally {
+    S.chg.busy = false;
+    if (S.chg.open) renderChangesPanel();
+  }
+}
+
+/* ── 待办面板 ─────────────────────────────────────── */
+function renderTodos(todos) {
+  const list = Array.isArray(todos) ? todos : [];
+  S.todos = list;
+  const panel = $('todoPanel');
+  if (!list.length) {
+    panel.classList.add('hidden');
+    return;
+  }
+  panel.classList.remove('hidden');
+  const done = list.filter((t) => t && t.status === 'completed').length;
+  $('todoProgress').textContent = done + '/' + list.length;
+  const box = $('todoList');
+  box.textContent = '';
+  list.forEach((t) => {
+    if (!t) return;
+    const status = t.status === 'completed' ? 'completed' : t.status === 'in_progress' ? 'in_progress' : 'pending';
+    const item = el('div', 'todo-item todo-' + status);
+    item.appendChild(el('span', 'todo-mark', status === 'completed' ? '✓' : status === 'in_progress' ? '▶' : '○'));
+    item.appendChild(el('span', 'todo-text', String(t.content || '')));
+    if (t.activeForm) item.title = String(t.activeForm);
+    box.appendChild(item);
+  });
+  box.classList.toggle('hidden', S.todoCollapsed);
+  $('todoHead').setAttribute('aria-expanded', String(!S.todoCollapsed));
+  $('todoChev').textContent = S.todoCollapsed ? '▸' : '▾';
+}
+function toggleTodoPanel() {
+  S.todoCollapsed = !S.todoCollapsed;
+  $('todoList').classList.toggle('hidden', S.todoCollapsed);
+  $('todoHead').setAttribute('aria-expanded', String(!S.todoCollapsed));
+  $('todoChev').textContent = S.todoCollapsed ? '▸' : '▾';
+}
+
+/* ── 计划确认卡 ───────────────────────────────────── */
+function renderPlanCard(text) {
+  if (S.planCard) S.planCard.remove();
+  const card = el('div', 'card plan-card');
+  card.appendChild(el('div', 'plan-kicker', 'PLAN 模式 · 待确认'));
+  card.appendChild(el('div', 'plan-title', '执行计划'));
+  const det = el('details', 'plan-details');
+  det.appendChild(el('summary', null, '查看计划全文'));
+  const body = el('div', 'md plan-body');
+  mdBody(body, text);
+  det.appendChild(body);
+  card.appendChild(det);
+  const acts = el('div', 'plan-acts');
+  const go = el('button', 'plan-go', '按计划执行');
+  const tweak = el('button', 'ghost mini', '先修改计划');
+  go.onclick = () => approvePlan(card, go);
+  tweak.onclick = () => { input.focus(); input.placeholder = '说明要调整的计划要点…'; };
+  acts.append(go, tweak);
+  card.appendChild(acts);
+  push(card);
+  S.planCard = card;
+  return card;
+}
+async function approvePlan(card, btn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  btn.textContent = '确认中…';
+  try {
+    const r = await api('/sessions/' + S.id + '/plan/approve', { method: 'POST', body: JSON.stringify({}) });
+    $('modeLabel').textContent = r.mode;
+    S.pendingMode = r.mode;
+    card.dataset.state = 'approved';
+    const kicker = card.querySelector('.plan-kicker');
+    if (kicker) kicker.textContent = 'PLAN 已确认 · 执行中';
+    btn.textContent = '已确认，执行中…';
+    const tweak = card.querySelector('.plan-acts .ghost');
+    if (tweak) tweak.remove();
+    input.placeholder = '给 code-agent 发消息…';
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = '按计划执行';
+    row('error', '计划确认失败', e.message);
+  }
+}
+function renderChangesDiff(changes) {
+  const pathEl = $('chgPath');
+  const meta = $('chgMeta');
+  const body = $('chgDiff');
+  const previewBtn = $('chgPreview');
+  meta.textContent = '';
+  body.textContent = '';
+  const rec = changes.files.find((f) => f.path === S.chg.selected);
+  if (!rec) {
+    pathEl.textContent = '选择左侧文件查看差异';
+    previewBtn.classList.add('hidden');
+    body.appendChild(el('div', 'chg-empty', '本轮暂无文件变更；执行中的写入完成后会实时出现在这里。'));
+    return;
+  }
+  pathEl.textContent = rec.path;
+  pathEl.title = rec.path;
+  previewBtn.classList.remove('hidden');
+  previewBtn.onclick = () => { closeChangesPanel(); jumpToPreview(rec.path); };
+  const change = rec.change;
+  if (change.before == null || change.after == null) {
+    meta.appendChild(el('span', 'diff-warning', change.before_truncated || change.after_truncated
+      ? '文件超过 1MB，无法展示完整对比。' : '缺少修改前内容，仅能查看当前文件。'));
+    body.appendChild(el('div', 'chg-empty', '可点击「打开文件预览」查看当前内容。'));
+    return;
+  }
+  const d = diffLineArrays(change.before, change.after);
+  const removed = Math.max(0, d.aEnd - d.prefix);
+  const added = Math.max(0, d.bEnd - d.prefix);
+  meta.appendChild(el('span', 'diff-stat del', '−' + removed));
+  meta.appendChild(el('span', 'diff-stat add', '+' + added));
+  meta.appendChild(el('span', 'diff-note', change.snippet ? '编辑片段对比'
+    : change.kind === 'created' ? '新建文件' : '修改前后对比'));
+  if (S.chg.mode === 'full') {
+    if (d.a.length > CHG_LINE_CAP || d.b.length > CHG_LINE_CAP) {
+      meta.appendChild(el('span', 'diff-warning', '已显示前 ' + CHG_LINE_CAP + ' 行（共 '
+        + d.a.length + ' / ' + d.b.length + ' 行），全文请用文件预览'));
+    }
+    body.appendChild(diffPane('修改前', d.a.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.aEnd, CHG_LINE_CAP), 'del'));
+    body.appendChild(diffPane('修改后', d.b.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.bEnd, CHG_LINE_CAP), 'add'));
+  } else {
+    const start = Math.max(0, d.prefix - CHG_CONTEXT);
+    const aEnd = Math.min(d.a.length, d.aEnd + CHG_CONTEXT);
+    const bEnd = Math.min(d.b.length, d.bEnd + CHG_CONTEXT);
+    meta.appendChild(el('span', 'diff-note', '仅变更附近 ' + CHG_CONTEXT + ' 行上下文'));
+    body.appendChild(diffPane('修改前', d.a.slice(start, aEnd), d.prefix - start, d.aEnd - start, 'del'));
+    body.appendChild(diffPane('修改后', d.b.slice(start, bEnd), d.prefix - start, d.bEnd - start, 'add'));
+  }
+}
+function syncChgMode() {
+  [['chgModeFull', 'full'], ['chgModeDiff', 'diff']].forEach(([id, mode]) => {
+    const on = S.chg.mode === mode;
+    $(id).classList.toggle('on', on);
+    $(id).setAttribute('aria-pressed', String(on));
+  });
+}
+function openChangesPanel(path) {
+  if (path) { S.chg.selected = path; S.chg.follow = false; }
+  S.chg.open = true;
+  $('changesModal').classList.remove('hidden');
+  syncChgMode();
+  renderChangesPanel();
+  if (!S.chg.timer) {
+    S.chg.timer = setInterval(() => {
+      if (S.chg.open && !S.turnFinished && (S.hasTools || S.turnStartedAt)) {
+        $('chgElapsed').textContent = fmtElapsed(turnElapsedMs());
+      }
+    }, 1000);
+  }
+}
+function closeChangesPanel() {
+  S.chg.open = false;
+  $('changesModal').classList.add('hidden');
+  if (S.chg.timer) { clearInterval(S.chg.timer); S.chg.timer = 0; }
+}
+function resultChangesBlock(files) {
+  const box = el('div', 'result-changes');
+  box.appendChild(el('div', 'result-changes-head', '变更文件 · ' + files.length + ' 个'));
+  const list = el('div', 'result-changes-list');
+  files.forEach((file) => {
+    const row = el('button', 'result-change');
+    row.type = 'button';
+    row.appendChild(el('span', 'chg-file-kind ' + (file.change.kind === 'created' ? 'created' : 'modified'),
+      file.change.kind === 'created' ? '新增' : '修改'));
+    const path = el('span', 'result-change-path', file.path);
+    path.title = '在变更窗口中查看完整对比：' + file.path;
+    row.appendChild(path);
+    row.appendChild(el('span', 'change-stat add', '+' + file.added));
+    row.appendChild(el('span', 'change-stat del', '−' + file.removed));
+    row.onclick = () => openChangesPanel(file.path);
+    list.appendChild(row);
+  });
+  box.appendChild(list);
+  return box;
 }
 
 /* ── 消息行 ───────────────────────────────────────── */
@@ -357,10 +810,12 @@ function finalizeTurnSteps(turnRounds, status = 'ok') {
   S.activeStep = null;
   S.activeRound = total;
   S.turnTotal = total;
+  S.turnElapsedMs = S.turnStartedAt ? Date.now() - S.turnStartedAt : null;
   S.turnFinished = true;
   S.think = null;
   finishTimeline(status);
   updateTurnSummary();
+  if (S.chg.open) renderChangesPanel();
 }
 function fileToolCard(p) {
   const step = ensureAgentStep(p.round);
@@ -426,6 +881,7 @@ function updateFileToolResult(item, p) {
   raw.appendChild(el('pre', null, JSON.stringify(item._args, null, 2)));
   item._detail.appendChild(raw);
   updateAgentStep(item._step);
+  if (S.chg.open) renderChangesPanel();
 }
 function toolCard(p) {
   if (FILE_TOOLS.has(p.name)) return fileToolCard(p);
@@ -685,6 +1141,7 @@ function paintSnapshot(s) {
     ensureContinueAction();
   }
   renderQueue(s.queued_messages || []);
+  if (Array.isArray(s.todos)) renderTodos(s.todos);
   syncApprovals(s.pending_approvals || []);
   (s.subagent_tasks || []).forEach(paintSubAgent);
 }
@@ -902,7 +1359,8 @@ function connect() {
   es.onerror = () => { };
   const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
     'message', 'budget', 'compacting', 'compressed', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
-    'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done'];
+    'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
+    'todos', 'plan_approved', 'checkpoint_reverted'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
     if (ev.lastEventId && /^\d+$/.test(ev.lastEventId)) S.lastEventId = Number(ev.lastEventId);
     let p = {};
@@ -957,6 +1415,7 @@ function handle(name, p) {
       if (p.queued) break;
       hideWelcome();
       resetStepTracking();
+      S.turnStartedAt = Date.now();
       row('user', '你', p.text);
       break;
     case 'token': {
@@ -1042,7 +1501,7 @@ function handle(name, p) {
       if (p.breakdown) paintBudget(p.breakdown);
       break;
     }
-    case 'tool_call': toolCard(p); break;
+    case 'tool_call': toolCard(p); if (S.chg.open) renderChangesPanel(); break;
     case 'tool_result': {
       const c = S.cards[p.tool_use_id];
       if (c && c.dataset.kind === 'file') {
@@ -1055,13 +1514,28 @@ function handle(name, p) {
         badge.className = 'badge ' + (p.ok ? 'ok' : 'fail');
         const bodyWrap = c.querySelector('.cardbody');
         bodyWrap.appendChild(el('pre', 'result', p.text || '(空)'));
+        (p.images || []).forEach((img) => {
+          if (!img || !img.url) return;
+          const link = el('a', 'tool-image');
+          link.href = img.url;
+          link.target = '_blank';
+          link.rel = 'noopener';
+          link.title = '新窗口打开原图：' + (img.name || '');
+          const im = el('img');
+          im.src = img.url;
+          im.alt = img.alt || img.name || '工具图片';
+          im.loading = 'lazy';
+          link.appendChild(im);
+          bodyWrap.appendChild(link);
+        });
         const copy = el('button', 'ghost mini copyres', '复制结果');
         copy.onclick = (ev) => { ev.stopPropagation(); MD.copyText(p.text || '').then(() => {
           copy.textContent = '已复制'; setTimeout(() => { copy.textContent = '复制结果'; }, 1200);
         }); };
         c.querySelector('.head').appendChild(copy);
-        c.open = false;
+        c.open = !!(p.images && p.images.length);
         updateTurnSummary();
+        if (S.chg.open) renderChangesPanel();
         delete S.cards[p.tool_use_id];
       } else {
         row(p.ok ? 'system' : 'error', '工具结果', p.text || '');
@@ -1115,6 +1589,8 @@ function handle(name, p) {
         ['累计金额', Number(p.cost_total || 0).toFixed(4)],
         ['活跃', Math.round((p.active_ms || 0) / 1000) + 's']
       ]));
+      const changed = collectTurnChanges();
+      if (changed.files.length) ev.body.appendChild(resultChangesBlock(changed.files));
       if (p.stop_reason === 'max_rounds' && S.continueBtn) {
         S.continueBtn.disabled = false;
         S.continueBtn.textContent = '继续当前会话（恢复工具）';
@@ -1127,6 +1603,9 @@ function handle(name, p) {
         input.placeholder = '给 code-agent 发消息…';
       }
       if (p.team_summary) ev.body.appendChild(eventDetails('团队汇总', JSON.stringify(p.team_summary, null, 2)));
+      if (S.pendingMode === 'PLAN' && p.status !== 'FAILED' && String(p.final_text || '').trim()) {
+        renderPlanCard(p.final_text);
+      }
       if (S.think) { S.think.el.open = false; S.think = null; }
       refresh();
       break;
@@ -1150,6 +1629,32 @@ function handle(name, p) {
     }
     case 'subagent_done': {
       paintSubAgent(p, p.summary || {});
+      break;
+    }
+    case 'todos':
+      renderTodos(p.todos || []);
+      break;
+    case 'plan_approved': {
+      if (p.mode) { $('modeLabel').textContent = p.mode; S.pendingMode = p.mode; }
+      const card = S.planCard;
+      if (card && !card.dataset.state) {
+        card.dataset.state = 'approved';
+        const kicker = card.querySelector('.plan-kicker');
+        if (kicker) kicker.textContent = 'PLAN 已确认 · 执行中';
+        const go = card.querySelector('.plan-go');
+        if (go) { go.disabled = true; go.textContent = '已确认，执行中…'; }
+      }
+      break;
+    }
+    case 'checkpoint_reverted': {
+      const rows = p.restored || [];
+      const restored = rows.filter((x) => x.action === 'restored').length;
+      const removed = rows.filter((x) => x.action === 'removed').length;
+      row('system', '回退', '已回到步骤 ' + p.from_round + ' 之前：恢复 ' + restored + ' 个文件'
+        + (removed ? '，删除 ' + removed + ' 个新建文件' : '')
+        + ((p.skipped || []).length ? '，跳过 ' + p.skipped.length + ' 个（超大或越界）' : '')
+        + ((p.errors || []).length ? '，失败 ' + p.errors.length + ' 个' : ''));
+      refresh();
       break;
     }
     default: break;
@@ -1329,6 +1834,9 @@ function resetStream() {
   S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
   resetStepTracking();
   S.changes = {};
+  closeChangesPanel();
+  S.chg.selected = null;
+  S.chg.follow = true;
   S.pendingApprovals = new Set();
   input.placeholder = '给 code-agent 发消息…';
   S.live = {}; S.cards = {}; S.subagents = {}; S.think = null;
@@ -2845,6 +3353,9 @@ input.addEventListener('paste', (ev) => {
   }
 });
 document.addEventListener('keydown', (ev) => {
+  if (!$('changesModal').classList.contains('hidden') && ev.key === 'Escape') {
+    ev.preventDefault(); closeChangesPanel(); return;
+  }
   if (!$('diffModal').classList.contains('hidden') && ev.key === 'Escape') {
     ev.preventDefault(); closeFileDiff(); return;
   }
@@ -2877,6 +3388,21 @@ async function interrupt() {
 $('btnSend').onclick = send;
 $('diffClose').onclick = closeFileDiff;
 $('diffModal').onclick = (ev) => { if (ev.target === $('diffModal')) closeFileDiff(); };
+$('btnChanges').onclick = (ev) => {
+  ev.stopPropagation();
+  if ($('changesModal').classList.contains('hidden')) openChangesPanel(); else closeChangesPanel();
+};
+$('chgClose').onclick = closeChangesPanel;
+$('changesModal').onclick = (ev) => { if (ev.target === $('changesModal')) closeChangesPanel(); };
+$('chgModeFull').onclick = () => { S.chg.mode = 'full'; syncChgMode(); renderChangesPanel(); };
+$('chgModeDiff').onclick = () => { S.chg.mode = 'diff'; syncChgMode(); renderChangesPanel(); };
+$('chgCommit').onclick = () => commitChanges(false);
+$('chgCommitPush').onclick = () => commitChanges(true);
+$('todoHead').onclick = toggleTodoPanel;
+$('chgMsg').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); commitChanges(false); }
+});
+$('turnChangesOpen').onclick = () => { closeTurnSummary(); openChangesPanel(); };
 $('btnInterrupt').onclick = interrupt;
 $('btnNew').onclick = startFresh;
 $('btnSessions').onclick = () => { $('drawer').classList.contains('hidden') ? openDrawer() : closeDrawer(); };
