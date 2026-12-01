@@ -207,6 +207,11 @@ public class AgentLoop {
                     synchronized (s.history) {
                         wire.addAll(s.history);
                     }
+                    // 待办只进本轮报文，不入 history：系统提示前缀不随待办变化，保 prompt cache
+                    String hostTail = ContextManager.hostTodos(s);
+                    if (!hostTail.isEmpty()) {
+                        wire.add(ChatMessage.user(hostTail));
+                    }
                     resp = model.call(wire, schemas, new AgentEventListenerSink(out, messageId));
                 } catch (ModelException e) {
                     error(out, e.code(), e.getMessage());

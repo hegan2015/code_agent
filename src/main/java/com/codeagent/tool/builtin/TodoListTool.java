@@ -103,7 +103,7 @@ public class TodoListTool implements Tool {
         }
     }
 
-    /** 每轮组装时重新注入，压缩不淘汰待办（§4.4 例外项）。 */
+    /** 每轮以宿主尾消息注入，压缩不淘汰待办（§4.4 例外项）。 */
     public static String render(Path file) {
         List<Map<String, Object>> todos = load(file);
         if (todos.isEmpty()) {

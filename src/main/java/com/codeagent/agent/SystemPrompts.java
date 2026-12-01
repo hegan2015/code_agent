@@ -1,7 +1,6 @@
 package com.codeagent.agent;
 
 import com.codeagent.tool.ToolContext;
-import com.codeagent.tool.builtin.TodoListTool;
 
 import java.util.List;
 import java.util.Map;
@@ -84,10 +83,6 @@ public final class SystemPrompts {
         }
         if (memory != null && !memory.isBlank()) {
             sb.append("\n[记忆索引（可能陈旧，采信前须核实现状）]\n").append(memory).append('\n');
-        }
-        String todos = TodoListTool.render(TodoListTool.todoFile(ctx));
-        if (todos != null && !todos.isBlank()) {
-            sb.append("\n[当前待办（每轮重新注入，压缩不会丢）]\n").append(todos).append('\n');
         }
         return sb.toString();
     }
