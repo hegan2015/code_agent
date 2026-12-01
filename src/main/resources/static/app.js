@@ -25,7 +25,6 @@ const S = {
   turnFinished: false,
   chg: { open: false, selected: null, follow: true, mode: 'full', timer: 0, unchecked: new Set(), busy: false },
   todos: [],
-  todoCollapsed: false,
   planCard: null,
   hasTools: false,
   turnTools: new Set(),
@@ -623,7 +622,7 @@ async function commitChanges(push) {
   }
 }
 
-/* ── 待办面板 ─────────────────────────────────────── */
+/* ── 待办步骤（结果栏与本轮概览） ───────────────────── */
 const STEP_ICONS = {
   completed: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4.6 8.3l2.2 2.2 4.6-4.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   in_progress: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-opacity=".28" stroke-width="1.6"/><path d="M8 1.4a6.6 6.6 0 0 1 6.6 6.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
@@ -634,41 +633,9 @@ function stepIcon(status) {
   icon.innerHTML = STEP_ICONS[status] || STEP_ICONS.pending;
   return icon;
 }
-function renderTodos(todos) {
-  const list = Array.isArray(todos) ? todos : [];
-  S.todos = list;
-  const panel = $('todoPanel');
-  if (!list.length) {
-    panel.classList.add('hidden');
-    updateTurnSummary();
-    return;
-  }
-  panel.classList.remove('hidden');
-  const done = list.filter((t) => t && t.status === 'completed').length;
-  $('todoProgress').textContent = done + '/' + list.length;
-  const box = $('todoList');
-  box.textContent = '';
-  list.forEach((t) => {
-    if (!t) return;
-    const status = t.status === 'completed' ? 'completed' : t.status === 'in_progress' ? 'in_progress' : 'pending';
-    const item = el('div', 'todo-item todo-' + status);
-    const icon = stepIcon(status);
-    icon.classList.add('todo-mark');
-    item.appendChild(icon);
-    item.appendChild(el('span', 'todo-text', String(t.content || '')));
-    if (t.activeForm) item.title = String(t.activeForm);
-    box.appendChild(item);
-  });
-  box.classList.toggle('hidden', S.todoCollapsed);
-  $('todoHead').setAttribute('aria-expanded', String(!S.todoCollapsed));
-  $('todoChev').textContent = S.todoCollapsed ? '▸' : '▾';
+function applyTodos(todos) {
+  S.todos = Array.isArray(todos) ? todos : [];
   updateTurnSummary();
-}
-function toggleTodoPanel() {
-  S.todoCollapsed = !S.todoCollapsed;
-  $('todoList').classList.toggle('hidden', S.todoCollapsed);
-  $('todoHead').setAttribute('aria-expanded', String(!S.todoCollapsed));
-  $('todoChev').textContent = S.todoCollapsed ? '▸' : '▾';
 }
 
 /* ── 计划确认卡 ───────────────────────────────────── */
@@ -1204,7 +1171,7 @@ function paintSnapshot(s) {
     ensureContinueAction();
   }
   renderQueue(s.queued_messages || []);
-  if (Array.isArray(s.todos)) renderTodos(s.todos);
+  if (Array.isArray(s.todos)) applyTodos(s.todos);
   syncApprovals(s.pending_approvals || []);
   (s.subagent_tasks || []).forEach(paintSubAgent);
 }
@@ -1698,7 +1665,7 @@ function handle(name, p) {
       break;
     }
     case 'todos':
-      renderTodos(p.todos || []);
+      applyTodos(p.todos || []);
       break;
     case 'plan_approved': {
       if (p.mode) { $('modeLabel').textContent = p.mode; S.pendingMode = p.mode; }
@@ -3464,7 +3431,6 @@ $('chgModeFull').onclick = () => { S.chg.mode = 'full'; syncChgMode(); renderCha
 $('chgModeDiff').onclick = () => { S.chg.mode = 'diff'; syncChgMode(); renderChangesPanel(); };
 $('chgCommit').onclick = () => commitChanges(false);
 $('chgCommitPush').onclick = () => commitChanges(true);
-$('todoHead').onclick = toggleTodoPanel;
 $('chgMsg').addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); commitChanges(false); }
 });
