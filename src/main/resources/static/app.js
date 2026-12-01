@@ -1127,7 +1127,8 @@ function paintSnapshot(s) {
     ensureContinueAction();
   }
   renderQueue(s.queued_messages || []);
-  if (Array.isArray(s.todos)) applyTodos(s.todos);
+  /* 待办只认本轮 todos 事件：快照里的 todos 来自跨轮持久化的 todo 文件，
+     刷新（permission/result）时套用会把上一轮步骤注回本轮概览 */
   syncApprovals(s.pending_approvals || []);
   (s.subagent_tasks || []).forEach(paintSubAgent);
 }
