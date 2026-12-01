@@ -80,7 +80,7 @@ public class WriteFileTool implements Tool {
                 Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
             }
             byte[] bytes = Files.readAllBytes(file);
-            ReadFileTool.recordRead(ctx.session, path, file, bytes);
+            ReadFileTool.recordRead(ctx.session, path, file, bytes, true);
             long lines = content.isEmpty() ? 0 : content.split("\n", -1).length;
             return ToolResult.ok("已写入 " + path + "，" + content.length() + " 字符 / " + lines + " 行")
                     .change(path, existed ? "modified" : "created", before, content, beforeTruncated, false);

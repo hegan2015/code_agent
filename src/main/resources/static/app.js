@@ -671,15 +671,15 @@ function renderChangesDiff(changes) {
       meta.appendChild(el('span', 'diff-warning', '已显示前 ' + CHG_LINE_CAP + ' 行（共 '
         + d.a.length + ' / ' + d.b.length + ' 行），全文请用文件预览'));
     }
-    body.appendChild(diffPane('修改前', d.a.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.aEnd, CHG_LINE_CAP), 'del'));
-    body.appendChild(diffPane('修改后', d.b.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.bEnd, CHG_LINE_CAP), 'add'));
+    body.appendChild(diffPane('修改前', d.a.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.aEnd, CHG_LINE_CAP), 'del', 1));
+    body.appendChild(diffPane('修改后', d.b.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.bEnd, CHG_LINE_CAP), 'add', 1));
   } else {
     const start = Math.max(0, d.prefix - CHG_CONTEXT);
     const aEnd = Math.min(d.a.length, d.aEnd + CHG_CONTEXT);
     const bEnd = Math.min(d.b.length, d.bEnd + CHG_CONTEXT);
     meta.appendChild(el('span', 'diff-note', '仅变更附近 ' + CHG_CONTEXT + ' 行上下文'));
-    body.appendChild(diffPane('修改前', d.a.slice(start, aEnd), d.prefix - start, d.aEnd - start, 'del'));
-    body.appendChild(diffPane('修改后', d.b.slice(start, bEnd), d.prefix - start, d.bEnd - start, 'add'));
+    body.appendChild(diffPane('修改前', d.a.slice(start, aEnd), d.prefix - start, d.aEnd - start, 'del', start + 1));
+    body.appendChild(diffPane('修改后', d.b.slice(start, bEnd), d.prefix - start, d.bEnd - start, 'add', start + 1));
   }
 }
 function syncChgMode() {
@@ -999,7 +999,7 @@ function inlineChangePreview(change) {
   }
   return box;
 }
-function diffPane(title, lines, start, end, mode) {
+function diffPane(title, lines, start, end, mode, baseNo = 1) {
   const pane = el('section', 'diff-pane ' + mode);
   const head = el('div', 'diff-pane-head');
   head.appendChild(el('span', null, title));
@@ -1008,7 +1008,7 @@ function diffPane(title, lines, start, end, mode) {
   const body = el('div', 'diff-lines');
   lines.forEach((line, i) => {
     const row = el('div', 'diff-line' + (i >= start && i < end ? ' changed ' + mode : ''));
-    row.appendChild(el('span', 'diff-no', i + 1));
+    row.appendChild(el('span', 'diff-no', baseNo + i));
     row.appendChild(el('span', 'diff-code', line || ' '));
     body.appendChild(row);
   });
@@ -1095,12 +1095,15 @@ function paintBudget(b) {
 function paintSnapshot(s) {
   setChip('sid', s.session_id);
   if (s.workspace) { S.workspace = s.workspace; paintExplorerRoot(); }
+  S.isolated = s.isolated === true;
+  $('wtBtn').classList.toggle('hidden', !S.isolated);
+  if (S.isolated) $('wtBtn').title = '隔离工作树 · 分支 ' + (s.worktree_branch || '');
   if (s.title) {
     $('title').textContent = s.title;
     $('title').title = s.title + '（' + s.session_id + '）';
-    document.title = 'code-agent';
+    updateDocTitle();
   }
-  paintState(s.state);
+  paintState(s.waiting_workspace_lock ? 'WAITING_LOCK' : s.state);
   paintBudget(s.breakdown);
   if (s.model) { $('modelLabel').textContent = modelDisplay(s.model); S.pendingModel = s.model; }
   if (s.mode) { $('modeLabel').textContent = s.mode; S.pendingMode = s.mode; }
@@ -1319,12 +1322,41 @@ async function removeQueued(queueId, button) {
   }
 }
 
+function updateDocTitle() {
+  const d = S.sessData || { live: [], persisted: [], archived: [] };
+  const n = [...d.live, ...d.persisted, ...d.archived]
+    .reduce((a, s) => a + (s.meta && s.meta.unread ? 1 : 0), 0);
+  document.title = (n ? '(' + n + ') ' : '') + 'code-agent';
+}
+
+/* 后台会话完成/待审批的页面内提醒：轮询到状态跃迁才提示，点击跳到该会话。 */
+function notifySession(title, text, sessId) {
+  let wrap = document.getElementById('toasts');
+  if (!wrap) {
+    wrap = el('div');
+    wrap.id = 'toasts';
+    wrap.className = 'toast-wrap';
+    document.body.appendChild(wrap);
+  }
+  const t = el('div', 'toast');
+  t.appendChild(el('div', 't-title', title));
+  t.appendChild(el('div', 't-body', text));
+  t.onclick = () => {
+    t.remove();
+    if (sessId && S.sessData.live.some((s) => s.session_id === sessId)) switchLive(sessId);
+    else if (sessId) openPersisted(sessId);
+  };
+  wrap.appendChild(t);
+  setTimeout(() => t.remove(), 8000);
+}
+
 function paintState(state) {
   const n = $('state');
-  n.textContent = state;
+  const waiting = state === 'WAITING_LOCK';
+  n.textContent = waiting ? '等待写锁' : state;
   n.className = 'chip ' + (state === 'RUNNING' ? 'state-running'
-    : state === 'AWAITING_APPROVAL' ? 'state-awaiting' : 'state-idle');
-  S.busy = state === 'RUNNING' || state === 'AWAITING_APPROVAL';
+    : state === 'AWAITING_APPROVAL' || waiting ? 'state-awaiting' : 'state-idle');
+  S.busy = state === 'RUNNING' || state === 'AWAITING_APPROVAL' || waiting;
   $('btnSend').textContent = S.busy ? '排队' : '发送';
   if (!S.busy && S.think) closeThinking();
 }
@@ -1341,9 +1373,9 @@ function connect() {
   S.es = es;
   es.onerror = () => { };
   const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
-    'message', 'budget', 'compacting', 'compressed', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
+    'message', 'budget', 'compacting', 'compressed', 'workspace_lock', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
-    'todos', 'plan_approved', 'checkpoint_reverted'];
+    'todos', 'plan_approved', 'checkpoint_reverted', 'worktree'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
     if (ev.lastEventId && /^\d+$/.test(ev.lastEventId)) S.lastEventId = Number(ev.lastEventId);
     let p = {};
@@ -1491,6 +1523,23 @@ function handle(name, p) {
       if (p.breakdown) paintBudget(p.breakdown);
       break;
     }
+    case 'workspace_lock': {
+      if (p.state === 'waiting') {
+        paintState('WAITING_LOCK');
+        const who = p.holder_title ? '《' + p.holder_title + '》'
+          : (p.holder_session || '其他会话');
+        S.lockBody = row('warn', '排队等待工作区写锁',
+          '同一工作区的 ' + who + ' 正在写入。本会话已排队，获得写锁后自动继续；避免两个会话并发改写同一工作区。');
+      } else if (p.state === 'acquired') {
+        if (S.lockBody) {
+          S.lockBody.appendChild(el('div', 'lock-note',
+            '已获得写锁（等待 ' + Math.round((p.waited_ms || 0) / 1000) + ' 秒），开始执行。'));
+          S.lockBody = null;
+        }
+        paintState('RUNNING');
+      }
+      break;
+    }
     case 'tool_call': toolCard(p); if (S.chg.open) renderChangesPanel(); break;
     case 'tool_result': {
       const c = S.cards[p.tool_use_id];
@@ -1569,10 +1618,11 @@ function handle(name, p) {
     }
     case 'result': {
       clearCompacting();
-      const success = p.status === 'SUCCESS';
+      const status = String(p.status || '').toLowerCase();
+      const success = status === 'success';
+      const partial = status === 'partial';
       finalizeTurnSteps(p.turn_rounds, success ? 'ok' : 'fail');
-      const partial = p.status === 'PARTIAL';
-      const statusText = ({ SUCCESS: '成功', PARTIAL: '部分完成', FAILED: '失败', INTERRUPTED: '已中断' })[p.status] || p.status || '已结束';
+      const statusText = ({ success: '成功', partial: '部分完成', failed: '失败', interrupted: '已中断', cancelled: '已取消' })[status] || p.status || '已结束';
       const ev = eventCard('result', success ? 'ok' : partial ? 'warn' : 'error', '本轮结束', success ? '✓' : partial ? '!' : '■', statusText);
       eventMeta(ev.head, 'stop=' + (p.stop_reason || 'unknown'));
       ev.body.appendChild(eventMetrics([
@@ -1595,7 +1645,7 @@ function handle(name, p) {
         input.placeholder = '给 code-agent 发消息…';
       }
       if (p.team_summary) ev.body.appendChild(eventDetails('团队汇总', JSON.stringify(p.team_summary, null, 2)));
-      if (S.pendingMode === 'PLAN' && p.status !== 'FAILED' && String(p.final_text || '').trim()) {
+      if (S.pendingMode === 'PLAN' && status !== 'failed' && String(p.final_text || '').trim()) {
         renderPlanCard(p.final_text);
       }
       if (S.think) closeThinking();
@@ -1647,6 +1697,17 @@ function handle(name, p) {
         + ((p.skipped || []).length ? '，跳过 ' + p.skipped.length + ' 个（超大或越界）' : '')
         + ((p.errors || []).length ? '，失败 ' + p.errors.length + ' 个' : ''));
       refresh();
+      break;
+    }
+    case 'worktree': {
+      if (p.removed === true && p.enabled !== true) {
+        $('wtBtn').classList.add('hidden');
+        S.isolated = false;
+      }
+      if (p.message) {
+        const extra = p.conflicts && p.conflicts.length ? ' 冲突文件：' + p.conflicts.join(', ') : '';
+        row(p.ok === false ? 'warn' : 'ok', '隔离工作树', p.message + extra);
+      }
       break;
     }
     default: break;
@@ -1805,7 +1866,14 @@ async function newSession() {
   const body = {};
   if (S.pendingModel) body.model = S.pendingModel;
   if (S.pendingMode) body.mode = S.pendingMode;
-  const s = await api('/sessions', { method: 'POST', body: JSON.stringify(body) });
+  if ($('iso') && $('iso').checked) body.isolation = 'worktree';
+  let s;
+  try {
+    s = await api('/sessions', { method: 'POST', body: JSON.stringify(body) });
+  } catch (e) {
+    row('error', '新建隔离会话失败', e.message);
+    return;
+  }
   adoptSession(s);
 }
 function adoptSession(s) {
@@ -1815,6 +1883,7 @@ function adoptSession(s) {
   S.id = s.session_id;
   S.lastEventId = 0;
   S.live = {}; S.cards = {}; S.subagents = {}; S.think = null;
+  S.lockBody = null;
   Object.keys(S.approvals).forEach(removeApproval);
   paintSnapshot(s);
   connect();
@@ -1832,6 +1901,7 @@ function resetStream() {
   S.pendingApprovals = new Set();
   input.placeholder = '给 code-agent 发消息…';
   S.live = {}; S.cards = {}; S.subagents = {}; S.think = null;
+  S.lockBody = null;
   Object.keys(S.approvals).forEach(removeApproval);
 }
 async function startFresh() {
@@ -1849,7 +1919,7 @@ function clearCurrentSession() {
   S.commands = [];
   setChip('sid', '未连接');
   $('title').textContent = '新会话'; $('title').removeAttribute('title');
-  document.title = 'code-agent';
+  updateDocTitle();
   paintState('IDLE');
   $('fill').style.width = '0%'; $('fill').className = 'fill';
   $('budgetText').textContent = '窗口 0 / 0（0.0%）'; $('budgetText').removeAttribute('title');
@@ -2018,9 +2088,50 @@ async function loadSessions() {
   } catch (e) {
     S.sessData = { live: [], persisted: [], archived: [] };
   }
+  watchBackgroundSessions();
+  updateDocTitle();
   paintMonitorBadge();
   paintNeedsBadge();
   if (!$('drawer').classList.contains('hidden')) renderSessionList();
+}
+/* 后台会话（非当前）状态跃迁才提醒：轮询发现忙→闲/轮数增长/新增审批，标未读并弹提示。 */
+function watchBackgroundSessions() {
+  const prev = S.sessPrev || {};
+  const next = {};
+  S.sessData.live.forEach((s) => {
+    const id = s.session_id;
+    const p = prev[id];
+    const now = { state: s.state, approvals: s.pending_approvals || 0, rounds: s.rounds || 0 };
+    next[id] = now;
+    if (!p || id === S.id) return;
+    const wasBusy = p.state === 'RUNNING' || p.state === 'AWAITING_APPROVAL';
+    const nowDone = ['IDLE', 'FAILED', 'INTERRUPTED'].includes(s.state);
+    const progressed = (s.rounds || 0) > (p.rounds || 0) && s.state === 'IDLE';
+    if ((wasBusy && nowDone) || progressed) notifyDone(s);
+    else if ((p.approvals || 0) === 0 && now.approvals > 0) notifyNeedsMe(s);
+  });
+  S.sessPrev = next;
+}
+function markUnread(s) {
+  if (!s.meta) s.meta = {};
+  if (s.meta.unread) return;
+  s.meta.unread = true;
+  api('/sessions/' + s.session_id + '/meta', {
+    method: 'POST', body: JSON.stringify({ unread: true }),
+  }).catch(() => { });
+}
+function notifyDone(s) {
+  markUnread(s);
+  const ok = s.state === 'IDLE';
+  notifySession(ok ? '会话已完成' : '会话异常结束',
+    '《' + (s.title || s.session_id) + '》' + (ok ? ' 本轮已完成' : ' 状态 ' + s.state), s.session_id);
+  updateDocTitle();
+}
+function notifyNeedsMe(s) {
+  markUnread(s);
+  notifySession('会话等待审批',
+    '《' + (s.title || s.session_id) + '》有 ' + s.pending_approvals + ' 个待审批请求', s.session_id);
+  updateDocTitle();
 }
 function paintNeedsBadge() {
   const n = S.sessData.live.reduce((a, s) => a + (s.pending_approvals || 0), 0);
@@ -2108,8 +2219,9 @@ function sessionItem(s, kind) {
   b.appendChild(main);
 
   const acts = el('div', 'sess-acts');
-  const running = isLive && (s.state === 'RUNNING' || s.state === 'AWAITING_APPROVAL');
-  const stateText = isLive ? s.state : isArchived ? '已归档' : '已暂停';
+  const waiting = isLive && s.waiting_workspace_lock;
+  const running = isLive && (waiting || s.state === 'RUNNING' || s.state === 'AWAITING_APPROVAL');
+  const stateText = isLive ? (waiting ? '等待写锁' : s.state) : isArchived ? '已归档' : '已暂停';
   const state = el('span', 'sess-state' + (running ? ' running' : isLive ? ' live' : ''), stateText);
   acts.appendChild(state);
   if (isLive && s.pending_approvals > 0) {
@@ -2707,7 +2819,7 @@ async function previewFile(path) {
     } else if (FP_CODE_EXTS.has(namedFormat) || FP_DATA_EXTS.has(namedFormat)) {
       fpState.kind = 'code'; fpState.ext = namedFormat; fpRenderRich(false);
     } else {
-      pre.textContent = r.content;
+      fpSetPlainPre(pre, r.content);
       pre.classList.remove('hidden'); rich.classList.add('hidden');
       $('fpNote').textContent = fpState.note + ' · ' + r.content.split('\n').length + ' 行';
     }
@@ -2717,6 +2829,20 @@ async function previewFile(path) {
     $('fpNote').textContent = '预览失败：' + e.message;
   }
 }
+/* 行号栏与正文同屏滚动；横向滚动时吸附左侧，便于对照相同行号 */
+function fpGutter(count) {
+  if (count <= 0) return null;
+  const g = el('span', 'fp-gutter');
+  g.setAttribute('aria-hidden', 'true');
+  g.textContent = Array.from({ length: count }, (_, i) => i + 1).join('\n');
+  return g;
+}
+function fpSetPlainPre(pre, text) {
+  pre.textContent = '';
+  const gutter = fpGutter(diffTextLines(text).length);
+  if (gutter) pre.appendChild(gutter);
+  pre.appendChild(el('code', 'fp-plain', text));
+}
 function fpRenderRich(showSource) {
   const pre = $('fpBody'), rich = $('fpRich'), tog = $('fpToggle');
   fpState.showSource = showSource;
@@ -2724,7 +2850,7 @@ function fpRenderRich(showSource) {
   tog.textContent = showSource ? (fpState.kind === 'md' ? '渲染' : '预览') : '源码';
   if (showSource) {
     rich.classList.add('hidden'); pre.classList.remove('hidden');
-    pre.textContent = fpState.content;
+    fpSetPlainPre(pre, fpState.content);
   } else {
     pre.classList.add('hidden'); rich.classList.remove('hidden'); rich.textContent = '';
     if (fpState.kind === 'md') {
@@ -2742,6 +2868,8 @@ function fpRenderRich(showSource) {
       rich.appendChild(fpRenderTable(fpState.content, fpState.delimiter));
     } else {
       const box = el('pre', 'fp-code');
+      const gutter = fpGutter(diffTextLines(fpState.content).length);
+      if (gutter) box.appendChild(gutter);
       const code = el('code');
       code.innerHTML = fpHighlight(fpState.content, fpState.ext || '');
       box.appendChild(code);
@@ -2781,6 +2909,60 @@ function closeMenus() {
   $('modelMenu').classList.add('hidden');
   $('modeMenu').classList.add('hidden');
   $('gearMenu').classList.add('hidden');
+  $('wtMenu').classList.add('hidden');
+}
+
+/* ── 隔离工作树 ───────────────────────────────────── */
+async function toggleWtMenu() {
+  const m = $('wtMenu');
+  const willOpen = m.classList.contains('hidden');
+  closeMenus();
+  if (!willOpen) return;
+  m.textContent = '';
+  let info = null;
+  try { info = await api('/sessions/' + S.id + '/worktree'); } catch (e) { /* 读取失败只显示占位 */ }
+  m.appendChild(el('div', 'gear-title', '隔离工作树'));
+  const enabled = info && info.enabled;
+  const note = !enabled ? '当前会话未启用隔离'
+    : '分支 ' + info.branch + ' · ' + (info.dirty ? '有未提交改动' : '无未提交改动')
+      + ' · 未合并提交 ' + (info.unmerged_commits == null ? '?' : info.unmerged_commits);
+  m.appendChild(el('div', 'gear-note', note));
+  if (enabled) {
+    const merge = el('button', 'pick-item');
+    merge.appendChild(el('span', 'pick-name', '合并到主工作区'));
+    merge.onclick = () => { closeMenus(); worktreeMerge(); };
+    const discard = el('button', 'pick-item');
+    discard.appendChild(el('span', 'pick-name', '丢弃工作树…'));
+    discard.onclick = () => { closeMenus(); worktreeDiscard(); };
+    m.appendChild(merge);
+    m.appendChild(discard);
+  }
+  m.classList.remove('hidden');
+}
+
+async function worktreeMerge() {
+  try {
+    const r = await api('/sessions/' + S.id + '/worktree/merge', {
+      method: 'POST', body: JSON.stringify({ message: 'codeagent: 会话 ' + S.id + ' 变更' })
+    });
+    const extra = r.conflicts && r.conflicts.length ? ' 冲突文件：' + r.conflicts.join(', ') : '';
+    row(r.ok ? 'ok' : 'warn', '工作树合并', (r.message || '') + extra);
+  } catch (e) { row('error', '工作树合并失败', e.message); }
+}
+
+async function worktreeDiscard() {
+  let info = null;
+  try { info = await api('/sessions/' + S.id + '/worktree'); } catch (e) { /* 保持二次确认 */ }
+  const risky = info && (info.dirty || (info.unmerged_commits || 0) > 0);
+  if (risky && !confirm('工作树有未提交改动或未合并提交，丢弃后不可恢复。确认丢弃？')) return;
+  try {
+    const r = await api('/sessions/' + S.id + '/worktree/discard', {
+      method: 'POST', body: JSON.stringify({ force: true })
+    });
+    row(r.ok ? 'ok' : 'warn', '工作树丢弃', r.message || '');
+    $('wtBtn').classList.add('hidden');
+    S.isolated = false;
+  } catch (e) { row('error', '工作树丢弃失败', e.message); }
 }
 async function toggleModelMenu() {
   const m = $('modelMenu');
@@ -3430,6 +3612,7 @@ $('turnStepsToggle').onclick = toggleAllSteps;
 $('sessSearch').addEventListener('input', renderSessionList);
 $('modelBtn').onclick = (ev) => { ev.stopPropagation(); toggleModelMenu(); };
 $('modeBtn').onclick = (ev) => { ev.stopPropagation(); toggleModeMenu(); };
+$('wtBtn').onclick = (ev) => { ev.stopPropagation(); toggleWtMenu(); };
 $('btnGear').onclick = (ev) => { ev.stopPropagation(); toggleGear(); };
 $('btnAttach').onclick = () => $('fileInput').click();
 $('fileInput').onchange = (e) => { [...e.target.files].forEach(readImageFile); e.target.value = ''; };

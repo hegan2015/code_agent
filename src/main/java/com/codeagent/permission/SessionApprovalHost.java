@@ -64,9 +64,9 @@ public class SessionApprovalHost implements ApprovalHost {
         payload.put("args", args);
         payload.put("reason", reason);
         payload.put("detail", detail);
-        Path allowDir = "Bash".equals(tool) ? null : PermissionChain.directoryFor(args, session.workspace);
+        Path allowDir = "Bash".equals(tool) ? null : PermissionChain.directoryFor(args, session.root());
         if (allowDir != null && PermissionChain.inside(session, allowDir)) {
-            Path root = session.workspace.toAbsolutePath().normalize();
+            Path root = session.root().toAbsolutePath().normalize();
             String rel = root.relativize(allowDir).toString();
             payload.put("allow_directory", rel.isBlank() ? "." : rel);
         }

@@ -119,7 +119,7 @@ public class CheckpointService {
     /** 回退到 fromRound 之前的文件状态：恢复所有 >= fromRound 的快照（轮次与文件均逆序）。 */
     public Map<String, Object> revert(AgentSession s, int fromRound) {
         Path base = sessionDir(s.id);
-        Path workspace = s.workspace.toAbsolutePath().normalize();
+        Path workspace = s.root().toAbsolutePath().normalize();
         List<Map<String, Object>> restored = new ArrayList<>();
         List<Map<String, Object>> skipped = new ArrayList<>();
         List<String> errors = new ArrayList<>();

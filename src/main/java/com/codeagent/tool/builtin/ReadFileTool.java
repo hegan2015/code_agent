@@ -32,7 +32,8 @@ public class ReadFileTool implements Tool {
                 Schemas.props(
                         "path", Schemas.prop("string", "相对工作区路径"),
                         "offset", Schemas.prop("integer", "起始行号，从 1 开始，默认 1"),
-                        "limit", Schemas.prop("integer", "读取行数，默认 2000")),
+                        "limit", Schemas.prop("integer", "读取行数，默认 2000"),
+                        "force", Schemas.prop("boolean", "文件未变更时也强制重发全文，默认 false")),
                 List.of("path"));
     }
 
@@ -71,8 +72,8 @@ public class ReadFileTool implements Tool {
             } catch (CharacterCodingException e) {
                 return ToolResult.fail("UTF-8 解码失败：" + path + "。该文件可能是 GBK 等其他编码，请用 Bash iconv 转码后再读。");
             }
-            recordRead(ctx.session, path, file, bytes);
             if (text.isEmpty()) {
+                recordRead(ctx.session, path, file, bytes, true);
                 return ToolResult.ok("[文件为空] " + path);
             }
             String[] lines = text.split("\n", -1);
@@ -80,6 +81,17 @@ public class ReadFileTool implements Tool {
             int limit = Math.max(1, intArg(args, "limit", 2000));
             int from = Math.min(offset - 1, lines.length);
             int to = Math.min(from + limit, lines.length);
+            boolean rangeRead = args.containsKey("offset") || args.containsKey("limit");
+            boolean fullRead = !rangeRead && to >= lines.length;
+            if (fullRead && !boolArg(args, "force", false)) {
+                AgentSession.ReadState prev = ctx.session.readState.get(path);
+                if (prev != null && prev.full() && prev.hash().equals(sha256(bytes))) {
+                    recordRead(ctx.session, path, file, bytes, true);
+                    return ToolResult.ok("[未变更] " + path + "（" + lines.length
+                            + " 行，与上次完整读取内容一致，正文未重发；若上下文中已无该内容，传 force=true 重读）");
+                }
+            }
+            recordRead(ctx.session, path, file, bytes, fullRead);
             StringBuilder sb = new StringBuilder();
             for (int i = from; i < to; i++) {
                 String line = lines[i];
@@ -99,10 +111,13 @@ public class ReadFileTool implements Tool {
         }
     }
 
-    static void recordRead(AgentSession s, String path, Path file, byte[] bytes) throws Exception {
+    static void recordRead(AgentSession s, String path, Path file, byte[] bytes, boolean full) throws Exception {
+        s.readState.put(path, new AgentSession.ReadState(Files.getLastModifiedTime(file).toMillis(), sha256(bytes), full));
+    }
+
+    static String sha256(byte[] bytes) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");
-        String hash = java.util.HexFormat.of().formatHex(md.digest(bytes));
-        s.readState.put(path, new AgentSession.ReadState(Files.getLastModifiedTime(file).toMillis(), hash));
+        return java.util.HexFormat.of().formatHex(md.digest(bytes));
     }
 
     private String siblings(Path file) {

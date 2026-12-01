@@ -120,7 +120,7 @@ public class SubAgentRunner {
         }
 
         String taskId = "task_" + UUID.randomUUID().toString().substring(0, 8);
-        AgentSession child = new AgentSession(taskId, wt == null ? parent.workspace : wt.path(), parent.modelName);
+        AgentSession child = new AgentSession(taskId, wt == null ? parent.root() : wt.path(), parent.modelName);
         child.parentId = parent.id;
         child.ownerSession = parent.ownerSession();
         child.depth = parent.depth + 1;

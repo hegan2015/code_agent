@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 
 PORT="${PORT:-8104}"
 HOME_DIR="${CODEAGENT_HOME:-$HOME/.codeagent}"
+WORKSPACE="${CODEAGENT_WORKSPACE:-$HOME/codeagent-workspace}"
 LOG_DIR="logs"
 JAR="target/code-agent-1.0.0.jar"
 
@@ -30,7 +31,7 @@ JH="$(pick_java)" || { echo "未找到 JDK 21+（虚拟线程必需）。请安�
 export JAVA_HOME="$JH"
 echo "JDK: $("$JAVA_HOME/bin/java" -version 2>&1 | head -1)"
 
-mkdir -p "$LOG_DIR" workspace "$HOME_DIR"
+mkdir -p "$LOG_DIR" "$WORKSPACE" "$HOME_DIR"
 
 if curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then
   echo "已在运行：http://127.0.0.1:$PORT  （如需重启请先 ./stop.sh）"
@@ -55,7 +56,7 @@ fi
 nohup "$JAVA_HOME/bin/java" -jar "$JAR" \
   --server.port="$PORT" \
   --codeagent.home="$HOME_DIR" \
-  --codeagent.workspace="$PWD/workspace" \
+  --codeagent.workspace="$WORKSPACE" \
   "${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"}" \
   > "$LOG_DIR/app.log" 2>&1 &
 echo $! > "$LOG_DIR/app.pid"

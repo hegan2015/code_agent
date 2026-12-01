@@ -88,7 +88,8 @@ class SubAgentApiTest {
             controller = new ApiController(sessions, mock(AgentLoop.class), mock(SseHub.class), mock(SessionEventBus.class),
                     mock(CommandRegistry.class), store, mock(SkillsLoader.class), mock(McpManager.class),
                     mock(ModelCatalog.class), mock(TeamRunner.class), props, mock(FileIndex.class), mock(SettingsStore.class),
-                    mock(com.codeagent.checkpoint.CheckpointService.class), mock(com.codeagent.git.GitService.class));
+                    mock(com.codeagent.checkpoint.CheckpointService.class), mock(com.codeagent.git.GitService.class),
+                    mock(com.codeagent.subagent.WorktreeManager.class));
         }
     }
 }

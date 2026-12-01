@@ -10,6 +10,7 @@ import com.codeagent.llm.ModelCatalog;
 import com.codeagent.permission.PermissionChain;
 import com.codeagent.permission.PermissionMode;
 import com.codeagent.store.SessionStore;
+import com.codeagent.subagent.WorktreeManager;
 import com.codeagent.tool.ToolContext;
 import org.springframework.stereotype.Component;
 
@@ -43,11 +44,12 @@ public class SessionManager {
     private final HookBus hooks;
     private final SettingsStore settings;
     private final ModelCatalog models;
+    private final WorktreeManager worktrees;
     private final Map<String, AgentSession> sessions = new ConcurrentHashMap<>();
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
 
     public SessionManager(AppProps props, org.springframework.beans.factory.ObjectProvider<AgentLoop> loop, SessionStore store, SessionEventBus bus,
-                          HookBus hooks, SettingsStore settings, ModelCatalog models) {
+                          HookBus hooks, SettingsStore settings, ModelCatalog models, WorktreeManager worktrees) {
         this.props = props;
         this.loop = loop;
         this.store = store;
@@ -55,11 +57,24 @@ public class SessionManager {
         this.hooks = hooks;
         this.settings = settings;
         this.models = models;
+        this.worktrees = worktrees;
     }
 
     public AgentSession create(String workspace, String mode, String model) {
-        Path ws = Path.of(workspace == null || workspace.isBlank() ? props.getWorkspace() : workspace)
+        return create(workspace, mode, model, null);
+    }
+
+    public AgentSession create(String workspace, String mode, String model, String isolation) {
+        boolean isDefault = workspace == null || workspace.isBlank();
+        Path ws = Path.of(isDefault ? props.getWorkspace() : workspace)
                 .toAbsolutePath().normalize();
+        if (isDefault && !Files.isDirectory(ws)) {
+            try {
+                Files.createDirectories(ws);
+            } catch (Exception e) {
+                throw new IllegalArgumentException("默认工作区创建失败：" + ws + "（" + e.getMessage() + "）");
+            }
+        }
         if (!Files.isDirectory(ws)) {
             throw new IllegalArgumentException(ErrorCode.E_WORKSPACE_MISSING + ": 工作区不存在 " + ws
                     + "。请先创建目录或改用已存在的路径。");
@@ -72,12 +87,24 @@ public class SessionManager {
         s.activeSoftMs = props.getActiveSoftMs();
         s.activeHardMs = props.getActiveHardMs();
         loadRules(s);
+        if ("worktree".equalsIgnoreCase(isolation)) {
+            WorktreeManager.Created c = worktrees.createForSession(s);
+            if (c.error() != null) {
+                throw new IllegalArgumentException("隔离工作树创建失败：" + c.error());
+            }
+        }
         register(s);
         Map<String, Object> start = new LinkedHashMap<>();
         start.put("session_id", id);
         start.put("workspace", ws.toString());
         start.put("mode", s.mode.name());
         start.put("model", s.modelName);
+        if (s.worktreePath != null) {
+            start.put("worktree_path", s.worktreePath.toString());
+            start.put("worktree_branch", s.worktreeBranch);
+            start.put("worktree_repo", s.worktreeRepo.toString());
+            start.put("worktree_base", s.worktreeBase);
+        }
         bus.emit(id, "session_start", start);
         hooks.fire(HookEvent.SESSION_START, s, start);
         bus.emit(id, "phase", Map.of("state", SessionState.IDLE.name()));
@@ -141,7 +168,7 @@ public class SessionManager {
     }
 
     public ToolContext context(AgentSession s) {
-        return new ToolContext(s, s.workspace, s.additionalDirectories);
+        return new ToolContext(s, s.root(), s.additionalDirectories);
     }
 
     /** 输入受理：空闲开新轮，运行中入队；HIGH 走轮次边界 steering。 */
@@ -174,12 +201,13 @@ public class SessionManager {
         for (String extra : hr.additionalContext()) {
             expanded = expanded + "\n[Hook 附加上下文] " + extra;
         }
-        boolean running = s.state == SessionState.RUNNING || s.state == SessionState.AWAITING_APPROVAL;
+        // 轮次循环闸：判断与占位原子完成，避免「刚提交、状态还没变 RUNNING」时并发开第二个循环
+        boolean started = s.startLoop();
         Map<String, Object> ack = new LinkedHashMap<>();
         ack.put("session_id", id);
-        ack.put("queued", running);
+        ack.put("queued", !started);
         ack.put("priority", highPriority ? "HIGH" : "NORMAL");
-        if (running) {
+        if (!started) {
             AgentSession.UserInput input = AgentSession.UserInput.queued(expanded, highPriority, List.of());
             ack.put("queue_id", input.id());
             s.queue.add(input);
@@ -190,7 +218,13 @@ public class SessionManager {
         }
         bus.emit(id, "user_message", Map.of("text", expanded, "queued", false));
         String finalText = expanded;
-        pool.submit(() -> runTurns(s, finalText));
+        pool.submit(() -> {
+            try {
+                runTurns(s, finalText);
+            } finally {
+                s.endLoop();
+            }
+        });
         return ack;
     }
 
@@ -333,6 +367,16 @@ public class SessionManager {
             }
         }
         bus.emit(id, "phase", Map.of("state", SessionState.IDLE.name()));
+        if (s.worktreePath != null) {
+            WorktreeManager.Finish f = worktrees.finishSession(s);
+            Map<String, Object> w = new LinkedHashMap<>();
+            w.put("enabled", true);
+            w.put("removed", f.removed());
+            w.put("has_changes", f.hasChanges());
+            w.put("branch", f.branch());
+            w.put("note", f.note());
+            bus.emit(id, "worktree", w);
+        }
         sessions.remove(id);
         try {
             store.archive(id);
@@ -362,7 +406,7 @@ public class SessionManager {
         Path allowDir = null;
         if ("allow".equals(decision) && "session_dir".equals(sc)) {
             AgentSession target = r.requestedBy == null ? s : r.requestedBy;
-            allowDir = PermissionChain.directoryFor(r.args, target.workspace);
+            allowDir = PermissionChain.directoryFor(r.args, target.root());
             if (allowDir == null || !PermissionChain.inside(target, allowDir)) {
                 throw new IllegalArgumentException("当前审批不含可放行的工作区目录参数");
             }
@@ -517,6 +561,17 @@ public class SessionManager {
         s.state = SessionState.IDLE;
         s.extra.put("reload_warnings", r.warnings());
         s.extra.put("reload_incomplete", r.incomplete());
+        if (r.worktreePath() != null && !r.worktreePath().isBlank()) {
+            Path wt = Path.of(r.worktreePath());
+            if (Files.isDirectory(wt) && r.worktreeRepo() != null && !r.worktreeRepo().isBlank()) {
+                s.worktreeRepo = Path.of(r.worktreeRepo());
+                s.worktreePath = wt;
+                s.worktreeBranch = r.worktreeBranch();
+                s.worktreeBase = r.worktreeBase();
+            } else {
+                s.extra.put("worktree_missing", "隔离工作树已不存在：" + wt + "，本会话回退到主工作区执行");
+            }
+        }
         register(s);
         Map<String, Object> start = new LinkedHashMap<>();
         start.put("session_id", id);
@@ -524,6 +579,12 @@ public class SessionManager {
         start.put("mode", s.mode.name());
         start.put("model", s.modelName);
         start.put("reloaded", true);
+        if (s.worktreePath != null) {
+            start.put("worktree_path", s.worktreePath.toString());
+            start.put("worktree_branch", s.worktreeBranch);
+            start.put("worktree_repo", s.worktreeRepo.toString());
+            start.put("worktree_base", s.worktreeBase);
+        }
         bus.emit(id, "session_start", start);
         bus.emit(id, "phase", Map.of("state", SessionState.IDLE.name()));
         return s;

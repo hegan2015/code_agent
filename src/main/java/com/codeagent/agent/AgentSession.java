@@ -21,7 +21,13 @@ public class AgentSession {
 
     public final String id;
     public final long createdAt = System.currentTimeMillis();
+    /** 配置与历史归属键：用户选择的工作区，隔离会话也保持不变。 */
     public volatile Path workspace;
+    /** 隔离会话的 git 工作树；非隔离为 null。 */
+    public volatile Path worktreeRepo;
+    public volatile Path worktreePath;
+    public volatile String worktreeBranch;
+    public volatile String worktreeBase;
     public volatile PermissionMode mode = PermissionMode.ASK;
     public volatile String modelName;
     public volatile String title = "新会话";
@@ -37,6 +43,10 @@ public class AgentSession {
     public final AtomicBoolean interruptRequested = new AtomicBoolean(false);
     public final AtomicBoolean cancelled = new AtomicBoolean(false);
     public final LinkedBlockingQueue<UserInput> queue = new LinkedBlockingQueue<>();
+    /** 轮次循环是否在跑（含轮间消费队列与等待写锁），提交据此决定入队而非并发开新轮。 */
+    private final AtomicBoolean loopActive = new AtomicBoolean(false);
+    /** 等待同工作区写锁期间为 true：不计活跃时长，前端显示「等待写锁」。 */
+    public volatile boolean waitingWorkspaceLock = false;
 
     public final Map<String, ReadState> readState = new ConcurrentHashMap<>();
     public final Map<String, String> sessionAllows = new ConcurrentHashMap<>();
@@ -100,10 +110,32 @@ public class AgentSession {
         return ownerSession == null ? this : ownerSession;
     }
 
+    /** 工具、权限、检查点实际作用的根目录：隔离会话落在自己的工作树。 */
+    public Path root() {
+        return worktreePath == null ? workspace : worktreePath;
+    }
+
+    public boolean isolated() {
+        return worktreePath != null;
+    }
+
     public List<Map<String, Object>> subagentTaskSnapshots() {
         return subagentTasks.values().stream()
                 .sorted(java.util.Comparator.comparingLong(SubAgentTask::createdAt))
                 .map(SubAgentTask::snapshot).toList();
+    }
+
+    /** 同一会话同时只允许一个轮次循环；返回 false 表示当前提交必须入队。 */
+    public boolean startLoop() {
+        return loopActive.compareAndSet(false, true);
+    }
+
+    public void endLoop() {
+        loopActive.set(false);
+    }
+
+    public boolean loopActive() {
+        return loopActive.get();
     }
 
     public synchronized void enterRunning() {
@@ -139,7 +171,8 @@ public class AgentSession {
         return fileLocks.computeIfAbsent(path, k -> new Object());
     }
 
-    public record ReadState(long mtime, String hash) {
+    /** full 表示上次是否整篇读完；只有整篇读过才能对重复整读回「未变更」。 */
+    public record ReadState(long mtime, String hash, boolean full) {
     }
 
     public static final class UserInput {

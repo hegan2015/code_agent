@@ -66,7 +66,7 @@ public class TeamRunner {
         Map<String, List<String>> owns = new LinkedHashMap<>();
         Map<String, AgentSession> roster = new LinkedHashMap<>();
         for (TeamLoader.Member m : def.members()) {
-            AgentSession ms = new AgentSession(teamId + "_" + m.name(), parent.workspace,
+            AgentSession ms = new AgentSession(teamId + "_" + m.name(), parent.root(),
                     "default".equals(m.model()) ? parent.modelName : m.model());
             ms.teamId = teamId;
             ms.memberName = m.name();

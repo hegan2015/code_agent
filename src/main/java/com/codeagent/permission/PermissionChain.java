@@ -59,7 +59,7 @@ public class PermissionChain {
     }
 
     public static boolean inside(AgentSession s, Path p) {
-        if (p.startsWith(s.workspace.toAbsolutePath().normalize())) {
+        if (p.startsWith(s.root().toAbsolutePath().normalize())) {
             return true;
         }
         for (Path extra : s.additionalDirectories) {

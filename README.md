@@ -4,7 +4,7 @@
 
 产品默认模型为 **`deepseek-flash`**（真实 OpenAI 兼容模型，需要 Key 与外网）；`local-stub` 是隐藏的**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 的离线演示和自动化验收。
 
-> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、待办步骤、项目规则、浏览器工具 8 项增量能力均已实现（F01-F21）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项。
+> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、待办步骤、项目规则、浏览器工具、会话级工作树隔离 9 项增量能力均已实现（F01-F22）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，另作隔离实例 API E2E 与真实 Chrome 复验。
 
 ---
 
@@ -25,7 +25,7 @@ open http://127.0.0.1:8104
 | 形态 | Spring Boot + 事件驱动的 Web 终端页面（DOM 实现，非 xterm.js、非真实 CLI） |
 | JDK | **编译目标 Java 21**（虚拟线程）；实测运行在 corretto-26 |
 | 数据目录 | `~/.codeagent/`（会话轨迹 / 用户级技能 / 命令 / 记忆） |
-| 工作区 | `./workspace/`（gitignore；可用 `POST /api/sessions {"workspace": "..."}` 指定目录） |
+| 工作区 | `~/codeagent-workspace/`（默认，首次启动自动创建；可用 `--codeagent.workspace` 或 `POST /api/sessions {"workspace": "..."}` 指定）；隔离会话需要它是**干净的 git 仓库根** |
 | 日志 / PID | `logs/app.log`、`logs/app.pid` |
 | 密钥 | `~/.config/code-agent/<model>.key`（600，**仓库外**）或环境变量 |
 | 单价配置 | `~/.config/code-agent/pricing.json`（**仓库外**；可用 `--codeagent.pricing-file` 覆盖），仓库只留 [config/pricing.example.json](config/pricing.example.json) |
@@ -37,6 +37,7 @@ open http://127.0.0.1:8104
 - **终端体验**：流式输出、思考折叠、Markdown 渲染、`@` 文件补全、`/` 命令补全、长粘贴折叠、历史输入召回、图片附件（需视觉模型）。
 - **待发送队列**：运行中继续输入会进入输入框上方的独立托盘，显示顺序、普通/插话执行时机，支持原地「编辑」「保存」「取消」和单条「移除」；普通项可一键「插队」提升为 HIGH，在下一轮次边界提前执行。编辑保留顺序与优先级，消息真正出队后才进入对话流。普通消息在本轮结束后执行，HIGH 消息在轮次边界插入。
 - **工具与执行进度**：工具调用在执行时间线内压缩为紧凑动作行（中文动作名 + 文件 chip/命令/参数摘要），思考收尾为「已思考 · 摘要 · N秒」；整轮只有一条执行时间线，assistant 说明穿插在轮次之间、不随叙述切断；文件修改按 Agent 轮次生成扁平文件步骤（标题 `轮次 N/M`，段头显示该轮耗时），显示修改文件数与同路径净增删，支持每次修改独立对比、路径跳转预览与明细折叠；底部结果栏首位显示「步骤 x/y」（本轮到过 TodoList 时），后跟本轮文件数与净增删（轮次只在时间线内显示），点开「本轮概览」可看步骤清单与聚合文件列表（文件行标注「修改 / 新增」）；窄屏（≤720px）结果栏改为两行，首行步骤进度 + 净增删 + 状态，次行文件数整行展示。
+- **会话隔离**：输入区勾选「隔离」后新建的会话在独立 git 工作树中工作，主工作区保持原样；顶栏「🌿 工作树」按钮显示分支、未提交改动与未合并提交数，菜单可「合并到主工作区」或「丢弃工作树…」（不干净时二次确认）。工作区尚不是 git 仓库时会提示一键初始化。
 - **关键状态卡**：上下文压缩、权限判定、轮次预警/上限、本轮结束、命令结果、子 Agent 生命周期统一展示，长输出可展开并滚动；子任务不产生独立会话或轨迹，父会话内实时显示进展与结论。
 - **会话侧栏**：宽屏默认展开，支持 Needs Me 待审批、搜索、置顶、分组、未读、进行中/已暂停/已归档分区；删除进行中会话即归档，重启保留为已暂停，归档可就地加载续聊。
 - **任务监控**：查看全部用户会话、后台进程、SubAgent 任务与团队；当前会话显示「当前」，其他会话可「查看」切换或「中断」。
@@ -92,6 +93,7 @@ open http://127.0.0.1:8104
 | 19 | 待办步骤展示（TodoList 进度汇入结果栏与本轮概览） | `static/app.js` |
 | 20 | 项目规则注入（AGENTS.md / `.qoder/rules` / `.codeagent/rules`） | `project/ProjectRules`、`agent/SystemPrompts` |
 | 21 | 浏览器工具（无头 Chrome + CDP open/eval/click/type/screenshot/close，截图回传） | `browser/`、`tool/builtin/BrowserTool` |
+| 22 | 会话级工作树隔离（`isolation:"worktree"`、root() 贯通、合并/丢弃、重启重挂、工作区 git-init） | `subagent/WorktreeManager`、`agent/AgentSession`、`web/ApiController` |
 
 ### 不变量（改代码前先读）
 
@@ -111,7 +113,7 @@ open http://127.0.0.1:8104
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/sessions` | 建会话，可传 `workspace` / `mode` / `model` |
+| POST | `/sessions` | 建会话，可传 `workspace` / `mode` / `model` / `isolation:"worktree"` |
 | GET | `/sessions` | 在跑的 + 已落盘的会话清单 |
 | GET / POST | `/sessions/{id}/meta` | 会话标记：置顶、分组、未读 |
 | GET | `/sessions/{id}` | 只读快照：状态 / 全口径预算 / 成本 / 活跃时长 / 可见工具 / `queued_messages` |
@@ -127,6 +129,11 @@ open http://127.0.0.1:8104
 | POST | `/sessions/{id}/reload` | 以原 ID 就地加载暂停/归档会话并继续 |
 | POST | `/sessions/{id}/resume` | 复制恢复为新会话，重建累计额度 |
 | GET | `/sessions/{id}/tasks` | 当前会话后台任务与团队监控 |
+| GET | `/sessions/{id}/worktree` | 隔离会话的工作树信息：分支 / 脏 / 未合并提交数 / 路径 / base |
+| POST | `/sessions/{id}/worktree/merge` | 合并回主工作区（敏感文件整单拒绝、冲突自动 abort 并回清单） |
+| POST | `/sessions/{id}/worktree/discard` | 丢弃工作树（不干净时需 `{force:true}`） |
+| GET | `/workspace/status?workspace=` | 工作区是否 git 仓库根 / 是否干净 / 当前分支 / 工作树数 |
+| POST | `/workspace/git-init` | 为工作区生成 `.gitignore` 并打空基线提交（位于外层仓库内则拒绝） |
 | GET / POST | `/sessions/{id}/approvals[/{requestId}]` | 查挂起审批 / 裁决（`decision`、`scope=once\|session\|always`） |
 | POST | `/sessions/{id}/title` | 修改会话标题 |
 | GET / POST | `/sessions/{id}/settings` | 会话级轮次、审批、金额与权限设置 |
@@ -173,7 +180,7 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 
 - 主实例验终端 / 工具 / 权限 / 技能 / 命令 / Hook / 记忆 / SubAgent / Worktree / Teams / 文件浏览 / 归档与监控 / 联网工具。
 - 另起隔离实例构造窗口、审批超时、轮次、活跃时长、金额闸与压缩分支；自带 stdio 和 Streamable HTTP 两个本地 MCP 测试服务器（纯标准库、免 Key、不出网）。
-- **所有验收 home 与 workspace 均固定在 `target/verify-*`，不读写用户 `~/.codeagent` 或产品 `workspace/`。**
+- **所有验收 home 与 workspace 均固定在 `target/verify-*`，不读写用户 `~/.codeagent` 或产品 `workspace/`**（会话隔离批次的 E2E 例外用 `/tmp/codeagent-verify-iso`：`target/` 位于本仓库内，会被 `git-init` 的「外层仓库」保护正确拒绝）。
 - 需要审批的分支走真实裁决接口，不靠干等超时。
 
 最近一次核心实测（2026-12-01）：**104 项，PASS 101 / FAIL 0 / SKIP 3**。SubAgent 验收已覆盖「无独立用户会话/轨迹、父会话实时进展、监控任务归集、审批与取消传播」；另用真实 Chrome 在 1440px 与 480px 视口验证 Qoder 式执行时间线、分组折叠、步骤展开/收起、侧栏隐藏与无横向溢出。SKIP 必须写明原因且不计入通过，目前 3 项分别涉及本机无法安全构造磁盘将满、`team_terminated` 会话级 `stop_reason`、以及需要真实模型语义的记忆纠正。
@@ -181,6 +188,8 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 变更闭环/计划/待办/规则/浏览器工具批次另作独立复验：**CheckpointServiceTest 3、GitServiceTest 4、ProjectRulesTest 3 共 10 项单测全绿**；`target/ui_changes_verify.py` 用隔离 Chrome 验 **35/35**，覆盖变更面板仅文件列表与全量/仅差异对比、勾选提交、无轮次步骤与回退按钮、计划卡确认、结果栏步骤进度（`步骤 1/3`、清空隐藏）、本轮概览步骤清单、新一轮不显示上一轮步骤、窄屏不溢出、规则注入与截图回传渲染；`target/ui_changes_running.py` 另验 **8/8**，覆盖执行中窗口状态、文件行实时出现、差异双栏与结果栏步骤进度实时更新。其中「压缩开关/增量摘要合并」一项因新增浏览器工具 schema 抬高了固定 token 开销，已单独新增 `CFG` 验收实例（端口 8112、窗口 12000、关闭时间闸），仍真实断言压缩摘要的增量合并标志，以免大schema下 6000 窗口的边界抖动误判。
 
 真实 Chrome 追加复验覆盖：桌面与 390px 待发送队列（含编辑/保存/取消、已入队消息一键插队）、步骤折叠与键盘交互、文件独立对比与净增删、底部结果栏与本轮概览（步骤进度 + 聚合文件）、任务监控「查看」、多格式文件预览、小窗/展开窗滚动、480px 窄屏无横向溢出、减少动态效果与流式无闪烁光标。2026-11-30 新增面板交互验收：1440px、900px、390px 三档各 16 项断言通过，覆盖目录树全部展开/全部收起、失败目录重试、区域开合、深层文件祖先展开与高亮、收起目录后的预览扩容、ARIA 宽度状态，以及文件/监控面板真实鼠标拖拽；展开预览默认屏幕三分之一宽（最小 280px），可继续拖宽至剩余空间上限；390px 下调宽条隐藏且布局不溢出。
+
+会话级工作树隔离批次（F22）单测 **61/61 全绿**（含 `SessionWorktreeTest` 8 项：非仓库/脏工作区拒绝、隔离+合并、`.env` 拦截、冲突 abort、丢弃需 force、干净归档即清理/脏归档保留、`git-init` 后可用）；隔离实例 API E2E 实测：工作树写入对主工作区不可见、合并生成提交后主工作区干净、`.env` 返回 `{"ok":false,"sensitive":[".env"]}`、无 force 丢弃返回 `dirty:true` 且 force 后目录移除、DELETE 后 reload 恢复 `isolated:true` 与原分支；真实 Chrome 复验隔离建会话、工作树菜单贴右展开、480px 视口无横向溢出（`bodyWidth=480`）、控制台 0 错误，截图覆盖桌面菜单态与 480px 窄屏态。
 
 ---
 

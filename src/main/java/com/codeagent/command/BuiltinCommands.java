@@ -428,6 +428,11 @@ public class BuiltinCommands {
         sb.append("轮次 ").append(m.get("rounds")).append('\n');
         sb.append("实测累加：输入 ").append(s.promptTokens).append(" / 输出 ").append(s.completionTokens)
                 .append("（来源：").append(m.get("usage_basis")).append("）\n");
+        if (s.promptTokens > 0) {
+            sb.append("缓存命中 ").append(String.format("%.1f%%", 100.0 * s.cacheHitTokens / s.promptTokens))
+                    .append("（命中 ").append(s.cacheHitTokens).append(" / 输入 ").append(s.promptTokens)
+                    .append("，命中部分按缓存价计费）\n");
+        }
         sb.append("当前估算占用 ").append(b.total()).append(" tokens（").append(m.get("window_percent"))
                 .append("，").append(b.basis()).append("）——估算与实测并列，不混为一谈\n");
         sb.append("金额：").append(l.price() == null ? "未配置单价，无法折算（不是 0）"

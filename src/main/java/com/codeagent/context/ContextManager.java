@@ -41,6 +41,7 @@ public class ContextManager {
             "这是上一轮摘要，请与新淘汰内容合并为一份更新摘要，保留旧摘要中仍有效的决策/路径/待办，不得逐次丢失";
 
     static final String ARG_STUB = "[已省略：写入正文不在上下文，需要时 ReadFile 重读]";
+    static final String BASH_TRUNC_MARK = "[中间省略 ";
 
     private final AppProps props;
     private final SettingsStore settings;
@@ -216,10 +217,17 @@ public class ContextManager {
             s.history.subList(0, cut).clear();
             s.history.add(0, ChatMessage.user("[早前会话摘要] " + summary));
         }
+        // 摘要后旧正文全部不在历史里：读状态随之失效，后续重读必须返回全文
+        s.readState.clear();
         BudgetBreakdown after = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
         bus.markMerged(s.id, mergedPrevious);
         return new CompressResult(after.ratio() >= props.getCompactRejectRatio(), true, "summary",
                 before, after.total(), summary, warnings);
+    }
+
+    /** 待办尾注入去抖：首轮、摘要压缩后、内容变化时才注入，避免每轮重复发送同一段。 */
+    public static boolean shouldInjectTodos(boolean firstRound, boolean summarized, boolean changedSinceLast) {
+        return firstRound || summarized || changedSinceLast;
     }
 
     /** 待办以宿主尾消息注入：只进本轮请求、不进历史，系统提示前缀保持稳定以便命中缓存。 */
@@ -250,20 +258,21 @@ public class ContextManager {
                 if (List.of("ReadFile", "Glob", "Grep").contains(toolName)) {
                     m.content = "[已读取 " + firstLine(text) + "，内容省略，需要时重读]";
                     changed = true;
+                    if ("ReadFile".equals(toolName)) {
+                        // 正文已被占位替代，读状态同步失效，否则重读会被误判为「未变更」
+                        ToolCall tc = toolCallAt(s, i);
+                        if (tc != null && tc.arguments != null && tc.arguments.get("path") instanceof String p) {
+                            s.readState.remove(p);
+                        }
+                    }
                 } else if ("Bash".equals(toolName)) {
                     boolean failed = text.contains("exit_code=") && !text.contains("exit_code=0");
-                    if (!failed && text.length() > 1200) {
-                        String[] lines = text.split("\n");
-                        StringBuilder sb = new StringBuilder();
-                        for (int j = 0; j < Math.min(20, lines.length); j++) {
-                            sb.append(lines[j]).append('\n');
+                    if (!failed && text.length() > 1200 && !text.contains(BASH_TRUNC_MARK)) {
+                        String truncated = truncateBashOutput(text);
+                        if (!truncated.equals(m.content)) {
+                            m.content = truncated;
+                            changed = true;
                         }
-                        sb.append("[中间省略 ").append(Math.max(0, lines.length - 40)).append(" 行]\n");
-                        for (int j = Math.max(20, lines.length - 20); j < lines.length; j++) {
-                            sb.append(lines[j]).append('\n');
-                        }
-                        m.content = sb.toString();
-                        changed = true;
                     }
                 } else if (List.of("WriteFile", "EditFile").contains(toolName) && text.length() > 300) {
                     m.content = firstLine(text);
@@ -292,17 +301,41 @@ public class ContextManager {
         return changed;
     }
 
+    /** 首尾各留 20 行；结果视为不动点，已含标记的输出不再重截（避免每轮都报「有变更」）。 */
+    static String truncateBashOutput(String text) {
+        if (text.contains(BASH_TRUNC_MARK)) {
+            return text;
+        }
+        String[] lines = text.split("\n");
+        StringBuilder sb = new StringBuilder();
+        for (int j = 0; j < Math.min(20, lines.length); j++) {
+            sb.append(lines[j]).append('\n');
+        }
+        sb.append(BASH_TRUNC_MARK).append(Math.max(0, lines.length - 40)).append(" 行]\n");
+        for (int j = Math.max(20, lines.length - 20); j < lines.length; j++) {
+            sb.append(lines[j]).append('\n');
+        }
+        return sb.toString();
+    }
+
     private String toolNameFor(AgentSession s, int toolIndex) {
+        ToolCall tc = toolCallAt(s, toolIndex);
+        return tc == null ? "" : tc.name;
+    }
+
+    private ToolCall toolCallAt(AgentSession s, int toolIndex) {
         ChatMessage tm = s.history.get(toolIndex);
         for (int i = toolIndex - 1; i >= 0; i--) {
             ChatMessage m = s.history.get(i);
             if (m.hasToolCalls()) {
-                return m.toolCalls.stream()
-                        .filter(tc -> tc.id.equals(tm.toolUseId))
-                        .map(tc -> tc.name).findFirst().orElse("");
+                for (ToolCall tc : m.toolCalls) {
+                    if (tc.id.equals(tm.toolUseId)) {
+                        return tc;
+                    }
+                }
             }
         }
-        return "";
+        return null;
     }
 
     private String firstLine(String s) {

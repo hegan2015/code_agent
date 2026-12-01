@@ -148,7 +148,8 @@ class SubAgentRunnerTest {
             props.setMaxSubagents(2);
             store = new SessionStore(props);
             HookBus hooks = new HookBus(List.of(), new SettingsStore(props));
-            sessions = new SessionManager(props, loopProvider, store, bus, hooks, new SettingsStore(props), models);
+            sessions = new SessionManager(props, loopProvider, store, bus, hooks, new SettingsStore(props), models,
+                    new WorktreeManager(props, new com.codeagent.context.ResourceGuard(props)));
             CostAccountant cost = new CostAccountant(new PricingTable(props));
             runner = new SubAgentRunner(props, loopProvider, sessions, bus, cost, models, provider(mock(ToolRegistry.class)),
                     types, worktrees, hooks);

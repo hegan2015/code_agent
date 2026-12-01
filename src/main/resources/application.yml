@@ -20,7 +20,7 @@ spring:
 
 codeagent:
   home: ${user.home}/.codeagent
-  workspace: ${user.dir}/workspace
+  workspace: ${user.home}/codeagent-workspace
   model: deepseek-flash
   max-rounds: 500
   context-window: 128000

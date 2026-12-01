@@ -52,12 +52,13 @@ public class AgentLoop {
     private final MemoryService memory;
     private final com.codeagent.llm.ModelCatalog models;
     private final SessionEventBus bus;
+    private final WorkspaceWriteGate writeGate;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
 
     public AgentLoop(AppProps props, ToolRegistry registry, ToolExecutor executor, ContextManager context,
                      CostAccountant cost, ResourceGuard guard, SessionStore store, HookBus hooks,
                      SkillsLoader skills, MemoryService memory, com.codeagent.llm.ModelCatalog models,
-                     SessionEventBus bus) {
+                     SessionEventBus bus, WorkspaceWriteGate writeGate) {
         this.props = props;
         this.registry = registry;
         this.executor = executor;
@@ -70,6 +71,7 @@ public class AgentLoop {
         this.memory = memory;
         this.models = models;
         this.bus = bus;
+        this.writeGate = writeGate;
     }
 
     public record Turn(StopReason reason, String finalText, int rounds) {
@@ -77,7 +79,7 @@ public class AgentLoop {
 
     /** 只读快照：与循环内同一口径，避免传输层自算预算导致两套数字。 */
     public Map<String, Object> snapshot(AgentSession s) {
-        ToolContext ctx = new ToolContext(s, s.workspace, s.additionalDirectories);
+        ToolContext ctx = new ToolContext(s, s.root(), s.additionalDirectories);
         String skillMeta = skillMeta(s);
         String mem = memory.inject(s);
         String system = SystemPrompts.main(s, ctx, skillMeta, mem);
@@ -86,9 +88,15 @@ public class AgentLoop {
         m.put("session_id", s.id);
         m.put("title", s.title);
         m.put("state", s.state.name());
+        m.put("waiting_workspace_lock", s.waitingWorkspaceLock);
         m.put("mode", s.mode.name());
         m.put("model", s.modelName);
         m.put("workspace", s.workspace.toString());
+        if (s.worktreePath != null) {
+            m.put("root", s.worktreePath.toString());
+            m.put("isolated", true);
+            m.put("worktree_branch", s.worktreeBranch);
+        }
         m.put("rounds", s.rounds.get());
         m.put("last_turn_rounds", s.lastTurnRounds);
         m.put("last_max_rounds", s.lastMaxRounds);
@@ -118,7 +126,7 @@ public class AgentLoop {
 
     public Turn run(AgentSession s, String userText) {
         AgentEventListener out = bus.listener(s.id);
-        ToolContext ctx = new ToolContext(s, s.workspace, s.additionalDirectories);
+        ToolContext ctx = new ToolContext(s, s.root(), s.additionalDirectories);
         long startPrompt = s.promptTokens;
         long startCompletion = s.completionTokens;
         long startHit = s.cacheHitTokens;
@@ -131,17 +139,27 @@ public class AgentLoop {
         boolean roundWarned = false;
         StopReason reason = StopReason.completed;
         String finalText = "";
-        s.toolsWithdrawn = false;
-        s.consecutiveFailures = 0;
         s.interruptRequested.set(false);
-        s.enterRunning();
-        bus.emit(s.id, "phase", Map.of("state", SessionState.RUNNING.name()));
-
-        ChatMessage user = ChatMessage.user(userText);
-        s.history.add(user);
-        store.recordMessage(s, user, "u_" + shortId());
+        boolean gateHeld = false;
 
         try {
+            // 同工作区可写轮次跨会话串行：等待期间不计活跃时长，中断/取消可退出
+            if (WorkspaceWriteGate.needsGate(s)) {
+                gateHeld = writeGate.acquire(s, bus);
+                if (!gateHeld) {
+                    reason = s.cancelled.get() ? StopReason.cancelled : StopReason.interrupted;
+                    return new Turn(reason, "", 0);
+                }
+            }
+            s.toolsWithdrawn = false;
+            s.consecutiveFailures = 0;
+            s.enterRunning();
+            bus.emit(s.id, "phase", Map.of("state", SessionState.RUNNING.name()));
+
+            ChatMessage user = ChatMessage.user(userText);
+            s.history.add(user);
+            store.recordMessage(s, user, "u_" + shortId());
+
             while (true) {
                 if (s.cancelled.get()) {
                     reason = StopReason.cancelled;
@@ -172,7 +190,7 @@ public class AgentLoop {
                 List<Map<String, Object>> schemas = s.toolsWithdrawn ? List.of() : registry.schemas(ctx);
 
                 ContextManager.CompressResult cr = context.compressIfNeeded(s, ctx, model, system, schemas, skillMeta, mem);
-                if (cr.changed() || !cr.warnings().isEmpty()) {
+                if (shouldAnnounceCompaction(cr)) {
                     Map<String, Object> cp = new LinkedHashMap<>();
                     cp.put("kind", cr.kind());
                     cp.put("before_tokens", cr.before());
@@ -207,10 +225,18 @@ public class AgentLoop {
                     synchronized (s.history) {
                         wire.addAll(s.history);
                     }
-                    // 待办只进本轮报文，不入 history：系统提示前缀不随待办变化，保 prompt cache
+                    // 待办只进本轮报文，不入 history；未变化时不重复注入，减少每轮未命中段
                     String hostTail = ContextManager.hostTodos(s);
-                    if (!hostTail.isEmpty()) {
-                        wire.add(ChatMessage.user(hostTail));
+                    if (hostTail.isEmpty()) {
+                        s.extra.remove("todo_tail_hash");
+                    } else {
+                        int todoHash = hostTail.hashCode();
+                        boolean todoChanged = !Integer.valueOf(todoHash).equals(s.extra.get("todo_tail_hash"));
+                        if (ContextManager.shouldInjectTodos(turnRounds == 1,
+                                "summary".equals(cr.kind()), todoChanged)) {
+                            wire.add(ChatMessage.user(hostTail));
+                            s.extra.put("todo_tail_hash", todoHash);
+                        }
                     }
                     resp = model.call(wire, schemas, new AgentEventListenerSink(out, messageId));
                 } catch (ModelException e) {
@@ -298,6 +324,9 @@ public class AgentLoop {
             error(out, ErrorCode.E_TOOL_EXEC, "循环内部异常：" + e);
             reason = StopReason.error;
         } finally {
+            if (gateHeld) {
+                writeGate.release(s);
+            }
             s.lastTurnRounds = turnRounds;
             s.lastMaxRounds = maxRounds;
             s.lastStopReason = reason.name();
@@ -470,6 +499,17 @@ public class AgentLoop {
         m.put("percent", b.percent());
         m.put("basis", b.basis());
         return m;
+    }
+
+    /** 有实际节省、产生摘要或带告警才发压缩卡；零节省的淘汰不进时间线，避免每轮刷屏。 */
+    static boolean shouldAnnounceCompaction(ContextManager.CompressResult cr) {
+        if (!cr.warnings().isEmpty()) {
+            return true;
+        }
+        if (!cr.changed()) {
+            return false;
+        }
+        return cr.summary() != null || cr.after() < cr.before();
     }
 
     private String pct(int tokens, ChatModel model) {

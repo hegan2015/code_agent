@@ -354,6 +354,7 @@ public class SessionStore {
     public record Restored(List<ChatMessage> history, long promptTokens, long completionTokens,
                            long cacheHit, long cacheMiss, double cost, long activeMs, int rounds,
                            List<String> loadedSkills, String mode, String model, String workspace,
+                           String worktreePath, String worktreeBranch, String worktreeRepo, String worktreeBase,
                            List<String> warnings, boolean incomplete) {
     }
 
@@ -427,6 +428,10 @@ public class SessionStore {
         String mode = null;
         String model = null;
         String workspace = null;
+        String worktreePath = null;
+        String worktreeBranch = null;
+        String worktreeRepo = null;
+        String worktreeBase = null;
         List<String> skills = new ArrayList<>();
         for (int i = 0; i < records.size(); i++) {
             Map<String, Object> r = records.get(i);
@@ -436,6 +441,10 @@ public class SessionStore {
                     mode = r.get("mode") instanceof String s ? s : mode;
                     model = r.get("model") instanceof String s ? s : model;
                     workspace = r.get("workspace") instanceof String s ? s : workspace;
+                    worktreePath = r.get("worktree_path") instanceof String s ? s : worktreePath;
+                    worktreeBranch = r.get("worktree_branch") instanceof String s ? s : worktreeBranch;
+                    worktreeRepo = r.get("worktree_repo") instanceof String s ? s : worktreeRepo;
+                    worktreeBase = r.get("worktree_base") instanceof String s ? s : worktreeBase;
                 }
                 case "result" -> {
                     prompt += longVal(r.get("prompt_tokens"));
@@ -496,7 +505,7 @@ public class SessionStore {
         }
         seqs.put(sessionId, new AtomicLong(expected - 1));
         return new Restored(history, prompt, completion, hit, miss, cost, active, rounds, skills, mode, model, workspace,
-                warnings, incomplete);
+                worktreePath, worktreeBranch, worktreeRepo, worktreeBase, warnings, incomplete);
     }
 
     /** 孤立 tool_use_id 补合成结果。内容刻意不猜成败。 */

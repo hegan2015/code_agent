@@ -62,6 +62,69 @@ class ContextTokenSavingTest {
     }
 
     @Test
+    void bashTruncationReachesFixedPoint() {
+        String long1 = "line-".repeat(40) + "\n";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 60; i++) {
+            sb.append(i).append("-").append(long1);
+        }
+        String once = ContextManager.truncateBashOutput(sb.toString());
+        assertTrue(once.contains("[中间省略 "));
+        assertTrue(once.length() < sb.length());
+        assertEquals(once, ContextManager.truncateBashOutput(once), "重复淘汰必须幂等，否则每轮都发压缩卡");
+    }
+
+    @Test
+    void repeatedEvictOnSameHistoryReportsNoChange() throws Exception {
+        Path ws = temp.resolve("ws2");
+        AgentSession s = new AgentSession("s2", ws, "local-stub");
+        ChatMessage call = ChatMessage.assistant("");
+        call.toolCalls.add(new ToolCall("tu_9", "Bash", new LinkedHashMap<>(Map.of("command", "ls"))));
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < 60; i++) {
+            out.append(i).append('-').append("x".repeat(200)).append('\n');
+        }
+        s.history.add(call);
+        s.history.add(ChatMessage.tool("tu_9", out.toString()));
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ev.setAccessible(true);
+        assertEquals(Boolean.TRUE, ev.invoke(cm, s), "首次淘汰应截断长 Bash 输出");
+        assertEquals(Boolean.FALSE, ev.invoke(cm, s), "同一历史再次淘汰必须无变更，否则每轮都发「节省 0」压缩卡");
+    }
+
+    @Test
+    void evictingReadFileResultInvalidatesReadState() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws3"));
+        Files.writeString(ws.resolve("a.txt"), "l1\nl2\n");
+        AgentSession s = new AgentSession("s3", ws, "local-stub");
+        s.readState.put("a.txt", new AgentSession.ReadState(1L, "h", true));
+        ChatMessage call = ChatMessage.assistant("");
+        call.toolCalls.add(new ToolCall("tu_r", "ReadFile", new LinkedHashMap<>(Map.of("path", "a.txt"))));
+        s.history.add(call);
+        s.history.add(ChatMessage.tool("tu_r", "1\tl1\n2\tl2\n"));
+        for (int i = 0; i < 8; i++) {
+            s.history.add(ChatMessage.user("filler " + i));
+        }
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ev.setAccessible(true);
+        assertEquals(Boolean.TRUE, ev.invoke(cm, s));
+        assertFalse(s.readState.containsKey("a.txt"),
+                "正文被占位后读状态必须失效，否则重读会被误判「未变更」拿不到内容");
+    }
+
+    @Test
+    void todoTailInjectedOnlyWhenNeeded() {
+        assertTrue(ContextManager.shouldInjectTodos(true, false, false), "本轮首轮必须注入");
+        assertFalse(ContextManager.shouldInjectTodos(false, false, false), "内容未变且非首轮不重复注入");
+        assertTrue(ContextManager.shouldInjectTodos(false, false, true), "内容变化必须注入");
+        assertTrue(ContextManager.shouldInjectTodos(false, true, false), "摘要压缩丢失历史后必须重注入");
+    }
+
+    @Test
     void todosGoToHostTailNotSystemPrompt() throws Exception {
         Path ws = Files.createDirectories(temp.resolve("ws"));
         Files.createDirectories(ws.resolve(".codeagent"));

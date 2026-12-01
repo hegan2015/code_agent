@@ -47,7 +47,8 @@ class SubAgentApprovalTest {
         ModelCatalog models = mock(ModelCatalog.class);
         SessionStore store = new SessionStore(props);
         AgentLoop loop = mock(AgentLoop.class);
-        SessionManager sessions = new SessionManager(props, provider(loop), store, bus, hooks, settings, models);
+        SessionManager sessions = new SessionManager(props, provider(loop), store, bus, hooks, settings, models,
+                new com.codeagent.subagent.WorktreeManager(props, new com.codeagent.context.ResourceGuard(props)));
         AgentSession owner = sessions.create(temp.toString(), "ASK", "local-stub");
         AgentSession child = new AgentSession("task_test", temp, "local-stub");
         child.ownerSession = owner;
@@ -115,7 +116,8 @@ class SubAgentApprovalTest {
         props.setApprovalTimeoutMs(5000);
         return new SessionManager(props, provider(mock(AgentLoop.class)), new SessionStore(props),
                 new SessionEventBus(), new HookBus(List.of(), new SettingsStore(props)),
-                new SettingsStore(props), mock(ModelCatalog.class));
+                new SettingsStore(props), mock(ModelCatalog.class),
+                new com.codeagent.subagent.WorktreeManager(props, new com.codeagent.context.ResourceGuard(props)));
     }
 
     private static AgentSession.ApprovalRequest pending(AgentSession owner, AgentSession requester,

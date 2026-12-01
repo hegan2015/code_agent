@@ -101,9 +101,9 @@ public class HookBus {
             Map<String, Object> stdin = new java.util.LinkedHashMap<>(payload);
             stdin.put("event", event.externalName());
             stdin.put("session_id", session.id);
-            stdin.put("workspace", session.workspace.toString());
+            stdin.put("workspace", session.root().toString());
             ProcessBuilder pb = new ProcessBuilder("sh", "-c", expandHome(command));
-            pb.directory(session.workspace.toFile());
+            pb.directory(session.root().toFile());
             proc = pb.start();
             try (OutputStream os = proc.getOutputStream()) {
                 os.write((Json.write(stdin) + "\n").getBytes(StandardCharsets.UTF_8));

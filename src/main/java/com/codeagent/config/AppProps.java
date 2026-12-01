@@ -6,7 +6,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 public class AppProps {
 
     private String home = System.getProperty("user.home") + "/.codeagent";
-    private String workspace = System.getProperty("user.dir") + "/workspace";
+    private String workspace = System.getProperty("user.home") + "/codeagent-workspace";
     private String model = "local-stub";
     private int maxRounds = 500;
     private int contextWindow = 128000;

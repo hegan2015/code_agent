@@ -214,8 +214,13 @@
       <button id="btnGear" class="pick-btn" title="设置">⚙ 设置<span class="chev">▾</span></button>
       <div id="gearMenu" class="gear-menu hidden"></div>
     </div>
+    <div class="picker">
+      <button id="wtBtn" class="pick-btn hidden" title="隔离工作树">🌿 工作树<span class="chev">▾</span></button>
+      <div id="wtMenu" class="pick-menu hidden"></div>
+    </div>
     <span id="queueHint" class="queue-hint"></span>
     <span class="right">运行中输入默认排队；勾选「插话」在轮次边界抢占</span>
+    <label class="steer" title="新会话使用独立 git 工作树；要求工作区是干净的 git 仓库"><input type="checkbox" id="iso">隔离</label>
     <label class="steer"><input type="checkbox" id="steer">插话</label>
   </div>
 </footer>

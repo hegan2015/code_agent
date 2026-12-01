@@ -63,12 +63,13 @@ public class ApiController {
     private final SettingsStore settings;
     private final com.codeagent.checkpoint.CheckpointService checkpoints;
     private final com.codeagent.git.GitService git;
+    private final com.codeagent.subagent.WorktreeManager worktrees;
 
     public ApiController(SessionManager sessions, AgentLoop loop, SseHub hub, SessionEventBus bus,
                          CommandRegistry commands, SessionStore store, SkillsLoader skills, McpManager mcp,
                          ModelCatalog models, TeamRunner teams, AppProps props, FileIndex fileIndex,
                          SettingsStore settings, com.codeagent.checkpoint.CheckpointService checkpoints,
-                         com.codeagent.git.GitService git) {
+                         com.codeagent.git.GitService git, com.codeagent.subagent.WorktreeManager worktrees) {
         this.sessions = sessions;
         this.loop = loop;
         this.hub = hub;
@@ -84,12 +85,14 @@ public class ApiController {
         this.settings = settings;
         this.checkpoints = checkpoints;
         this.git = git;
+        this.worktrees = worktrees;
     }
 
     @PostMapping("/sessions")
     public Map<String, Object> create(@RequestBody(required = false) Map<String, Object> body) {
         Map<String, Object> b = body == null ? Map.of() : body;
-        AgentSession s = sessions.create(str(b.get("workspace")), str(b.get("mode")), str(b.get("model")));
+        AgentSession s = sessions.create(str(b.get("workspace")), str(b.get("mode")), str(b.get("model")),
+                str(b.get("isolation")));
         hub.attach(s.id);
         return loop.snapshot(s);
     }
@@ -109,9 +112,15 @@ public class ApiController {
             m.put("created_at", s.createdAt);
             m.put("parent_id", s.parentId);
             m.put("state", s.state.name());
+            m.put("waiting_workspace_lock", s.waitingWorkspaceLock);
             m.put("mode", s.mode.name());
             m.put("model", s.modelName);
             m.put("workspace", s.workspace.toString());
+            m.put("isolated", s.worktreePath != null);
+            if (s.worktreePath != null) {
+                m.put("root", s.worktreePath.toString());
+                m.put("worktree_branch", s.worktreeBranch);
+            }
             m.put("rounds", s.rounds.get());
             m.put("cost", s.totalCost());
             m.put("depth", s.depth);
@@ -619,7 +628,7 @@ public class ApiController {
                                      @RequestParam(value = "prefix", required = false) String prefix) {
         AgentSession s = sessions.get(id);
         String p = prefix == null ? "" : prefix;
-        Path base = s.workspace;
+        Path base = s.root();
         Path dir = p.contains("/") ? base.resolve(p.substring(0, p.lastIndexOf('/') + 1)).normalize() : base;
         String stem = p.contains("/") ? p.substring(p.lastIndexOf('/') + 1) : p;
         List<String> out = new ArrayList<>();
@@ -649,7 +658,7 @@ public class ApiController {
                                         @RequestParam(value = "refresh", defaultValue = "false") boolean refresh) {
         AgentSession s = sessions.get(id);
         String p = path == null ? "" : path;
-        Path base = s.workspace;
+        Path base = s.root();
         if (refresh) {
             fileIndex.invalidate(base);
         }
@@ -670,7 +679,7 @@ public class ApiController {
         if (q == null || q.isBlank()) {
             return Map.of("q", "", "entries", List.of());
         }
-        return Map.of("q", q, "entries", fileIndex.search(s.workspace, q, 100));
+        return Map.of("q", q, "entries", fileIndex.search(s.root(), q, 100));
     }
 
     /** 文件预览：默认 200KB，可按 cap 提升至 1MB；二进制与越界拒绝。 */
@@ -679,7 +688,7 @@ public class ApiController {
                                            @RequestParam("path") String path,
                                            @RequestParam(name = "cap", defaultValue = "200000") int requestedCap) throws Exception {
         AgentSession s = sessions.get(id);
-        Path base = s.workspace.toRealPath();
+        Path base = s.root().toRealPath();
         Path f = base.resolve(path).normalize();
         if (!f.startsWith(base) || !Files.isRegularFile(f)) {
             throw new IllegalArgumentException("文件不存在或越界：" + path);
@@ -722,7 +731,7 @@ public class ApiController {
     public ResponseEntity<byte[]> fileRaw(@RequestParam("session_id") String id,
                                           @RequestParam("path") String path) throws Exception {
         AgentSession s = sessions.get(id);
-        Path base = s.workspace.toRealPath();
+        Path base = s.root().toRealPath();
         Path f = base.resolve(path).normalize();
         if (!f.startsWith(base) || !Files.isRegularFile(f)) {
             throw new IllegalArgumentException("文件不存在或越界：" + path);
@@ -793,9 +802,68 @@ public class ApiController {
         List<String> files = body.get("files") instanceof List<?> l
                 ? l.stream().map(String::valueOf).toList() : List.of();
         boolean push = Boolean.TRUE.equals(body.get("push")) || "true".equalsIgnoreCase(str(body.get("push")));
-        Map<String, Object> out = git.commit(s.workspace, files, str(body.get("message")), push);
+        Map<String, Object> out = git.commit(s.root(), files, str(body.get("message")), push);
         bus.emit(id, "git_commit", out);
         return out;
+    }
+
+    /** 当前会话的隔离工作树状态；未启用时 enabled=false。 */
+    @GetMapping("/sessions/{id}/worktree")
+    public Map<String, Object> worktreeInfo(@PathVariable String id) {
+        return worktrees.sessionInfo(sessions.get(id));
+    }
+
+    /** 合并隔离工作树到主工作区（需主工作区干净；冲突中止，不留半合并）。 */
+    @PostMapping("/sessions/{id}/worktree/merge")
+    public Map<String, Object> worktreeMerge(@PathVariable String id,
+                                             @RequestBody(required = false) Map<String, Object> body) {
+        AgentSession s = sessions.get(id);
+        Map<String, Object> out = worktrees.mergeSession(s, body == null ? null : str(body.get("message")));
+        bus.emit(id, "worktree", out);
+        return out;
+    }
+
+    /** 丢弃隔离工作树与分支：有改动或未合并提交时必须 force=true。 */
+    @PostMapping("/sessions/{id}/worktree/discard")
+    public Map<String, Object> worktreeDiscard(@PathVariable String id,
+                                               @RequestBody(required = false) Map<String, Object> body) {
+        AgentSession s = sessions.get(id);
+        boolean force = body != null && (Boolean.TRUE.equals(body.get("force"))
+                || "true".equalsIgnoreCase(str(body.get("force"))));
+        Map<String, Object> out = worktrees.discardSession(s, force);
+        bus.emit(id, "worktree", out);
+        return out;
+    }
+
+    /** 工作区可隔离性检查：是否仓库根、基线是否干净。 */
+    @GetMapping("/workspace/status")
+    public Map<String, Object> workspaceStatus(@RequestParam(value = "workspace", required = false) String workspace) {
+        Path ws = Path.of(workspace == null || workspace.isBlank() ? props.getWorkspace() : workspace)
+                .toAbsolutePath().normalize();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("workspace", ws.toString());
+        m.put("exists", Files.isDirectory(ws));
+        if (!Files.isDirectory(ws)) {
+            m.put("is_repo_root", false);
+            return m;
+        }
+        com.codeagent.subagent.WorktreeManager.SessionRepoProbe probe = worktrees.probe(ws);
+        m.put("is_repo_root", probe.repoRoot());
+        m.put("clean", probe.clean());
+        m.put("dirty", probe.dirty());
+        m.put("message", probe.message());
+        return m;
+    }
+
+    /** 为工作区建立 git 基线（写 .gitignore 并提交），之后可启用会话隔离。 */
+    @PostMapping("/workspace/git-init")
+    public Map<String, Object> workspaceGitInit(@RequestBody(required = false) Map<String, Object> body) {
+        Path ws = Path.of(body == null || str(body.get("workspace")) == null || str(body.get("workspace")).isBlank()
+                ? props.getWorkspace() : str(body.get("workspace"))).toAbsolutePath().normalize();
+        if (!Files.isDirectory(ws)) {
+            throw new IllegalArgumentException("工作区不存在：" + ws);
+        }
+        return worktrees.initRepo(ws);
     }
 
     /** 计划确认：PLAN → ASK 由用户显式点击触发，然后立即提交执行指令。 */
