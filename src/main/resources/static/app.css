@@ -769,7 +769,8 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
     padding: 8px 10px; border-radius: var(--r-lg);
   }
   .turn-summary-progress { grid-column: 1; grid-row: 1; }
-  .turn-summary-files { grid-column: 1 / -1; grid-row: 2; }
+  .turn-summary-files { grid-column: 1 / 3; grid-row: 2; }
+  .turn-summary-steps { grid-column: 3; grid-row: 2; justify-self: end; }
   .turn-summary-stats { grid-column: 2; grid-row: 1; justify-self: end; }
   .turn-summary-state { grid-column: 3; grid-row: 1; }
   .turn-summary-popover { width: calc(100vw - 20px); max-height: 46vh; }
@@ -781,7 +782,6 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   .run-timeline-head { flex-wrap: wrap; gap: 6px 8px; }
   .run-timeline-title { order: 1; }
   .run-timeline-meta { order: 2; }
-  .run-timeline-count { order: 3; }
   .run-timeline-head > .badge { margin-left: 0; order: 4; }
   .run-timeline-body { padding: 2px 8px 8px 18px; }
   .run-timeline-body > *::before { left: -14px; }
@@ -799,6 +799,7 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   .run-timeline-spinner::before { animation: none; }
   .turn-summary-spinner::before { animation: none; transition: none !important; }
   .event-progress span { animation: none; width: 100%; opacity: .55; }
+  .step-icon-in_progress svg { animation: none; }
 }
 
 /* ── 按钮变体 ───────────────────────────────────── */
@@ -894,7 +895,6 @@ details.card > summary.head:hover { background: var(--panel2); }
 .tool-card > summary.head::before { flex: none; color: var(--tool-color); }
 .tool-card .name { flex: none; color: var(--fg); }
 .tool-card .argsum { flex: 1; min-width: 0; max-width: none; }
-.tool-card .tool-round { flex: none; color: var(--dim2); font-size: 10px; white-space: nowrap; }
 .tool-card .head > .badge, .tool-card .copyres { flex: none; }
 .tool-card .copyres { margin-left: 0; }
 .tool-card.ok > .head > .badge { color: var(--ok); }
@@ -964,10 +964,9 @@ details.card > summary.head:hover { background: var(--panel2); }
 }
 .run-timeline-title { flex: none; color: var(--fg); font-weight: 600; white-space: nowrap; }
 .run-timeline-meta { flex: none; color: var(--dim2); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.run-timeline-count { flex: none; color: var(--dim2); font-size: 10px; white-space: nowrap; }
 .run-timeline-head > .badge { flex: none; margin-left: auto; color: var(--tl-color); border-color: color-mix(in srgb, var(--tl-color) 45%, var(--line)); }
 .run-timeline-body {
-  position: relative; display: flex; flex-direction: column; gap: 8px;
+  position: relative; display: flex; flex-direction: column; gap: 4px;
   padding: 2px 10px 10px 22px; border-top: 1px solid var(--line);
 }
 .run-timeline-body::before {
@@ -987,6 +986,44 @@ details.card > summary.head:hover { background: var(--panel2); }
 .run-timeline-body > .think::before { border-color: var(--accent2); }
 .run-timeline-body > .event-card.event-permission::before { border-color: var(--ok); }
 
+/* ── 时间线紧凑动作行（Qoder 式：一行一个动作） ─────────── */
+.run-timeline-body > .tool-card,
+.run-timeline-body > .think,
+.run-timeline-body > .agent-step {
+  background: transparent; border: 0; border-radius: 0; box-shadow: none;
+}
+.run-timeline-body > .tool-card,
+.run-timeline-body > .agent-step { padding: 0; }
+.run-timeline-body > .tool-card > summary.head {
+  flex-wrap: nowrap; gap: 8px; padding: 4px 2px;
+  border-radius: var(--r-sm); font-size: 12px;
+}
+.run-timeline-body > .tool-card > summary.head::before { content: none; }
+.run-timeline-body > .tool-card > summary.head:hover { background: var(--panel2); }
+.run-timeline-body > .tool-card .name { color: var(--fg); font-weight: 500; }
+.run-timeline-body > .tool-card .head > .badge {
+  border: 0; padding: 0; font-size: 10px; font-weight: 400; color: var(--dim2);
+}
+.run-timeline-body > .tool-card.fail .head > .badge { color: var(--err); }
+.run-timeline-body > .tool-card .argsum.link {
+  flex: none; max-width: 62%; padding: 0 6px;
+  border: 1px solid var(--line2); border-radius: 6px;
+  color: var(--fg); font-size: 11px; text-decoration: none;
+}
+.run-timeline-body > .tool-card .argsum.link:hover { border-color: var(--accent); color: var(--accent2); }
+.run-timeline-body > .tool-card .cardbody { padding: 2px 2px 8px 14px; }
+.run-timeline-body > .agent-step > .agent-step-head { padding: 4px 2px; border-radius: var(--r-sm); }
+.run-timeline-body > .agent-step > .agent-step-body { padding: 0 0 4px 14px; border-top: 0; }
+.run-timeline-body > .agent-step .change-item { padding: 4px 0; }
+.run-timeline-body > .tool-card.running::before,
+.run-timeline-body > .agent-step[data-status="running"]::before,
+.run-timeline-body > .think[data-status="running"]::before { animation: tlPulse 1.2s ease-in-out infinite; }
+.run-timeline-body > .think[data-status="ok"]::before { background: var(--ok); border-color: var(--ok); }
+@keyframes tlPulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  50% { box-shadow: 0 0 0 4px transparent; }
+}
+
 /* ── 待办面板（常驻，来自 TodoList 工具） ─────────────── */
 .todo-panel {
   flex: none; border-top: 1px solid var(--line); background: var(--panel);
@@ -1000,22 +1037,28 @@ details.card > summary.head:hover { background: var(--panel2); }
 .todo-head:hover { color: var(--dim); filter: none; }
 .todo-progress { color: var(--accent); letter-spacing: 0; font-variant-numeric: tabular-nums; }
 .todo-chev { margin-left: auto; font-size: 10px; }
-.todo-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 92px; overflow: auto; }
+.todo-list { display: flex; flex-direction: column; align-items: stretch; gap: 2px; max-height: 132px; overflow: auto; }
 .todo-item {
-  display: inline-flex; align-items: center; gap: 6px; max-width: 360px;
-  padding: 3px 9px; border: 1px solid var(--line); border-radius: 999px;
-  background: var(--panel2); color: var(--dim); font-size: 11px;
+  display: flex; align-items: center; gap: 8px; width: 100%; max-width: none;
+  padding: 3px 6px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--dim); font-size: 12px;
 }
+.todo-item:hover { background: var(--panel2); }
 .todo-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.todo-mark { flex: none; font-size: 10px; }
+.todo-mark { flex: none; }
 .todo-completed { color: var(--dim2); }
 .todo-completed .todo-text { text-decoration: line-through; }
-.todo-completed .todo-mark { color: var(--ok); }
 .todo-in_progress {
-  color: var(--fg); border-color: color-mix(in srgb, var(--accent) 55%, var(--line2));
+  color: var(--fg);
   background: color-mix(in srgb, var(--accent) 12%, var(--panel2));
 }
-.todo-in_progress .todo-mark { color: var(--accent); }
+.step-icon { flex: none; display: inline-flex; width: 14px; height: 14px; }
+.step-icon svg { display: block; width: 100%; height: 100%; }
+.step-icon-completed { color: var(--ok); }
+.step-icon-in_progress { color: var(--accent); }
+.step-icon-pending { color: var(--dim2); }
+.step-icon-in_progress svg { animation: stepSpin 1s linear infinite; transform-origin: 50% 50%; }
+@keyframes stepSpin { to { transform: rotate(360deg); } }
 
 /* ── 计划确认卡（PLAN 模式） ───────────────────────── */
 .plan-card {
@@ -1062,6 +1105,13 @@ details.card > summary.head:hover { background: var(--panel2); }
 .turn-summary[data-state="ok"] .turn-summary-spinner::before,
 .turn-summary[data-state="fail"] .turn-summary-spinner::before { animation: none; background: var(--summary-color); border-color: var(--summary-color); }
 .turn-summary-files { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); }
+.turn-summary-steps {
+  flex: none; padding: 1px 8px; border: 1px solid var(--line); border-radius: 999px;
+  color: var(--dim2); font-size: 10px; white-space: nowrap; font-variant-numeric: tabular-nums;
+}
+.turn-summary-steps.done {
+  color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--line));
+}
 .turn-summary-stats { display: flex; gap: 8px; flex: none; font-size: 11px; }
 .turn-summary-state {
   flex: none; padding: 1px 7px; border: 1px solid color-mix(in srgb, var(--summary-color) 45%, var(--line));
@@ -1077,6 +1127,19 @@ details.card > summary.head:hover { background: var(--panel2); }
   position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 10px 12px; border-bottom: 1px solid var(--line); background: var(--panel2); font-weight: 600;
 }
+.turn-summary-sec-head {
+  padding: 8px 12px 3px; color: var(--dim2); font-size: 10px; letter-spacing: .6px;
+  text-transform: uppercase; font-weight: 600;
+}
+.turn-summary-step-list {
+  display: flex; flex-direction: column; gap: 3px; padding: 7px 12px 2px; max-height: 172px; overflow: auto;
+}
+.summary-step { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); }
+.summary-step-mark { flex: none; display: inline-flex; width: 14px; height: 14px; }
+.summary-step-completed .summary-step-mark { color: var(--ok); }
+.summary-step-completed .summary-step-text { color: var(--dim2); }
+.summary-step-in_progress .summary-step-mark { color: var(--accent); }
+.summary-step-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-summary-file-list { padding: 4px 12px 8px; }
 .summary-file {
   width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 10px;
@@ -1089,19 +1152,20 @@ details.card > summary.head:hover { background: var(--panel2); }
 .summary-file-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-summary-empty { padding: 16px 0; color: var(--dim2); text-align: center; }
 
-/* ── 思考块 ─────────────────────────────────────── */
-details.think {
-  border: 1px dashed var(--line2); border-radius: var(--r-md);
-  background: color-mix(in srgb, var(--panel) 50%, transparent); padding: 0;
-}
+/* ── 思考块（时间线内紧凑行） ───────────────────── */
+details.think { border: 0; border-radius: 0; background: transparent; padding: 0; }
 details.think > summary {
-  list-style: none; cursor: pointer; padding: 6px 12px;
-  color: var(--dim2); font-size: 11px; letter-spacing: .4px;
+  list-style: none; cursor: pointer; padding: 4px 2px; border-radius: var(--r-sm);
+  color: var(--dim); font-size: 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 details.think > summary::-webkit-details-marker { display: none; }
-details.think > summary::before { content: "✦ "; color: var(--accent); }
+details.think > summary::before { content: "✦ "; color: var(--accent2); }
+details.think[data-status="running"] > summary::before { animation: tlPulse 1.2s ease-in-out infinite; }
+details.think > summary:hover { background: var(--panel2); }
 details.think pre {
-  margin: 0; padding: 0 12px 10px; color: var(--dim);
+  margin: 0; padding: 2px 2px 6px 16px; color: var(--dim);
+  border-left: 2px solid var(--line2);
   white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.55; max-height: 240px; overflow: auto;
 }
 

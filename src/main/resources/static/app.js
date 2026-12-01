@@ -90,14 +90,12 @@ function ensureTimeline() {
   spinner.setAttribute('aria-hidden', 'true');
   const title = el('span', 'run-timeline-title', '正在执行中');
   const meta = el('span', 'run-timeline-meta', ' · 0秒');
-  const count = el('span', 'run-timeline-count', '0 步');
   const badge = el('span', 'badge', '运行中');
-  head.append(spinner, title, meta, count, badge);
+  head.append(spinner, title, meta, badge);
   const body = el('div', 'run-timeline-body');
   t.append(head, body);
   t._title = title;
   t._meta = meta;
-  t._count = count;
   t._badge = badge;
   t._body = body;
   t._start = Date.now();
@@ -113,13 +111,12 @@ function timelineSeconds(t) {
   return Math.max(0, Math.floor((Date.now() - t._start) / 1000));
 }
 function refreshTimelineCount() {
-  if (S.timeline) S.timeline._count.textContent = S.timeline._body.childElementCount + ' 步';
+  /* 头部不再展示动作计数，保留空实现供既有调用点使用 */
 }
 function timelineAppend(node) {
   const t = ensureTimeline();
   t.open = true;
   t._body.appendChild(node);
-  refreshTimelineCount();
   scrollStick();
   return node;
 }
@@ -135,9 +132,17 @@ function finishTimeline(status = 'ok') {
   stopTimeline();
   updateTurnSummary();
 }
+function thinkSnippet(text) {
+  const flat = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!flat) return '';
+  return flat.length > 72 ? flat.slice(0, 72) + '…' : flat;
+}
 function closeThinking() {
   if (!S.think) return;
-  S.think.el.open = false;
+  const t = S.think;
+  t.el.dataset.status = 'ok';
+  t.el.open = false;
+  t.sum.textContent = '已思考' + (t.snippet ? ' · ' + t.snippet : '');
   S.think = null;
 }
 function endTimelineForNarration() {
@@ -230,7 +235,7 @@ function ensureAgentStep(round) {
   step.open = true;
   step._round = number;
   const head = el('summary', 'agent-step-head');
-  head.appendChild(el('span', 'agent-step-title', '步骤 ' + number));
+  head.appendChild(el('span', 'agent-step-title', '轮次 ' + number));
   const labelEl = el('span', 'agent-step-label', '文件变更');
   head.appendChild(labelEl);
   const stats = el('span', 'agent-step-stats hidden');
@@ -262,6 +267,26 @@ function currentFileStats() {
   const items = S.stepList.flatMap((step) => [...step._list.querySelectorAll('.change-item')]);
   return summarizeFileChanges(items);
 }
+function renderTurnSummarySteps(todos) {
+  const list = $('turnSummaryStepsList');
+  list.textContent = '';
+  if (!todos.length) {
+    list.classList.add('hidden');
+    return;
+  }
+  todos.forEach((t) => {
+    if (!t) return;
+    const status = t.status === 'completed' ? 'completed' : t.status === 'in_progress' ? 'in_progress' : 'pending';
+    const rowEl = el('div', 'summary-step summary-step-' + status);
+    const icon = stepIcon(status);
+    icon.classList.add('summary-step-mark');
+    rowEl.appendChild(icon);
+    rowEl.appendChild(el('span', 'summary-step-text', String(t.content || '')));
+    if (t.activeForm) rowEl.title = String(t.activeForm);
+    list.appendChild(rowEl);
+  });
+  list.classList.remove('hidden');
+}
 function renderTurnSummaryFiles(files) {
   const list = $('turnSummaryFilesList');
   list.textContent = '';
@@ -292,16 +317,29 @@ function updateTurnSummary() {
   const current = S.turnFinished ? S.turnTotal : Math.max(1, S.activeRound || 1);
   summary.classList.remove('hidden');
   summary.dataset.state = state;
-  $('turnSummaryStep').textContent = S.turnFinished ? '步骤 ' + current + '/' + S.turnTotal : '步骤 ' + current;
+  $('turnSummaryStep').textContent = S.turnFinished ? '轮次 ' + current + '/' + S.turnTotal : '轮次 ' + current;
   $('turnSummaryFiles').textContent = stats.count ? stats.count + ' 个文件已修改'
     : S.turnFinished ? '本轮无文件变更' : stats.failed ? '文件修改失败' : '暂无文件变更';
   $('turnSummaryAdd').textContent = '+' + stats.added;
   $('turnSummaryDel').textContent = '−' + stats.removed;
   $('turnSummaryStats').classList.toggle('hidden', stats.count === 0);
   $('turnSummaryState').textContent = failures ? failures + ' 失败' : S.turnFinished ? '已完成' : '运行中';
+  const todos = Array.isArray(S.todos) ? S.todos : [];
+  const stepsEl = $('turnSummarySteps');
+  const done = todos.filter((t) => t && t.status === 'completed').length;
+  if (todos.length) {
+    stepsEl.textContent = '步骤 ' + done + '/' + todos.length;
+    stepsEl.classList.toggle('done', done === todos.length);
+    stepsEl.classList.remove('hidden');
+  } else {
+    stepsEl.classList.add('hidden');
+  }
+  renderTurnSummarySteps(todos);
+  $('turnSummaryFileHead').classList.toggle('hidden', !todos.length);
+  $('turnSummaryFileHead').textContent = '变更文件' + (stats.count ? ' · ' + stats.count : '');
   renderTurnSummaryFiles(stats.files);
   const steps = [...document.querySelectorAll('#stream .run-timeline'), ...S.stepList, ...S.turnTools];
-  $('turnStepsToggle').textContent = steps.length && steps.every((step) => step.open) ? '收起全部步骤' : '展开全部步骤';
+  $('turnStepsToggle').textContent = steps.length && steps.every((step) => step.open) ? '收起全部明细' : '展开全部明细';
 }
 function closeTurnSummary() {
   $('turnSummaryPopover').classList.add('hidden');
@@ -316,7 +354,7 @@ function toggleAllSteps() {
   const steps = [...document.querySelectorAll('#stream .run-timeline'), ...S.stepList, ...S.turnTools];
   const open = steps.some((step) => !step.open);
   steps.forEach((step) => { step.open = open; });
-  $('turnStepsToggle').textContent = open ? '收起全部步骤' : '展开全部步骤';
+  $('turnStepsToggle').textContent = open ? '收起全部明细' : '展开全部明细';
 }
 
 /* ── 执行与变更窗口 ───────────────────────────────── */
@@ -391,7 +429,7 @@ function renderChangesPanel() {
     head.appendChild(c);
   };
   const total = chgStepTotal();
-  chip('步骤', S.turnFinished ? total + '/' + total : Math.min(Math.max(1, S.activeRound || 1), total));
+  chip('轮次', S.turnFinished ? total + '/' + total : Math.min(Math.max(1, S.activeRound || 1), total));
   chip('工具', S.turnTools.size);
   chip('文件', changes.files.length);
   if (changes.files.length) {
@@ -407,7 +445,7 @@ function renderChangesPanel() {
   $('chgStepMeta').textContent = S.stepList.length ? S.stepList.length + ' 步' : '';
   if (!S.stepList.length) {
     stepsBox.appendChild(el('div', 'chg-empty',
-      S.hasTools ? '本轮暂无文件步骤，工具调用 ' + S.turnTools.size + ' 次。' : '本轮尚未开始。'));
+      S.hasTools ? '本轮暂无文件变更，工具调用 ' + S.turnTools.size + ' 次。' : '本轮尚未开始。'));
   }
   S.stepList.forEach((step) => {
     const stats = summarizeFileChanges([...step._list.querySelectorAll('.change-item')]);
@@ -417,7 +455,7 @@ function renderChangesPanel() {
     rowEl.dataset.status = step.dataset.status || 'running';
     rowEl.appendChild(el('span', 'chg-step-dot'));
     const main = el('span', 'chg-step-main');
-    main.appendChild(el('span', 'chg-step-title', '步骤 ' + step._round + '/' + total));
+    main.appendChild(el('span', 'chg-step-title', '轮次 ' + step._round + '/' + total));
     main.appendChild(el('span', 'chg-step-sub', stats.count ? stats.count + ' 个文件 · '
       + (step.dataset.status === 'running' ? '进行中' : step.dataset.status === 'fail' ? '有失败' : '完成')
       : '无文件变更'));
@@ -430,8 +468,8 @@ function renderChangesPanel() {
     if (from != null) {
       const rv = el('button', 'chg-step-revert', '↺');
       rv.type = 'button';
-      rv.title = '回退：恢复步骤 ' + from + ' 及之后每次写入前的文件快照';
-      rv.setAttribute('aria-label', '回退到步骤 ' + from + ' 之前');
+      rv.title = '回退：恢复轮次 ' + from + ' 及之后每次写入前的文件快照';
+      rv.setAttribute('aria-label', '回退到轮次 ' + from + ' 之前');
       rv.onclick = (ev) => { ev.stopPropagation(); revertToRound(from); };
       rowEl.appendChild(rv);
     }
@@ -529,7 +567,7 @@ function stepCheckpointRound(step) {
   return rounds.length ? Math.min(...rounds) : null;
 }
 async function revertToRound(from) {
-  const ok = window.confirm('回退会把工作区文件恢复到「步骤 ' + from + '」及之后每次写入前的快照：\n\n'
+  const ok = window.confirm('回退会把工作区文件恢复到「轮次 ' + from + '」及之后每次写入前的快照：\n\n'
     + '· 已写入的内容会被覆盖\n· 之后新建的文件会被删除\n· 该操作无法撤销（快照保留，可重复回退）\n\n确认回退？');
   if (!ok) return;
   try {
@@ -588,12 +626,23 @@ async function commitChanges(push) {
 }
 
 /* ── 待办面板 ─────────────────────────────────────── */
+const STEP_ICONS = {
+  completed: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M4.6 8.3l2.2 2.2 4.6-4.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  in_progress: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-opacity=".28" stroke-width="1.6"/><path d="M8 1.4a6.6 6.6 0 0 1 6.6 6.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  pending: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 2.2"/></svg>'
+};
+function stepIcon(status) {
+  const icon = el('span', 'step-icon step-icon-' + status);
+  icon.innerHTML = STEP_ICONS[status] || STEP_ICONS.pending;
+  return icon;
+}
 function renderTodos(todos) {
   const list = Array.isArray(todos) ? todos : [];
   S.todos = list;
   const panel = $('todoPanel');
   if (!list.length) {
     panel.classList.add('hidden');
+    updateTurnSummary();
     return;
   }
   panel.classList.remove('hidden');
@@ -605,7 +654,9 @@ function renderTodos(todos) {
     if (!t) return;
     const status = t.status === 'completed' ? 'completed' : t.status === 'in_progress' ? 'in_progress' : 'pending';
     const item = el('div', 'todo-item todo-' + status);
-    item.appendChild(el('span', 'todo-mark', status === 'completed' ? '✓' : status === 'in_progress' ? '▶' : '○'));
+    const icon = stepIcon(status);
+    icon.classList.add('todo-mark');
+    item.appendChild(icon);
     item.appendChild(el('span', 'todo-text', String(t.content || '')));
     if (t.activeForm) item.title = String(t.activeForm);
     box.appendChild(item);
@@ -613,6 +664,7 @@ function renderTodos(todos) {
   box.classList.toggle('hidden', S.todoCollapsed);
   $('todoHead').setAttribute('aria-expanded', String(!S.todoCollapsed));
   $('todoChev').textContent = S.todoCollapsed ? '▸' : '▾';
+  updateTurnSummary();
 }
 function toggleTodoPanel() {
   S.todoCollapsed = !S.todoCollapsed;
@@ -791,18 +843,27 @@ function addMsgActs(r, b, kind) {
 function argSummary(name, args) {
   if (!args) return '';
   if (args.command) return String(args.command).slice(0, 80);
-  if (args.file_path || args.path) return String(args.file_path || args.path);
   if (args.pattern) return String(args.pattern);
+  if (args.file_path || args.path) return String(args.file_path || args.path);
   if (args.url) return String(args.url);
+  if (Array.isArray(args.todos)) return args.todos.length + ' 项';
+  if (args.action) return String(args.action);
   const k = Object.keys(args);
   return k.length ? k[0] + '=' + String(args[k[0]]).slice(0, 60) : '';
 }
 const FILE_TOOLS = new Set(['WriteFile', 'EditFile']);
+const TOOL_LABELS = {
+  WriteFile: '写入文件', EditFile: '编辑文件', Write: '写入文件', Edit: '编辑文件',
+  ReadFile: '读取文件', Read: '读取文件', Bash: '终端命令', Shell: '终端命令',
+  Glob: '搜索文件', Grep: '搜索内容', WebFetch: '抓取网页', WebSearch: '联网搜索',
+  Task: '子任务', Browser: '浏览器', TodoWrite: '更新待办', TodoList: '更新待办'
+};
+function toolLabel(name) { return TOOL_LABELS[name] || name; }
 function finalizeTurnSteps(turnRounds, status = 'ok') {
   const rounds = S.stepList.map((step) => step._round).filter(Boolean);
   const total = Math.max(1, Number(turnRounds) || 1, ...rounds);
   S.stepList.forEach((step) => {
-    step._step.textContent = '步骤 ' + step._round + '/' + total;
+    step._step.textContent = '轮次 ' + step._round + '/' + total;
     updateAgentStep(step);
     step.open = false;
   });
@@ -812,7 +873,7 @@ function finalizeTurnSteps(turnRounds, status = 'ok') {
   S.turnTotal = total;
   S.turnElapsedMs = S.turnStartedAt ? Date.now() - S.turnStartedAt : null;
   S.turnFinished = true;
-  S.think = null;
+  closeThinking();
   finishTimeline(status);
   updateTurnSummary();
   if (S.chg.open) renderChangesPanel();
@@ -827,7 +888,9 @@ function fileToolCard(p) {
   link.title = '跳到文件预览：' + path;
   link.onclick = (ev) => { ev.stopPropagation(); jumpToPreview(path); };
   top.appendChild(link);
-  top.appendChild(el('span', 'change-tool', p.name));
+  const toolEl = el('span', 'change-tool', toolLabel(p.name));
+  toolEl.title = p.name;
+  top.appendChild(toolEl);
   const stat = el('span', 'change-file-stat hidden');
   stat.appendChild(el('span', 'add', '+0'));
   stat.appendChild(el('span', 'del', '−0'));
@@ -893,8 +956,11 @@ function toolCard(p) {
   const c = el('details', 'card tool-card running');
   c.open = true;
   c._round = number;
+  c.dataset.tool = p.name;
   const head = el('summary', 'head');
-  head.appendChild(el('span', 'name', p.name));
+  const nameEl = el('span', 'name', toolLabel(p.name));
+  nameEl.title = p.name;
+  head.appendChild(nameEl);
   const sum = argSummary(p.name, p.args);
   const filePath = p.args && !p.args.command && (p.args.file_path || p.args.path);
   if (filePath) {
@@ -909,7 +975,6 @@ function toolCard(p) {
   } else {
     head.appendChild(el('span', 'argsum', sum));
   }
-  head.appendChild(el('span', 'tool-round', '轮 ' + number));
   head.appendChild(el('span', 'badge', '运行中'));
   c.appendChild(head);
   const bodyWrap = el('div', 'cardbody');
@@ -1343,7 +1408,7 @@ function paintState(state) {
     : state === 'AWAITING_APPROVAL' ? 'state-awaiting' : 'state-idle');
   S.busy = state === 'RUNNING' || state === 'AWAITING_APPROVAL';
   $('btnSend').textContent = S.busy ? '排队' : '发送';
-  if (!S.busy && S.think) { S.think.el.open = false; S.think = null; }
+  if (!S.busy && S.think) closeThinking();
 }
 
 async function refresh() {
@@ -1442,15 +1507,16 @@ function handle(name, p) {
       if (!S.think) {
         const d = el('details', 'think');
         d.open = true;
-        d.appendChild(el('summary', null, '思考中…'));
+        d.dataset.status = 'running';
+        const sum = el('summary', 'think-head', '思考中…');
         const pre = el('pre');
-        d.appendChild(pre);
+        d.append(sum, pre);
         timelineAppend(d);
-        S.think = { el: d, pre: pre, raw: '', sum: d.querySelector('summary') };
+        S.think = { el: d, pre: pre, raw: '', sum: sum, snippet: '' };
       }
       S.think.raw += (p.delta || p.text || '');
       S.think.pre.textContent = S.think.raw;
-      S.think.sum.textContent = '思考（' + S.think.raw.length + ' 字）';
+      S.think.snippet = thinkSnippet(S.think.raw);
       scrollStick();
       break;
     }
@@ -1510,7 +1576,9 @@ function handle(name, p) {
       } else if (c) {
         c.className = 'card tool-card ' + (p.ok ? 'ok' : 'fail');
         const badge = c.querySelector('.badge');
-        badge.textContent = (p.ok ? '成功' : '失败') + ' · ' + p.duration_ms + 'ms' + (p.truncated ? ' · 已截断' : '');
+        const ms = (p.duration_ms != null ? p.duration_ms : 0) + 'ms';
+        const note = p.ok ? (c.dataset.tool === 'Bash' ? '已运行 · ' + ms : ms) : '失败 · ' + ms;
+        badge.textContent = note + (p.truncated ? ' · 已截断' : '');
         badge.className = 'badge ' + (p.ok ? 'ok' : 'fail');
         const bodyWrap = c.querySelector('.cardbody');
         bodyWrap.appendChild(el('pre', 'result', p.text || '(空)'));
@@ -1606,7 +1674,7 @@ function handle(name, p) {
       if (S.pendingMode === 'PLAN' && p.status !== 'FAILED' && String(p.final_text || '').trim()) {
         renderPlanCard(p.final_text);
       }
-      if (S.think) { S.think.el.open = false; S.think = null; }
+      if (S.think) closeThinking();
       refresh();
       break;
     }
@@ -1650,7 +1718,7 @@ function handle(name, p) {
       const rows = p.restored || [];
       const restored = rows.filter((x) => x.action === 'restored').length;
       const removed = rows.filter((x) => x.action === 'removed').length;
-      row('system', '回退', '已回到步骤 ' + p.from_round + ' 之前：恢复 ' + restored + ' 个文件'
+      row('system', '回退', '已回到轮次 ' + p.from_round + ' 之前：恢复 ' + restored + ' 个文件'
         + (removed ? '，删除 ' + removed + ' 个新建文件' : '')
         + ((p.skipped || []).length ? '，跳过 ' + p.skipped.length + ' 个（超大或越界）' : '')
         + ((p.errors || []).length ? '，失败 ' + p.errors.length + ' 个' : ''));
@@ -3404,7 +3472,6 @@ $('chgMsg').addEventListener('keydown', (ev) => {
 });
 $('turnChangesOpen').onclick = () => { closeTurnSummary(); openChangesPanel(); };
 $('btnInterrupt').onclick = interrupt;
-$('btnNew').onclick = startFresh;
 $('btnSessions').onclick = () => { $('drawer').classList.contains('hidden') ? openDrawer() : closeDrawer(); };
 $('btnDrawerClose').onclick = closeDrawer;
 $('btnDrawerNew').onclick = () => { closeDrawerIfOverlay(); startFresh(); };

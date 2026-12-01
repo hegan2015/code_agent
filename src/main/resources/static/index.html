@@ -29,10 +29,9 @@
   </div>
   <button id="btnNeeds" class="ghost hidden" title="跨会话待审批收件箱">Needs Me</button>
   <button id="btnFiles" class="ghost" title="文件浏览：目录树 / 文件名搜索 / 预览">文件</button>
-  <button id="btnChanges" class="ghost" title="执行与变更：步骤 / 实时进展 / 变更文件 / 全量对比">变更</button>
+  <button id="btnChanges" class="ghost" title="执行与变更：轮次 / 实时进展 / 变更文件 / 全量对比">变更</button>
   <button id="btnMonitor" class="ghost" title="任务监控：并行会话 / 后台进程 / 团队">监控</button>
   <button id="btnInterrupt" class="ghost" title="Esc">中断</button>
-  <button id="btnNew" class="ghost">新会话</button>
 </header>
 
 <aside id="drawer" class="drawer hidden" aria-label="会话侧栏">
@@ -120,19 +119,22 @@
 
 <div id="turnSummary" class="turn-summary hidden">
   <button id="turnSummaryToggle" class="turn-summary-bar" type="button" aria-expanded="false" aria-controls="turnSummaryPopover">
-    <span class="turn-summary-progress"><span class="turn-summary-spinner" aria-hidden="true"></span><span id="turnSummaryStep">步骤 1</span></span>
+    <span class="turn-summary-progress"><span class="turn-summary-spinner" aria-hidden="true"></span><span id="turnSummaryStep">轮次 1</span></span>
     <span id="turnSummaryFiles" class="turn-summary-files">暂无文件变更</span>
+    <span id="turnSummarySteps" class="turn-summary-steps hidden">步骤 0/0</span>
     <span id="turnSummaryStats" class="turn-summary-stats hidden"><span id="turnSummaryAdd" class="change-stat add">+0</span><span id="turnSummaryDel" class="change-stat del">−0</span></span>
     <span id="turnSummaryState" class="turn-summary-state">运行中</span>
   </button>
-  <div id="turnSummaryPopover" class="turn-summary-popover hidden" role="region" aria-label="本轮文件变更">
+  <div id="turnSummaryPopover" class="turn-summary-popover hidden" role="region" aria-label="本轮执行概览">
     <div class="turn-summary-popover-head">
-      <span>本轮文件变更</span>
+      <span>本轮概览</span>
       <span class="turn-summary-popover-acts">
         <button id="turnChangesOpen" class="ghost mini" type="button">全部变更</button>
-        <button id="turnStepsToggle" class="ghost mini" type="button">展开全部步骤</button>
+        <button id="turnStepsToggle" class="ghost mini" type="button">展开全部明细</button>
       </span>
     </div>
+    <div id="turnSummaryStepsList" class="turn-summary-step-list hidden"></div>
+    <div id="turnSummaryFileHead" class="turn-summary-sec-head">变更文件</div>
     <div id="turnSummaryFilesList" class="turn-summary-file-list"></div>
   </div>
 </div>
@@ -151,9 +153,9 @@
       <button id="chgClose" class="ghost icon" title="关闭">×</button>
     </div>
     <div class="chg-body">
-      <aside class="chg-side" aria-label="步骤与变更文件">
+      <aside class="chg-side" aria-label="轮次与变更文件">
         <section class="chg-sec">
-          <div class="chg-sec-head"><span>步骤</span><span id="chgStepMeta" class="chg-sec-meta"></span></div>
+          <div class="chg-sec-head"><span>轮次</span><span id="chgStepMeta" class="chg-sec-meta"></span></div>
           <div id="chgSteps" class="chg-steps"></div>
         </section>
         <section class="chg-sec chg-sec-files">
