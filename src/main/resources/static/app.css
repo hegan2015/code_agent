@@ -763,16 +763,6 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   .event-head .event-meta { flex-basis: 100%; order: 3; font-size: 10px; }
   .event-meta + .event-meta::before { display: none; }
   .event-stat { flex: 1 1 90px; }
-  .turn-summary { padding: 0 10px 7px; }
-  .turn-summary-bar {
-    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 10px;
-    padding: 8px 10px; border-radius: var(--r-lg);
-  }
-  .turn-summary-progress { grid-column: 1; grid-row: 1; }
-  .turn-summary-files { grid-column: 1 / 4; grid-row: 2; }
-  .turn-summary-stats { grid-column: 2; grid-row: 1; justify-self: end; }
-  .turn-summary-state { grid-column: 3; grid-row: 1; }
-  .turn-summary-popover { width: calc(100vw - 20px); max-height: 46vh; }
   .agent-step-head { flex-wrap: wrap; gap: 7px; }
   .agent-step-label { flex-basis: calc(100% - 30px); order: 3; }
   .agent-step-stats { margin-left: auto; }
@@ -1147,6 +1137,18 @@ details.card > summary.head:hover { background: var(--panel2); }
 .summary-file:hover .summary-file-path { color: var(--accent2); text-decoration: underline dotted; text-underline-offset: 3px; }
 .summary-file-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-summary-empty { padding: 16px 0; color: var(--dim2); text-align: center; }
+@media (max-width: 720px) {
+  .turn-summary { padding: 0 10px 7px; }
+  .turn-summary-bar {
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 10px;
+    padding: 8px 10px; border-radius: var(--r-lg);
+  }
+  .turn-summary-progress { grid-column: 1; grid-row: 1; }
+  .turn-summary-files { grid-column: 1 / 4; grid-row: 2; }
+  .turn-summary-stats { grid-column: 2; grid-row: 1; justify-self: end; }
+  .turn-summary-state { grid-column: 3; grid-row: 1; }
+  .turn-summary-popover { width: calc(100vw - 20px); max-height: 46vh; }
+}
 
 /* ── 思考块（时间线内紧凑行） ───────────────────── */
 details.think { border: 0; border-radius: 0; background: transparent; padding: 0; }

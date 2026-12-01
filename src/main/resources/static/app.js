@@ -185,8 +185,8 @@ function summarizeFileChanges(items) {
     const change = item._change;
     if (!change) return;
     const previous = netChanges.get(item._path);
-    if (previous) previous.after = change.after;
-    else netChanges.set(item._path, { path: item._path, before: change.before, after: change.after });
+    if (previous) { previous.after = change.after; previous.kind = change.kind; }
+    else netChanges.set(item._path, { path: item._path, kind: change.kind, before: change.before, after: change.after });
   });
   let added = 0, removed = 0;
   const files = [...netChanges.values()].map((change) => {
