@@ -14,7 +14,10 @@ const S = {
   subagents: {},
   changes: {},
   steps: {},
+  stepList: [],
   activeStep: null,
+  timeline: null,
+  timelineTimer: 0,
   activeRound: null,
   turnTotal: null,
   turnFinished: false,
@@ -66,9 +69,83 @@ function push(node) {
 }
 function scrollStick() { if (atBottom()) stream.scrollTop = stream.scrollHeight; }
 
+function stopTimeline() {
+  if (S.timelineTimer) clearInterval(S.timelineTimer);
+  S.timelineTimer = 0;
+  S.timeline = null;
+}
+function ensureTimeline() {
+  if (S.timeline) return S.timeline;
+  const t = el('details', 'card run-timeline');
+  t.open = true;
+  t.dataset.status = 'running';
+  const head = el('summary', 'run-timeline-head');
+  const spinner = el('span', 'run-timeline-spinner');
+  spinner.setAttribute('aria-hidden', 'true');
+  const title = el('span', 'run-timeline-title', '正在执行中');
+  const meta = el('span', 'run-timeline-meta', ' · 0秒');
+  const count = el('span', 'run-timeline-count', '0 步');
+  const badge = el('span', 'badge', '运行中');
+  head.append(spinner, title, meta, count, badge);
+  const body = el('div', 'run-timeline-body');
+  t.append(head, body);
+  t._title = title;
+  t._meta = meta;
+  t._count = count;
+  t._badge = badge;
+  t._body = body;
+  t._start = Date.now();
+  push(t);
+  S.timeline = t;
+  S.timelineTimer = setInterval(() => {
+    if (!S.timeline) return;
+    S.timeline._meta.textContent = ' · ' + timelineSeconds(S.timeline) + '秒';
+  }, 1000);
+  return t;
+}
+function timelineSeconds(t) {
+  return Math.max(0, Math.floor((Date.now() - t._start) / 1000));
+}
+function refreshTimelineCount() {
+  if (S.timeline) S.timeline._count.textContent = S.timeline._body.childElementCount + ' 步';
+}
+function timelineAppend(node) {
+  const t = ensureTimeline();
+  t.open = true;
+  t._body.appendChild(node);
+  refreshTimelineCount();
+  scrollStick();
+  return node;
+}
+function finishTimeline(status = 'ok') {
+  const t = S.timeline;
+  if (!t) return;
+  t.dataset.status = status;
+  t._meta.textContent = ' · ' + timelineSeconds(t) + '秒';
+  t._title.textContent = status === 'fail' ? '执行失败' : '执行完成';
+  t._badge.textContent = status === 'fail' ? '失败' : '完成';
+  t._badge.className = 'badge ' + (status === 'fail' ? 'fail' : 'ok');
+  t.open = false;
+  stopTimeline();
+  updateTurnSummary();
+}
+function closeThinking() {
+  if (!S.think) return;
+  S.think.el.open = false;
+  S.think = null;
+}
+function endTimelineForNarration() {
+  if (S.timeline) finishTimeline('ok');
+  closeThinking();
+}
+
 function resetStepTracking() {
   S.steps = {};
+  S.stepList = [];
   S.activeStep = null;
+  if (S.timeline) finishTimeline('ok');
+  stopTimeline();
+  S.think = null;
   S.activeRound = null;
   S.turnTotal = null;
   S.turnFinished = false;
@@ -79,10 +156,10 @@ function resetStepTracking() {
   $('turnSummaryToggle').setAttribute('aria-expanded', 'false');
 }
 function closeCompletedSteps() {
-  Object.values(S.steps).forEach((step) => {
+  S.stepList.forEach((step) => {
     if (step.dataset.status !== 'running') step.open = false;
   });
-  document.querySelectorAll('#stream > .tool-card:not(.running)').forEach((card) => { card.open = false; });
+  document.querySelectorAll('#stream .tool-card:not(.running)').forEach((card) => { card.open = false; });
 }
 function summarizeFileChanges(items) {
   const successful = items.filter((item) => item.classList.contains('ok'));
@@ -121,16 +198,20 @@ function updateAgentStep(step) {
 }
 function ensureAgentStep(round) {
   const number = Math.max(1, Number(round) || 1);
+  closeThinking();
   S.activeRound = number;
   S.hasTools = true;
-  if (S.activeStep && S.activeStep._round === number) {
+  const t = ensureTimeline();
+  if (S.activeStep && S.activeStep._round === number && S.activeStep._timeline === t) {
+    t.open = true;
     S.activeStep.open = true;
     updateTurnSummary();
     return S.activeStep;
   }
   closeCompletedSteps();
-  if (S.steps[number]) {
+  if (S.steps[number] && S.steps[number]._timeline === t) {
     S.activeStep = S.steps[number];
+    t.open = true;
     S.activeStep.open = true;
     updateTurnSummary();
     return S.activeStep;
@@ -159,14 +240,16 @@ function ensureAgentStep(round) {
   step._body = body;
   step._list = list;
   step._step = head.querySelector('.agent-step-title');
-  push(step);
+  timelineAppend(step);
+  step._timeline = S.timeline;
   S.steps[number] = step;
+  S.stepList.push(step);
   S.activeStep = step;
   updateAgentStep(step);
   return step;
 }
 function currentFileStats() {
-  const items = Object.values(S.steps).flatMap((step) => [...step._list.querySelectorAll('.change-item')]);
+  const items = S.stepList.flatMap((step) => [...step._list.querySelectorAll('.change-item')]);
   return summarizeFileChanges(items);
 }
 function renderTurnSummaryFiles(files) {
@@ -205,7 +288,7 @@ function updateTurnSummary() {
   $('turnSummaryStats').classList.toggle('hidden', stats.count === 0);
   $('turnSummaryState').textContent = failures ? failures + ' 失败' : S.turnFinished ? '已完成' : '运行中';
   renderTurnSummaryFiles(stats.files);
-  const steps = [...Object.values(S.steps), ...S.turnTools];
+  const steps = [...document.querySelectorAll('#stream .run-timeline'), ...S.stepList, ...S.turnTools];
   $('turnStepsToggle').textContent = steps.length && steps.every((step) => step.open) ? '收起全部步骤' : '展开全部步骤';
 }
 function closeTurnSummary() {
@@ -218,7 +301,7 @@ function toggleTurnSummary() {
   $('turnSummaryToggle').setAttribute('aria-expanded', String(open));
 }
 function toggleAllSteps() {
-  const steps = [...Object.values(S.steps), ...S.turnTools];
+  const steps = [...document.querySelectorAll('#stream .run-timeline'), ...S.stepList, ...S.turnTools];
   const open = steps.some((step) => !step.open);
   steps.forEach((step) => { step.open = open; });
   $('turnStepsToggle').textContent = open ? '收起全部步骤' : '展开全部步骤';
@@ -262,19 +345,21 @@ function argSummary(name, args) {
   return k.length ? k[0] + '=' + String(args[k[0]]).slice(0, 60) : '';
 }
 const FILE_TOOLS = new Set(['WriteFile', 'EditFile']);
-function finalizeTurnSteps(turnRounds) {
-  const rounds = Object.keys(S.steps).map(Number).filter(Boolean);
+function finalizeTurnSteps(turnRounds, status = 'ok') {
+  const rounds = S.stepList.map((step) => step._round).filter(Boolean);
   const total = Math.max(1, Number(turnRounds) || 1, ...rounds);
-  Object.values(S.steps).forEach((step) => {
+  S.stepList.forEach((step) => {
     step._step.textContent = '步骤 ' + step._round + '/' + total;
     updateAgentStep(step);
     step.open = false;
   });
-  document.querySelectorAll('#stream > .tool-card').forEach((card) => { card.open = false; });
+  document.querySelectorAll('#stream .tool-card').forEach((card) => { card.open = false; });
   S.activeStep = null;
   S.activeRound = total;
   S.turnTotal = total;
   S.turnFinished = true;
+  S.think = null;
+  finishTimeline(status);
   updateTurnSummary();
 }
 function fileToolCard(p) {
@@ -344,6 +429,7 @@ function updateFileToolResult(item, p) {
 }
 function toolCard(p) {
   if (FILE_TOOLS.has(p.name)) return fileToolCard(p);
+  closeThinking();
   closeCompletedSteps();
   const number = Math.max(1, Number(p.round) || 1);
   S.activeRound = number;
@@ -379,13 +465,13 @@ function toolCard(p) {
   }
   bodyWrap.appendChild(el('pre', 'args', JSON.stringify(p.args, null, 2)));
   c.appendChild(bodyWrap);
-  push(c);
+  timelineAppend(c);
   S.cards[p.tool_use_id] = c;
   S.turnTools.add(c);
   updateTurnSummary();
   return c;
 }
-function eventCard(kind, tone, title, glyph, badge) {
+function eventCard(kind, tone, title, glyph, badge, target = null) {
   const c = el('div', 'card event-card event-' + kind + ' tone-' + tone);
   const head = el('div', 'event-head');
   const mark = el('span', 'event-glyph', glyph);
@@ -396,7 +482,13 @@ function eventCard(kind, tone, title, glyph, badge) {
   c.appendChild(head);
   const body = el('div', 'event-body');
   c.appendChild(body);
-  push(c);
+  if (target) {
+    target.appendChild(c);
+    refreshTimelineCount();
+    scrollStick();
+  } else {
+    push(c);
+  }
   return { card: c, head, body, badge: badgeEl };
 }
 function eventMeta(head, text) {
@@ -872,6 +964,7 @@ function handle(name, p) {
       closeCompletedSteps();
       const mid = p.message_id || 'a';
       if (!S.live[mid]) {
+        endTimelineForNarration();
         const r = el('div', 'row assistant');
         r.appendChild(el('div', 'who', 'agent'));
         const b = el('div', 'body md');
@@ -893,7 +986,7 @@ function handle(name, p) {
         d.appendChild(el('summary', null, '思考中…'));
         const pre = el('pre');
         d.appendChild(pre);
-        push(d);
+        timelineAppend(d);
         S.think = { el: d, pre: pre, raw: '', sum: d.querySelector('summary') };
       }
       S.think.raw += (p.delta || p.text || '');
@@ -903,7 +996,10 @@ function handle(name, p) {
       break;
     }
     case 'message':
-      if (p.role === 'assistant') closeCompletedSteps();
+      if (p.role === 'assistant') {
+        closeCompletedSteps();
+        endTimelineForNarration();
+      }
       if (p.role === 'assistant' && p.message_id && S.live[p.message_id]) {
         const live = S.live[p.message_id];
         if (live.raf) cancelAnimationFrame(live.raf);
@@ -980,7 +1076,7 @@ function handle(name, p) {
       removeApproval(p.request_id);
       S.pendingApprovals.delete(p.request_id);
       const allowed = p.decision === 'allow';
-      const ev = eventCard('permission', allowed ? 'ok' : 'warn', '权限判定', allowed ? '✓' : '×', allowed ? '允许' : '拒绝');
+      const ev = eventCard('permission', allowed ? 'ok' : 'warn', '权限判定', allowed ? '✓' : '×', allowed ? '允许' : '拒绝', S.timeline && S.timeline._body);
       eventMeta(ev.head, p.tool || '未知工具');
       eventMeta(ev.head, [p.by, p.scope, p.layer && '层 ' + p.layer].filter(Boolean).join(' · '));
       if (p.reason) ev.body.appendChild(el('div', 'event-message', p.reason));
@@ -1007,8 +1103,8 @@ function handle(name, p) {
     }
     case 'result': {
       clearCompacting();
-      finalizeTurnSteps(p.turn_rounds);
       const success = p.status === 'SUCCESS';
+      finalizeTurnSteps(p.turn_rounds, success ? 'ok' : 'fail');
       const partial = p.status === 'PARTIAL';
       const statusText = ({ SUCCESS: '成功', PARTIAL: '部分完成', FAILED: '失败', INTERRUPTED: '已中断' })[p.status] || p.status || '已结束';
       const ev = eventCard('result', success ? 'ok' : partial ? 'warn' : 'error', '本轮结束', success ? '✓' : partial ? '!' : '■', statusText);
@@ -1074,9 +1170,13 @@ function addApproval(p) {
   const y = el('button', 'y', '允许 (y)');
   const n = el('button', 'n', '拒绝 (n)');
   const scope = el('select');
-  [['once', '仅本次'], ['session', '本会话内'], ['always', '永久允许（写入项目配置）']].forEach(([v, t]) => {
+  const scopes = [['once', '仅本次'], ['session', '本会话内']];
+  if (p.allow_directory) scopes.push(['session_dir', '会话期间允许此目录']);
+  scopes.push(['always', '永久允许（写入项目配置）']);
+  scopes.forEach(([v, t]) => {
     const o = el('option', null, t); o.value = v; scope.appendChild(o);
   });
+  if (p.allow_directory) scope.title = '本会话允许此目录：' + p.allow_directory;
   const reason = el('input');
   reason.placeholder = '拒绝理由（可选）';
   y.onclick = () => resolve(p.request_id, 'allow', scope.value, null);

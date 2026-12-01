@@ -80,6 +80,56 @@ class SubAgentApprovalTest {
         executor.shutdownNow();
     }
 
+    @Test
+    void directoryScopeIsStoredForOwnerAndRequester() {
+        SessionManager sessions = manager();
+        AgentSession owner = sessions.create(temp.toString(), "ASK", "local-stub");
+        AgentSession child = new AgentSession("task_test", temp, "local-stub");
+        child.ownerSession = owner;
+        AgentSession.ApprovalRequest req = pending(owner, child, "WriteFile",
+                Map.of("path", "src/A.java", "content", "x"));
+
+        Map<String, Object> out = sessions.resolveApproval(owner.id, req.requestId, "allow", "session_dir", null);
+
+        String dir = temp.resolve("src").toAbsolutePath().normalize().toString();
+        assertEquals("user_dir", out.get("by"));
+        assertTrue(owner.sessionDirAllows.containsKey(dir));
+        assertTrue(child.sessionDirAllows.containsKey(dir));
+    }
+
+    @Test
+    void directoryScopeIsRejectedWhenApprovalHasNoPath() {
+        SessionManager sessions = manager();
+        AgentSession owner = sessions.create(temp.toString(), "ASK", "local-stub");
+        AgentSession.ApprovalRequest req = pending(owner, owner, "Bash", Map.of("command", "echo ok"));
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> sessions.resolveApproval(owner.id, req.requestId, "allow", "session_dir", null));
+    }
+
+    private SessionManager manager() {
+        AppProps props = new AppProps();
+        props.setHome(temp.resolve("home").toString());
+        props.setWorkspace(temp.toString());
+        props.setHeadless(false);
+        props.setApprovalTimeoutMs(5000);
+        return new SessionManager(props, provider(mock(AgentLoop.class)), new SessionStore(props),
+                new SessionEventBus(), new HookBus(List.of(), new SettingsStore(props)),
+                new SettingsStore(props), mock(ModelCatalog.class));
+    }
+
+    private static AgentSession.ApprovalRequest pending(AgentSession owner, AgentSession requester,
+                                                       String tool, Map<String, Object> args) {
+        AgentSession.ApprovalRequest req = new AgentSession.ApprovalRequest();
+        req.requestId = "ap_test";
+        req.tool = tool;
+        req.args = args;
+        req.requestedBy = requester;
+        req.expiresAt = System.currentTimeMillis() + 5000;
+        owner.approvals.put(req.requestId, req);
+        return req;
+    }
+
     @SuppressWarnings("unchecked")
     private static <T> ObjectProvider<T> provider(T value) {
         ObjectProvider<T> provider = mock(ObjectProvider.class);

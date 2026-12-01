@@ -569,6 +569,27 @@ def cap1_terminal(ws):
 
     check("审批选择本会话内仅放行相同调用", session_allow_scope)
 
+    def session_dir_scope():
+        sid = new_session(workspace=ws, mode="ASK")
+        ev = turn(MAIN, sid, script(
+            ("WriteFile", {"path": "dir-scope/A.java", "content": "class A {}\n"}),
+            ("WriteFile", {"path": "dir-scope/B.java", "content": "class B {}\n"})),
+            auto_decision="allow", approval_scope="session_dir")
+        asks = ev_of(ev, "permission_ask")
+        results = ev_of(ev, "tool_result")
+        decisions = ev_of(ev, "permission_result")
+        inside_ok = (len(asks) == 1 and len(results) == 2 and all(e.get("ok") for e in results)
+                     and any(e.get("by") == "user_dir" for e in decisions))
+        ev2 = turn(MAIN, sid, script(
+            ("WriteFile", {"path": "outside-dir-scope/C.java", "content": "class C {}\n"})),
+            auto_decision="allow", approval_scope="once")
+        outside_asks = ev_of(ev2, "permission_ask")
+        return inside_ok and len(outside_asks) == 1, (
+            f"同目录审批={len(asks)} 次、工具成功={sum(e.get('ok', False) for e in results)}/2；"
+            f"目录外仍审批={len(outside_asks)} 次；by={[e.get('by') for e in decisions]}")
+
+    check("审批选择会话期间允许此目录仅放行同目录写操作", session_dir_scope)
+
     def resume_orphan():
         sid = new_session(workspace=ws, mode="AUTO")
         req(MAIN, "POST", f"/sessions/{sid}/message",

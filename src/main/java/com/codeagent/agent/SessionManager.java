@@ -356,13 +356,22 @@ public class SessionManager {
             throw new IllegalArgumentException("decision 只能 allow/deny，收到 " + decision);
         }
         String sc = scope == null ? "once" : scope;
-        if (!List.of("once", "session", "always").contains(sc)) {
-            throw new IllegalArgumentException("scope 只能 once/session/always，收到 " + sc);
+        if (!List.of("once", "session", "session_dir", "always").contains(sc)) {
+            throw new IllegalArgumentException("scope 只能 once/session/session_dir/always，收到 " + sc);
+        }
+        Path allowDir = null;
+        if ("allow".equals(decision) && "session_dir".equals(sc)) {
+            AgentSession target = r.requestedBy == null ? s : r.requestedBy;
+            allowDir = PermissionChain.directoryFor(r.args, target.workspace);
+            if (allowDir == null || !PermissionChain.inside(target, allowDir)) {
+                throw new IllegalArgumentException("当前审批不含可放行的工作区目录参数");
+            }
         }
         r.scope = sc;
         r.by = "allow".equals(decision)
                 ? switch (sc) {
                     case "session" -> "user_session";
+                    case "session_dir" -> "user_dir";
                     case "always" -> "user_always";
                     default -> "user";
                 }
@@ -382,6 +391,12 @@ public class SessionManager {
             s.sessionAllows.put(signature, r.tool);
             if (r.requestedBy != null && r.requestedBy != s) {
                 r.requestedBy.sessionAllows.put(signature, r.tool);
+            }
+        } else if ("allow".equals(decision) && "session_dir".equals(sc)) {
+            String dir = allowDir.toString();
+            s.sessionDirAllows.put(dir, r.tool);
+            if (r.requestedBy != null && r.requestedBy != s) {
+                r.requestedBy.sessionDirAllows.put(dir, r.tool);
             }
         }
         r.future.complete("allow".equals(decision));

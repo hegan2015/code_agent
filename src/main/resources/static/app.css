@@ -651,6 +651,13 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   .agent-step-stats { margin-left: auto; }
   .agent-step-head > .badge { margin-left: 0; }
   .agent-step-body { padding: 9px; }
+  .run-timeline-head { flex-wrap: wrap; gap: 6px 8px; }
+  .run-timeline-title { order: 1; }
+  .run-timeline-meta { order: 2; }
+  .run-timeline-count { order: 3; }
+  .run-timeline-head > .badge { margin-left: 0; order: 4; }
+  .run-timeline-body { padding: 2px 8px 8px 18px; }
+  .run-timeline-body > *::before { left: -14px; }
   .change-top { grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; }
   .change-tool { display: none; }
   .change-file-stat { grid-column: 2; }
@@ -661,6 +668,8 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; scroll-behavior: auto !important; }
   .agent-step-head::before { transition: none !important; }
+  .run-timeline-head::before { transition: none !important; }
+  .run-timeline-spinner::before { animation: none; }
   .turn-summary-spinner::before { animation: none; transition: none !important; }
   .event-progress span { animation: none; width: 100%; opacity: .55; }
 }
@@ -797,6 +806,59 @@ details.card > summary.head:hover { background: var(--panel2); }
 .agent-step-body > .changes-list { border-top: 0; }
 .agent-step-body > .card { min-width: 0; box-shadow: none; }
 .agent-step-body > .row { margin: 0; }
+
+/* ── Qoder 风格执行时间线 ───────────────────────── */
+.run-timeline { --tl-color: var(--accent); min-width: 0; padding: 0; border-left: 3px solid var(--tl-color); }
+.run-timeline[data-status="ok"] { --tl-color: var(--ok); border-left-color: var(--ok); }
+.run-timeline[data-status="fail"] { --tl-color: var(--err); border-left-color: var(--err); }
+.run-timeline-head {
+  list-style: none; cursor: pointer; user-select: none;
+  display: flex; align-items: center; gap: 9px;
+  padding: 10px 12px; color: var(--dim); font-size: 12px;
+}
+.run-timeline-head::-webkit-details-marker { display: none; }
+.run-timeline-head::before {
+  content: "▸"; flex: none; color: var(--tl-color); font-size: 10px;
+  transition: transform .12s ease;
+}
+.run-timeline[open] > .run-timeline-head::before { transform: rotate(90deg); }
+.run-timeline-head:hover { background: var(--panel2); }
+.run-timeline-head:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; border-radius: var(--r-md); }
+.run-timeline-spinner { position: relative; width: 12px; height: 12px; flex: none; }
+.run-timeline-spinner::before {
+  content: ""; position: absolute; inset: 0;
+  border: 2px solid color-mix(in srgb, var(--tl-color) 28%, var(--line));
+  border-top-color: var(--tl-color); border-radius: 50%;
+  animation: spin .8s linear infinite;
+}
+.run-timeline[data-status="ok"] .run-timeline-spinner::before,
+.run-timeline[data-status="fail"] .run-timeline-spinner::before {
+  animation: none; background: var(--tl-color); border-color: var(--tl-color);
+}
+.run-timeline-title { flex: none; color: var(--fg); font-weight: 600; white-space: nowrap; }
+.run-timeline-meta { flex: none; color: var(--dim2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.run-timeline-count { flex: none; color: var(--dim2); font-size: 10px; white-space: nowrap; }
+.run-timeline-head > .badge { flex: none; margin-left: auto; color: var(--tl-color); border-color: color-mix(in srgb, var(--tl-color) 45%, var(--line)); }
+.run-timeline-body {
+  position: relative; display: flex; flex-direction: column; gap: 8px;
+  padding: 2px 10px 10px 22px; border-top: 1px solid var(--line);
+}
+.run-timeline-body::before {
+  content: ""; position: absolute; left: 9px; top: 4px; bottom: 12px;
+  width: 1px; background: var(--line2);
+}
+.run-timeline-body > * { position: relative; }
+.run-timeline-body > *::before {
+  content: ""; position: absolute; left: -17px; top: 15px; z-index: 1;
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--panel); border: 1.5px solid var(--tl-color);
+}
+.run-timeline-body > .agent-step[data-status="ok"]::before,
+.run-timeline-body > .tool-card.ok::before { background: var(--ok); border-color: var(--ok); }
+.run-timeline-body > .agent-step[data-status="fail"]::before,
+.run-timeline-body > .tool-card.fail::before { background: var(--err); border-color: var(--err); }
+.run-timeline-body > .think::before { border-color: var(--accent2); }
+.run-timeline-body > .event-card.event-permission::before { border-color: var(--ok); }
 
 /* ── 本轮步骤总览 ───────────────────────────────────────── */
 .turn-summary {

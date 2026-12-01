@@ -5,6 +5,7 @@ import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 
 import java.nio.file.FileSystems;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.util.ArrayList;
@@ -21,6 +22,7 @@ public class PermissionChain {
 
     private static final String[] SENSITIVE_GLOBS = {"**/.git/**", "**/.ssh/**", "**/.env", "**/*.pem", "**/id_rsa"};
     private static final String[] PATH_ARGS = {"path", "file_path", "cwd", "notebook_path"};
+    private static final String[] WRITE_PATH_ARGS = {"path", "file_path", "notebook_path"};
 
     private final com.codeagent.team.TeamOwnership ownership;
 
@@ -39,8 +41,63 @@ public class PermissionChain {
                 .withCode(com.codeagent.error.ErrorCode.E_TEAM_OWNERSHIP);
     }
 
-    public PermissionDecision evaluate(Tool tool, Map<String, Object> args, ToolContext ctx) {
-        AgentSession s = ctx.session;
+    /** 审批中的“此目录”：目标是已有目录则取自身，否则取父目录。 */
+    public static Path directoryFor(Map<String, Object> args, Path workspace) {
+        Path base = workspace.toAbsolutePath().normalize();
+        for (String key : WRITE_PATH_ARGS) {
+            Object v = args.get(key);
+            if (!(v instanceof String str) || str.isBlank()) {
+                continue;
+            }
+            Path target = base.resolve(str).normalize().toAbsolutePath();
+            if (Files.isDirectory(target)) {
+                return target;
+            }
+            return target.getParent();
+        }
+        return null;
+    }
+
+    public static boolean inside(AgentSession s, Path p) {
+        if (p.startsWith(s.workspace.toAbsolutePath().normalize())) {
+            return true;
+        }
+        for (Path extra : s.additionalDirectories) {
+            if (p.startsWith(extra.toAbsolutePath().normalize())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 目录放行只覆盖路径型写工具；Bash 不参与，避免借 cwd 绕过命令审批。 */
+    private boolean sessionDirectoryAllowed(AgentSession s, Tool tool, Map<String, Object> args, ToolContext ctx) {
+        if (tool.readOnly() || "Bash".equals(tool.name()) || s.sessionDirAllows.isEmpty()) {
+            return false;
+        }
+        boolean saw = false;
+        for (String key : WRITE_PATH_ARGS) {
+            Object v = args.get(key);
+            if (!(v instanceof String str) || str.isBlank()) {
+                continue;
+            }
+            saw = true;
+            Path resolved = ctx.resolve(str).toAbsolutePath().normalize();
+            boolean allowed = false;
+            for (String dir : s.sessionDirAllows.keySet()) {
+                if (resolved.startsWith(Path.of(dir))) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) {
+                return false;
+            }
+        }
+        return saw;
+    }
+
+    public PermissionDecision evaluate(Tool tool, Map<String, Object> args, ToolContext ctx) {        AgentSession s = ctx.session;
 
         // 10 ModeRule
         if (!s.mode.writesAllowed() && !tool.readOnly()) {
@@ -105,6 +162,9 @@ public class PermissionChain {
         }
         String signature = signature(tool.name(), args);
         if (s.sessionAllows.containsKey(signature)) {
+            ruleAllowed = true;
+        }
+        if (sessionDirectoryAllowed(s, tool, args, ctx)) {
             ruleAllowed = true;
         }
 

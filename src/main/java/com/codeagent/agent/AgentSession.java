@@ -40,6 +40,7 @@ public class AgentSession {
 
     public final Map<String, ReadState> readState = new ConcurrentHashMap<>();
     public final Map<String, String> sessionAllows = new ConcurrentHashMap<>();
+    public final Map<String, String> sessionDirAllows = new ConcurrentHashMap<>();
     public final Map<String, ApprovalRequest> approvals = new ConcurrentHashMap<>();
     public final Map<String, BackgroundTask> tasks = new ConcurrentHashMap<>();
     public final Map<String, SubAgentTask> subagentTasks = new ConcurrentHashMap<>();

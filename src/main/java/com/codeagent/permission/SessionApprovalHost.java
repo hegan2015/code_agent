@@ -6,6 +6,7 @@ import com.codeagent.agent.SessionState;
 import com.codeagent.config.AppProps;
 import org.springframework.stereotype.Component;
 
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -63,6 +64,12 @@ public class SessionApprovalHost implements ApprovalHost {
         payload.put("args", args);
         payload.put("reason", reason);
         payload.put("detail", detail);
+        Path allowDir = "Bash".equals(tool) ? null : PermissionChain.directoryFor(args, session.workspace);
+        if (allowDir != null && PermissionChain.inside(session, allowDir)) {
+            Path root = session.workspace.toAbsolutePath().normalize();
+            String rel = root.relativize(allowDir).toString();
+            payload.put("allow_directory", rel.isBlank() ? "." : rel);
+        }
         payload.put("timeout_ms", timeoutMs);
         payload.put("expires_at", req.expiresAt);
         if (session != owner) {
