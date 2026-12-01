@@ -314,10 +314,8 @@ function updateTurnSummary() {
   const failures = stats.failed + tools.filter((card) => card.classList.contains('fail')).length;
   const running = !S.turnFinished && (stats.running > 0 || tools.some((card) => card.classList.contains('running')));
   const state = failures ? 'fail' : running || !S.turnFinished ? 'running' : 'ok';
-  const current = S.turnFinished ? S.turnTotal : Math.max(1, S.activeRound || 1);
   summary.classList.remove('hidden');
   summary.dataset.state = state;
-  $('turnSummaryStep').textContent = S.turnFinished ? '轮次 ' + current + '/' + S.turnTotal : '轮次 ' + current;
   $('turnSummaryFiles').textContent = stats.count ? stats.count + ' 个文件已修改'
     : S.turnFinished ? '本轮无文件变更' : stats.failed ? '文件修改失败' : '暂无文件变更';
   $('turnSummaryAdd').textContent = '+' + stats.added;
