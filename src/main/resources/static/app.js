@@ -103,11 +103,24 @@ function ensureTimeline() {
   S.timelineTimer = setInterval(() => {
     if (!S.timeline) return;
     S.timeline._meta.textContent = ' · ' + timelineSeconds(S.timeline) + '秒';
+    const step = S.activeStep;
+    if (step && step._roundEnd == null && step._secs) {
+      step._secs.textContent = ' · ' + roundSeconds(step) + '秒';
+    }
   }, 1000);
   return t;
 }
 function timelineSeconds(t) {
   return Math.max(0, Math.floor((Date.now() - t._start) / 1000));
+}
+function roundSeconds(step) {
+  if (step._roundStart == null) return 0;
+  return Math.max(0, Math.floor(((step._roundEnd == null ? Date.now() : step._roundEnd) - step._roundStart) / 1000));
+}
+function stampRoundSecs(step) {
+  if (!step || step._roundEnd != null || step._roundStart == null) return;
+  step._roundEnd = Date.now();
+  if (step._secs) step._secs.textContent = ' · ' + roundSeconds(step) + '秒';
 }
 function refreshTimelineCount() {
   /* 头部不再展示动作计数，保留空实现供既有调用点使用 */
@@ -122,6 +135,7 @@ function timelineAppend(node) {
 function finishTimeline(status = 'ok') {
   const t = S.timeline;
   if (!t) return;
+  stampRoundSecs(S.activeStep);
   t.dataset.status = status;
   t._meta.textContent = ' · ' + timelineSeconds(t) + '秒';
   t._title.textContent = status === 'fail' ? '执行失败' : '执行完成';
@@ -141,12 +155,9 @@ function closeThinking() {
   const t = S.think;
   t.el.dataset.status = 'ok';
   t.el.open = false;
-  t.sum.textContent = '已思考' + (t.snippet ? ' · ' + t.snippet : '');
+  const secs = Math.max(0, Math.round((Date.now() - t.startedAt) / 1000));
+  t.sum.textContent = '已思考' + (t.snippet ? ' · ' + t.snippet : '') + ' · ' + secs + '秒';
   S.think = null;
-}
-function endTimelineForNarration() {
-  if (S.timeline) finishTimeline('ok');
-  closeThinking();
 }
 
 function resetStepTracking() {
@@ -231,11 +242,15 @@ function ensureAgentStep(round) {
     updateTurnSummary();
     return S.activeStep;
   }
+  stampRoundSecs(S.activeStep);
   const step = el('details', 'card agent-step');
   step.open = true;
   step._round = number;
+  step._roundStart = Date.now();
   const head = el('summary', 'agent-step-head');
   head.appendChild(el('span', 'agent-step-title', '轮次 ' + number));
+  const secsEl = el('span', 'agent-step-secs', ' · 0秒');
+  head.appendChild(secsEl);
   const labelEl = el('span', 'agent-step-label', '文件变更');
   head.appendChild(labelEl);
   const stats = el('span', 'agent-step-stats hidden');
@@ -248,6 +263,7 @@ function ensureAgentStep(round) {
   body.appendChild(list);
   step.append(head, body);
   step._label = labelEl;
+  step._secs = secsEl;
   step._stats = stats;
   step._add = stats.querySelector('.add');
   step._del = stats.querySelector('.del');
@@ -764,6 +780,7 @@ function finalizeTurnSteps(turnRounds, status = 'ok') {
   const rounds = S.stepList.map((step) => step._round).filter(Boolean);
   const total = Math.max(1, Number(turnRounds) || 1, ...rounds);
   S.stepList.forEach((step) => {
+    stampRoundSecs(step);
     step._step.textContent = '轮次 ' + step._round + '/' + total;
     updateAgentStep(step);
     step.open = false;
@@ -1389,13 +1406,18 @@ function handle(name, p) {
       closeCompletedSteps();
       const mid = p.message_id || 'a';
       if (!S.live[mid]) {
-        endTimelineForNarration();
+        closeThinking();
         const r = el('div', 'row assistant');
         r.appendChild(el('div', 'who', 'agent'));
         const b = el('div', 'body md');
         r.appendChild(b);
         addMsgActs(r, b, 'assistant');
-        push(r);
+        if (S.timeline) {
+          S.timeline._body.appendChild(r);
+          scrollStick();
+        } else {
+          push(r);
+        }
         S.live[mid] = { row: r, body: b, raw: '', raf: 0 };
       }
       const live = S.live[mid];
@@ -1413,7 +1435,7 @@ function handle(name, p) {
         const pre = el('pre');
         d.append(sum, pre);
         timelineAppend(d);
-        S.think = { el: d, pre: pre, raw: '', sum: sum, snippet: '' };
+        S.think = { el: d, pre: pre, raw: '', sum: sum, snippet: '', startedAt: Date.now() };
       }
       S.think.raw += (p.delta || p.text || '');
       S.think.pre.textContent = S.think.raw;
@@ -1424,7 +1446,7 @@ function handle(name, p) {
     case 'message':
       if (p.role === 'assistant') {
         closeCompletedSteps();
-        endTimelineForNarration();
+        closeThinking();
       }
       if (p.role === 'assistant' && p.message_id && S.live[p.message_id]) {
         const live = S.live[p.message_id];
@@ -1434,9 +1456,10 @@ function handle(name, p) {
         delete S.live[p.message_id];
       } else if (p.role === 'assistant' && p.content) {
         hideWelcome();
-        const b = row('assistant', 'agent', '');
+        const b = row('assistant', 'agent', '', S.timeline ? S.timeline._body : null);
         b.classList.add('md');
         mdBody(b, p.content);
+        if (S.timeline) scrollStick();
       }
       break;
     case 'budget': paintBudget(p); break;
