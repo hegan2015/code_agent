@@ -398,15 +398,14 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   color: var(--dim2); font-size: 10px; letter-spacing: .6px; text-transform: uppercase;
 }
 .chg-sec-meta { text-transform: none; letter-spacing: 0; }
-.chg-steps, .chg-files { display: flex; flex-direction: column; gap: 6px; }
-.chg-step, .chg-file {
+.chg-files { display: flex; flex-direction: column; gap: 6px; }
+.chg-file {
   display: grid; align-items: center; gap: 8px; padding: 7px 8px; text-align: left;
   border: 1px solid var(--line); border-radius: 8px; background: var(--panel2);
   color: inherit; font: inherit; cursor: pointer;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
 }
-.chg-step { grid-template-columns: 12px minmax(0, 1fr) auto auto; }
-.chg-file { grid-template-columns: auto auto minmax(0, 1fr) auto; }
-.chg-step:hover, .chg-file:hover { border-color: var(--line2); background: var(--panel3); }
+.chg-file:hover { border-color: var(--line2); background: var(--panel3); }
 .chg-file[aria-current="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel2)); }
 .chg-file[data-disabled="true"] { cursor: default; opacity: .75; }
 .chg-file[data-disabled="true"]:hover { border-color: var(--line); background: var(--panel2); }
@@ -414,18 +413,9 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   width: 13px; height: 13px; margin: 0; accent-color: var(--accent); cursor: pointer; flex: none;
 }
 .chg-check:disabled { cursor: default; opacity: .4; }
-.chg-step-revert {
-  background: var(--panel2); border: 1px solid var(--line2); color: var(--dim); border-radius: 6px;
-  width: 22px; height: 22px; padding: 0; font-size: 12px; line-height: 1; font-weight: 400; cursor: pointer;
-}
-.chg-step-revert:hover { color: var(--warn); border-color: var(--warn); filter: none; background: color-mix(in srgb, var(--warn) 12%, var(--panel2)); }
-.chg-step-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
-.chg-step[data-status="ok"] .chg-step-dot { background: var(--ok); }
-.chg-step[data-status="fail"] .chg-step-dot { background: var(--err); }
-.chg-step-main, .chg-file-main { min-width: 0; display: block; }
-.chg-step-title { display: block; color: var(--fg); font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.chg-step-sub, .chg-file-sub { display: block; color: var(--dim2); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.chg-step-stats, .chg-file-stats { display: flex; gap: 6px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.chg-file-main { min-width: 0; display: block; }
+.chg-file-sub { display: block; color: var(--dim2); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chg-file-stats { display: flex; gap: 6px; font-size: 11px; font-variant-numeric: tabular-nums; }
 .chg-file-path { display: block; color: var(--fg); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chg-file-kind {
   flex: none; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 5px;

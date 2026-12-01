@@ -163,6 +163,7 @@ function resetStepTracking() {
   S.turnFinished = false;
   S.hasTools = false;
   S.turnTools = new Set();
+  S.todos = [];
   S.chg.unchecked = new Set();
   S.planCard = null;
   $('turnSummary').classList.add('hidden');
@@ -406,9 +407,6 @@ function turnStatus() {
   if (S.turnFinished) return { key: failed ? 'fail' : 'ok', text: failed ? '失败' : '已完成', failed };
   return { key: 'running', text: '运行中', failed };
 }
-function chgStepTotal() {
-  return Math.max(1, Number(S.turnTotal) || 0, ...S.stepList.map((step) => step._round || 1));
-}
 function renderChangesPanel() {
   if (!S.chg.open) return;
   const changes = collectTurnChanges();
@@ -425,8 +423,6 @@ function renderChangesPanel() {
     if (value !== undefined) c.appendChild(el('b', null, String(value)));
     head.appendChild(c);
   };
-  const total = chgStepTotal();
-  chip('轮次', S.turnFinished ? total + '/' + total : Math.min(Math.max(1, S.activeRound || 1), total));
   chip('工具', S.turnTools.size);
   chip('文件', changes.files.length);
   if (changes.files.length) {
@@ -436,49 +432,6 @@ function renderChangesPanel() {
     head.appendChild(diffChip);
   }
   if (status.failed) chip('失败', status.failed);
-
-  const stepsBox = $('chgSteps');
-  stepsBox.textContent = '';
-  $('chgStepMeta').textContent = S.stepList.length ? S.stepList.length + ' 步' : '';
-  if (!S.stepList.length) {
-    stepsBox.appendChild(el('div', 'chg-empty',
-      S.hasTools ? '本轮暂无文件变更，工具调用 ' + S.turnTools.size + ' 次。' : '本轮尚未开始。'));
-  }
-  S.stepList.forEach((step) => {
-    const stats = summarizeFileChanges([...step._list.querySelectorAll('.change-item')]);
-    const rowEl = el('div', 'chg-step');
-    rowEl.setAttribute('role', 'button');
-    rowEl.tabIndex = 0;
-    rowEl.dataset.status = step.dataset.status || 'running';
-    rowEl.appendChild(el('span', 'chg-step-dot'));
-    const main = el('span', 'chg-step-main');
-    main.appendChild(el('span', 'chg-step-title', '轮次 ' + step._round + '/' + total));
-    main.appendChild(el('span', 'chg-step-sub', stats.count ? stats.count + ' 个文件 · '
-      + (step.dataset.status === 'running' ? '进行中' : step.dataset.status === 'fail' ? '有失败' : '完成')
-      : '无文件变更'));
-    rowEl.appendChild(main);
-    const statsEl = el('span', 'chg-step-stats');
-    statsEl.appendChild(el('span', 'change-stat add', '+' + stats.added));
-    statsEl.appendChild(el('span', 'change-stat del', '−' + stats.removed));
-    rowEl.appendChild(statsEl);
-    const from = stepCheckpointRound(step);
-    if (from != null) {
-      const rv = el('button', 'chg-step-revert', '↺');
-      rv.type = 'button';
-      rv.title = '回退：恢复轮次 ' + from + ' 及之后每次写入前的文件快照';
-      rv.setAttribute('aria-label', '回退到轮次 ' + from + ' 之前');
-      rv.onclick = (ev) => { ev.stopPropagation(); revertToRound(from); };
-      rowEl.appendChild(rv);
-    }
-    const go = () => {
-      closeChangesPanel();
-      step.open = true;
-      step.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    };
-    rowEl.onclick = (ev) => { if (ev.target.closest('.chg-step-revert')) return; go(); };
-    rowEl.onkeydown = (ev) => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); go(); } };
-    stepsBox.appendChild(rowEl);
-  });
 
   const rows = [];
   changes.files.forEach((f) => rows.push({
@@ -553,24 +506,7 @@ function renderChangesPanel() {
   renderCommitMeta();
 }
 
-/* ── 变更闭环：回退与提交 ─────────────────────────── */
-function stepCheckpointRound(step) {
-  const rounds = [];
-  [...step._list.querySelectorAll('.change-item')].forEach((item) => {
-    if (item.classList.contains('ok') && item._change && typeof item._change.checkpoint === 'number') {
-      rounds.push(item._change.checkpoint);
-    }
-  });
-  return rounds.length ? Math.min(...rounds) : null;
-}
-async function revertToRound(from) {
-  const ok = window.confirm('回退会把工作区文件恢复到「轮次 ' + from + '」及之后每次写入前的快照：\n\n'
-    + '· 已写入的内容会被覆盖\n· 之后新建的文件会被删除\n· 该操作无法撤销（快照保留，可重复回退）\n\n确认回退？');
-  if (!ok) return;
-  try {
-    await api('/sessions/' + S.id + '/checkpoints/' + from + '/revert', { method: 'POST' });
-  } catch (e) { row('error', '回退失败', e.message); }
-}
+/* ── 变更闭环：勾选提交 ───────────────────────────── */
 function selectedCommitFiles() {
   return collectTurnChanges().files.map((f) => f.path).filter((p) => !S.chg.unchecked.has(p));
 }
