@@ -36,7 +36,9 @@ public class TodoListTool implements Tool {
         todos.put("type", "array");
         todos.put("description", "全量覆盖写入");
         todos.put("items", items);
-        return Schemas.spec(name(), "维护本会话待办清单，全量覆盖。同时 in_progress 至多 1 条。待办不受上下文压缩影响。",
+        return Schemas.spec(name(), "维护本会话待办清单，全量覆盖。同时 in_progress 至多 1 条。"
+                        + "状态逐项即时提交：开始一项前置 in_progress，完成一项立即置 completed，"
+                        + "不要攒到最后统一更新。待办不受上下文压缩影响。",
                 Schemas.props("todos", todos), List.of("todos"));
     }
 
