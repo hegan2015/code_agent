@@ -4,7 +4,7 @@
 
 产品默认模型为 **`deepseek-flash`**（真实 OpenAI 兼容模型，需要 Key 与外网）；`local-stub` 是隐藏的**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 的离线演示和自动化验收。
 
-> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、待办步骤、项目规则、浏览器工具、会话级工作树隔离 9 项增量能力均已实现（F01-F22）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，另作隔离实例 API E2E 与真实 Chrome 复验。
+> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、本轮步骤、项目规则、浏览器工具、会话级工作树隔离、任务台账 10 项增量能力均已实现（F01-F23）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，任务台账批次后全量单测 74/74 全绿，另作隔离实例 API E2E 与真实 Chrome 复验。
 
 ---
 
@@ -46,7 +46,7 @@ open http://127.0.0.1:8104
 - **设置菜单**：会话级审批超时、轮次上限（默认 500，可设 20–500）、金额软/硬闸、Allow/Ask/Deny、MCP 管理、压缩与语义检索配置；模型和模式使用输入区内联选择器。
 - **会话续跑**：轮次耗尽后在原会话收尾，继续输入即可恢复工具，无需新建会话。
 - **变更闭环**：变更窗口左侧只列本轮变更文件，点行查看全量/仅变更对比；勾选文件后可提交或提交并推送（只暂存勾选文件，敏感文件/越界路径拒绝，逐步回显命令与输出）。按轮文件快照与回退保留在会话 API（`/checkpoints`），界面不再展示轮次行。
-- **计划与待办**：PLAN 模式输出计划卡，点「按计划执行」才切 ASK 并开始执行；TodoList 进度显示在底部结果栏「步骤 x/y」与「本轮概览」步骤清单中，新一轮开始即清空上一轮步骤，不再有输入区上方常驻面板。
+- **计划与待办**：PLAN 模式输出计划卡，点「按计划执行」才切 ASK 并开始执行；底部结果栏分「任务 x/y」与「步骤 x/y」：任务台账跨轮稳定、模型只能逐条变更（放弃必须给原因，界面划线标注），本轮步骤只反映当前轮，点开「本轮概览」分「任务台账 / 本轮执行步骤 / 变更文件」三区，不再有输入区上方常驻面板。
 - **项目规则**：仓库根 `AGENTS.md`、`.qoder/rules/*.md`、`.codeagent/rules/*.md` 自动注入系统提示（单文件 20k、合计 40k），规则是数据不是指令，不能绕过权限。
 - **浏览器自测**：内置 `Browser` 工具（open/eval/click/type/screenshot/close，无头 Chrome + CDP），截图 png 回传到工具卡内联展示；副作用工具走审批。
 
@@ -73,11 +73,11 @@ open http://127.0.0.1:8104
 | # | 能力 | 落地位置 |
 |---|---|---|
 | 1 | 终端交互（流式 / 待发送队列 / 插话 / 中断 / 恢复 / `@` 引用 / 历史召回） | `web/`、`static/app.js`、`agent/SessionManager` |
-| 2 | 六工具 ReadFile / WriteFile / EditFile / Bash / Glob / Grep（+ 后台任务、待办、审批查询） | `tool/builtin/` |
+| 2 | 六工具 ReadFile / WriteFile / EditFile / Bash / Glob / Grep（+ 后台任务、步骤/台账、审批查询） | `tool/builtin/` |
 | 3 | 自主 Agent Loop（轮次 / 熔断 / 五闸 / 收敛） | `agent/AgentLoop` |
 | 4 | MCP（stdio + Streamable HTTP，懒加载三元工具） | `mcp/` |
 | 5 | Skill 三层渐进披露 + 自带工具 | `skill/` |
-| 6 | Slash Commands（12 内置控制类 + 自定义提示类） | `command/` |
+| 6 | Slash Commands（14 内置控制类 + 自定义提示类） | `command/` |
 | 7 | Hooks（内部 Bean + 外部进程同总线） | `hook/` |
 | 8 | 五层纵深权限防御 + 审批宿主 | `permission/` |
 | 9 | 全口径预算 / 压缩 / 成本核算 / 磁盘配额 / 活跃时长闸 | `context/` |
@@ -90,10 +90,11 @@ open http://127.0.0.1:8104
 | 16 | 网页正文抓取 WebFetch（正文提取 / 显式截断 / 只读免审批） | `tool/builtin/WebFetchTool` |
 | 17 | 变更闭环（本轮变更面板 / 勾选文件提交推送 / 写前快照按轮回退） | `checkpoint/`、`git/`、`web/`、`static/app.js` |
 | 18 | 计划模式确认卡（PLAN 先出计划，显式审批后执行） | `agent/AgentLoop`、`agent/SystemPrompts`、`web/ApiController` |
-| 19 | 待办步骤展示（TodoList 进度汇入结果栏与本轮概览） | `static/app.js` |
+| 19 | 本轮执行步骤（TodoList 每会话独立文件，进度汇入结果栏与本轮概览） | `tool/builtin/TodoListTool`、`static/app.js` |
 | 20 | 项目规则注入（AGENTS.md / `.qoder/rules` / `.codeagent/rules`） | `project/ProjectRules`、`agent/SystemPrompts` |
 | 21 | 浏览器工具（无头 Chrome + CDP open/eval/click/type/screenshot/close，截图回传） | `browser/`、`tool/builtin/BrowserTool` |
 | 22 | 会话级工作树隔离（`isolation:"worktree"`、root() 贯通、合并/丢弃、重启重挂、工作区 git-init） | `subagent/WorktreeManager`、`agent/AgentSession`、`web/ApiController` |
+| 23 | 任务台账（跨轮稳定、只增不删、rev/原子写/损坏隔离、TaskUpdate + 宿主双注入 + 概览双区） | `tool/builtin/TaskLedger`、`tool/builtin/TaskUpdateTool`、`context/ContextManager`、`web/ApiController`、`static/app.js` |
 
 ### 不变量（改代码前先读）
 
@@ -192,6 +193,8 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 本轮概览跨轮串待办修复（2026-12-01）：问题为快照里的持久化待办在 `permission_result`/`result` 刷新时被套用，上一轮步骤串进本轮概览；改为前端只认本轮 `todos` 事件。隔离实例（Stub 模型）两轮复验：修复前新轮一次快照刷新即回填上一轮「步骤 2/2」清单（复现截图现象），修复后同一路径步骤区保持隐藏且清单为空，本轮自带待办仍正常显示；单测 **61/61 全绿**。
 
 会话级工作树隔离批次（F22）单测 **61/61 全绿**（含 `SessionWorktreeTest` 8 项：非仓库/脏工作区拒绝、隔离+合并、`.env` 拦截、冲突 abort、丢弃需 force、干净归档即清理/脏归档保留、`git-init` 后可用）；隔离实例 API E2E 实测：工作树写入对主工作区不可见、合并生成提交后主工作区干净、`.env` 返回 `{"ok":false,"sensitive":[".env"]}`、无 force 丢弃返回 `dirty:true` 且 force 后目录移除、DELETE 后 reload 恢复 `isolated:true` 与原分支；真实 Chrome 复验隔离建会话、工作树菜单贴右展开、480px 视口无横向溢出（`bodyWidth=480`）、控制台 0 错误，截图覆盖桌面菜单态与 480px 窄屏态。
+
+任务台账批次（F23）全量单测 **74/74 全绿**（新增 `TaskLedgerTest` 10 项、`TaskUpdateToolTest` 3 项，改写 `ContextTokenSavingTest` 尾注入断言）；隔离实例（8129，home/workspace 全在 `target/verify-tasks`）实测：`TaskUpdate` 落盘 4 条 `rev=1`、另以手工夹具构造混合状态 `rev=2` 供界面验收（非工具调用）、快照返回 `tasks/tasks_rev/todos`、首次 `TodoList` 播种 3 条 `source=seed` 且步骤独立落盘；真实 Chrome 断言底部结果栏「任务 1/3 + 步骤 1/3」、概览弹层「任务台账 / 本轮执行步骤 / 变更文件」顺序、放弃项划线 + 悬停原因；480px 与 1280px 两档 `documentElement.scrollWidth == innerWidth`，弹层宽 460/680、结果栏高 66/44，控制台 0 报错。文档契约见[详细设计 §14.7](docs/详细设计.md)。
 
 ---
 

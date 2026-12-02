@@ -117,30 +117,37 @@ class ContextTokenSavingTest {
     }
 
     @Test
-    void todoTailInjectedOnlyWhenNeeded() {
-        assertTrue(ContextManager.shouldInjectTodos(true, false, false), "本轮首轮必须注入");
-        assertFalse(ContextManager.shouldInjectTodos(false, false, false), "内容未变且非首轮不重复注入");
-        assertTrue(ContextManager.shouldInjectTodos(false, false, true), "内容变化必须注入");
-        assertTrue(ContextManager.shouldInjectTodos(false, true, false), "摘要压缩丢失历史后必须重注入");
+    void hostTailInjectedOnlyWhenNeeded() {
+        assertTrue(ContextManager.shouldInjectHostTail(true, false, false), "本轮首轮必须注入");
+        assertFalse(ContextManager.shouldInjectHostTail(false, false, false), "内容未变且非首轮不重复注入");
+        assertTrue(ContextManager.shouldInjectHostTail(false, false, true), "内容变化必须注入");
+        assertTrue(ContextManager.shouldInjectHostTail(false, true, false), "摘要压缩丢失历史后必须重注入");
     }
 
     @Test
-    void todosGoToHostTailNotSystemPrompt() throws Exception {
+    void ledgerAndStepsGoToHostTailNotSystemPrompt() throws Exception {
         Path ws = Files.createDirectories(temp.resolve("ws"));
-        Files.createDirectories(ws.resolve(".codeagent"));
-        Files.writeString(ws.resolve(".codeagent/todos.json"),
+        Files.createDirectories(ws.resolve(".codeagent/tasks"));
+        Files.writeString(ws.resolve(".codeagent/tasks/s1.json"),
+                "{\"version\":1,\"rev\":3,\"tasks\":[{\"id\":\"t_1\",\"content\":\"任务乙\",\"status\":\"pending\"}]}");
+        Files.createDirectories(ws.resolve(".codeagent/todos"));
+        Files.writeString(ws.resolve(".codeagent/todos/s1.json"),
                 "[{\"content\":\"步骤甲\",\"status\":\"in_progress\"}]");
         AgentSession s = new AgentSession("s1", ws, "local-stub");
 
-        String tail = ContextManager.hostTodos(s);
+        String tail = ContextManager.hostTail(s);
         assertTrue(tail.startsWith("[宿主注入]"));
-        assertTrue(tail.contains("- [in_progress] 步骤甲"));
+        assertTrue(tail.contains("- [pending] 任务乙（t_1）"), "台账必须注入宿主尾");
+        assertTrue(tail.contains("[本轮执行步骤]"));
+        assertTrue(tail.contains("- [in_progress] 步骤甲"), "本轮步骤必须注入宿主尾");
 
         ToolContext ctx = new ToolContext(s, ws, s.additionalDirectories);
         assertFalse(SystemPrompts.main(s, ctx, "", "").contains("步骤甲"),
                 "系统提示不得再携带待办，否则 prompt cache 前缀每轮失效");
 
-        Files.delete(ws.resolve(".codeagent/todos.json"));
-        assertEquals("", ContextManager.hostTodos(s));
+        Files.delete(ws.resolve(".codeagent/todos/s1.json"));
+        String onlyLedger = ContextManager.hostTail(s);
+        assertTrue(onlyLedger.contains("任务乙"), "步骤清空后仍注入台账");
+        assertFalse(onlyLedger.contains("[本轮执行步骤]"), "无步骤时不得出现空步骤段");
     }
 }

@@ -1090,6 +1090,8 @@ details.card > summary.head:hover { background: var(--panel2); }
 .summary-step-completed .summary-step-mark { color: var(--ok); }
 .summary-step-completed .summary-step-text { color: var(--dim2); }
 .summary-step-in_progress .summary-step-mark { color: var(--accent); }
+.summary-step-dropped .summary-step-mark { color: var(--dim2); }
+.summary-step-dropped .summary-step-text { color: var(--dim2); text-decoration: line-through; }
 .summary-step-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-summary-file-list { padding: 4px 12px 8px; }
 .summary-file {

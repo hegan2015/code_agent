@@ -1,0 +1,506 @@
+package com.codeagent.tool.builtin;
+
+import com.codeagent.tool.ToolContext;
+import com.codeagent.util.Json;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * 会话任务台账：跨轮稳定、只增改/标记放弃，不存在整体覆盖删除的入口。
+ * 与 TodoList（本轮执行步骤）分离，杜绝模型重写清单导致任务静默消失。
+ * 落盘 <workspace>/.codeagent/tasks/<sessionId>.json，按会话隔离。
+ */
+public final class TaskLedger {
+
+    public static final int MAX_TASKS = 200;
+    public static final int MAX_TEXT = 500;
+    public static final List<String> STATUSES = List.of("pending", "in_progress", "completed", "dropped");
+
+    private static final Map<String, Object> LOCKS = new ConcurrentHashMap<>();
+
+    private TaskLedger() {
+    }
+
+    public record Ledger(int rev, List<Map<String, Object>> tasks, String warning) {
+        public static Ledger empty() {
+            return new Ledger(0, List.of(), null);
+        }
+    }
+
+    public record Applied(int rev, List<Map<String, Object>> tasks, List<String> notes) {
+    }
+
+    public static class LedgerException extends RuntimeException {
+        public LedgerException(String message) {
+            super(message);
+        }
+    }
+
+    public static Path dir(Path workspace) {
+        return workspace.resolve(".codeagent/tasks");
+    }
+
+    public static Path file(Path workspace, String sessionId) {
+        return dir(workspace).resolve(safeId(sessionId) + ".json");
+    }
+
+    public static Path file(ToolContext ctx) {
+        return file(ctx.session.workspace, ctx.sessionId());
+    }
+
+    private static String safeId(String sessionId) {
+        if (sessionId == null || !sessionId.matches("[A-Za-z0-9_-]+")) {
+            throw new IllegalArgumentException("非法会话 id:" + sessionId);
+        }
+        return sessionId;
+    }
+
+    private static Object lock(Path file) {
+        return LOCKS.computeIfAbsent(file.toAbsolutePath().normalize().toString(), k -> new Object());
+    }
+
+    public static Ledger load(Path workspace, String sessionId) {
+        Path f = file(workspace, sessionId);
+        synchronized (lock(f)) {
+            migrateLegacy(workspace, sessionId);
+            return read(f);
+        }
+    }
+
+    /** 旧工作区级 todos.json 一次性迁移为台账；只迁一次，不删原文件。 */
+    private static void migrateLegacy(Path workspace, String sessionId) {
+        Path marker = dir(workspace).resolve(".legacy-migrated");
+        Path legacy = workspace.resolve(".codeagent/todos.json");
+        synchronized (lock(marker)) {
+            if (Files.exists(marker) || !Files.exists(legacy)) {
+                return;
+            }
+            try {
+                Path f = file(workspace, sessionId);
+                if (!Files.exists(f)) {
+                    List<Map<String, Object>> steps = TodoListTool.loadList(legacy);
+                    if (!steps.isEmpty()) {
+                        write(f, 1, fromSteps(steps, "migrated", 0));
+                    }
+                }
+                Files.createDirectories(dir(workspace));
+                Files.writeString(marker, Instant.now().toString(),
+                        StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            } catch (Exception ignored) {
+                // 迁移失败不阻断会话：下次访问会重试
+            }
+        }
+    }
+
+    /** 首次 TodoList 种子：台账文件不存在时，把本轮清单一次性导入台账。返回告警（无动作返回 null）。 */
+    public static String seedIfEmpty(ToolContext ctx, List<Map<String, Object>> steps) {
+        Path f = file(ctx);
+        synchronized (lock(f)) {
+            if (Files.exists(f) || steps == null || steps.isEmpty()) {
+                return null;
+            }
+            try {
+                write(f, 1, fromSteps(steps, "seed", ctx.session.rounds.get()));
+                return "台账为空，已按本轮清单初始化任务台账（之后 TodoList 不再改动台账，请用 TaskUpdate 维护）";
+            } catch (Exception e) {
+                return "任务台账初始化失败：" + e.getMessage();
+            }
+        }
+    }
+
+    private static List<Map<String, Object>> fromSteps(List<Map<String, Object>> steps, String source, int round) {
+        List<Map<String, Object>> tasks = new ArrayList<>();
+        boolean inProgress = false;
+        String now = Instant.now().toString();
+        for (Map<String, Object> step : steps) {
+            if (step == null) {
+                continue;
+            }
+            String content = text(step.get("content"));
+            if (content.isBlank() || tasks.size() >= MAX_TASKS) {
+                continue;
+            }
+            String status = text(step.get("status"));
+            if (!STATUSES.contains(status) || "dropped".equals(status)) {
+                status = "pending";
+            }
+            if ("in_progress".equals(status)) {
+                if (inProgress) {
+                    status = "pending";
+                } else {
+                    inProgress = true;
+                }
+            }
+            tasks.add(newTask(content, status, source, round, now));
+        }
+        return tasks;
+    }
+
+    public static Applied apply(ToolContext ctx, List<Map<String, Object>> ops) {
+        if (ops == null || ops.isEmpty()) {
+            throw new LedgerException("operations 不能为空。至少提交一个 add / update / drop / reopen 操作。");
+        }
+        Path f = file(ctx);
+        synchronized (lock(f)) {
+            migrateLegacy(ctx.session.workspace, ctx.sessionId());
+            Ledger led = read(f);
+            List<Map<String, Object>> tasks = new ArrayList<>();
+            for (Map<String, Object> t : led.tasks()) {
+                tasks.add(new LinkedHashMap<>(t));
+            }
+            List<String> notes = new ArrayList<>();
+            int round = ctx.session.rounds.get();
+            String now = Instant.now().toString();
+            for (Map<String, Object> op : ops) {
+                if (op == null) {
+                    throw new LedgerException("operations 每项必须是对象。");
+                }
+                String kind = text(op.get("op"));
+                switch (kind) {
+                    case "add" -> add(tasks, op, round, now, notes);
+                    case "update" -> update(tasks, op, round, now, notes);
+                    case "drop" -> drop(tasks, op, round, now, notes);
+                    case "reopen" -> reopen(tasks, op, round, now, notes);
+                    default -> throw new LedgerException("未知 op：" + kind
+                            + "。只能是 add / update / drop / reopen。");
+                }
+            }
+            validate(tasks);
+            int rev = led.rev() + 1;
+            try {
+                write(f, rev, tasks);
+            } catch (Exception e) {
+                throw new LedgerException("任务台账落盘失败：" + e.getMessage());
+            }
+            return new Applied(rev, tasks, notes);
+        }
+    }
+
+    private static void add(List<Map<String, Object>> tasks, Map<String, Object> op, int round, String now,
+                            List<String> notes) {
+        String content = text(op.get("content"));
+        if (content.isBlank()) {
+            throw new LedgerException("add 需要非空 content。");
+        }
+        requireLength(content, "content");
+        String norm = normalize(content);
+        for (Map<String, Object> t : tasks) {
+            if (!"dropped".equals(text(t.get("status"))) && normalize(text(t.get("content"))).equals(norm)) {
+                notes.add("已存在，未重复添加：" + t.get("id") + "（" + content + "）");
+                return;
+            }
+        }
+        if (tasks.size() >= MAX_TASKS) {
+            throw new LedgerException("任务数已达上限 " + MAX_TASKS + "，请先完成或放弃部分任务。");
+        }
+        Map<String, Object> task = newTask(content, "pending", "taskupdate", round, now);
+        String note = text(op.get("note"));
+        if (!note.isBlank()) {
+            requireLength(note, "note");
+            task.put("note", note);
+        }
+        tasks.add(task);
+        notes.add("新增 " + task.get("id") + "：" + content);
+    }
+
+    private static void update(List<Map<String, Object>> tasks, Map<String, Object> op, int round, String now,
+                               List<String> notes) {
+        Map<String, Object> task = find(tasks, op);
+        if ("dropped".equals(text(task.get("status")))) {
+            throw new LedgerException("任务 " + task.get("id") + " 已放弃，不能用 update 修改；如需恢复请用 reopen。");
+        }
+        boolean changed = false;
+        if (op.containsKey("status")) {
+            String status = text(op.get("status"));
+            if (!STATUSES.contains(status) || "dropped".equals(status)) {
+                throw new LedgerException("status 只能是 pending / in_progress / completed；放弃任务请用 drop。");
+            }
+            task.put("status", status);
+            changed = true;
+        }
+        if (op.containsKey("content")) {
+            String content = text(op.get("content"));
+            if (content.isBlank()) {
+                throw new LedgerException("update 的 content 不能为空。");
+            }
+            requireLength(content, "content");
+            task.put("content", content);
+            changed = true;
+        }
+        if (op.containsKey("note")) {
+            String note = text(op.get("note"));
+            requireLength(note, "note");
+            task.put("note", note);
+            changed = true;
+        }
+        if (!changed) {
+            notes.add("无字段变更：" + task.get("id"));
+            return;
+        }
+        task.put("updated_round", round);
+        task.put("updated_at", now);
+        notes.add("更新 " + task.get("id") + "：" + task.get("status") + " · " + task.get("content"));
+    }
+
+    private static void drop(List<Map<String, Object>> tasks, Map<String, Object> op, int round, String now,
+                             List<String> notes) {
+        Map<String, Object> task = find(tasks, op);
+        String reason = text(op.get("reason"));
+        if (reason.isBlank()) {
+            throw new LedgerException("drop 必须提供非空 reason。任务不会被删除，只会标记为 dropped；"
+                    + "请说明放弃原因，例如「用户确认本期不做」。");
+        }
+        requireLength(reason, "reason");
+        if ("dropped".equals(text(task.get("status")))) {
+            notes.add("任务已处于 dropped，未重复处理：" + task.get("id"));
+            return;
+        }
+        task.put("status", "dropped");
+        task.put("drop_reason", reason);
+        task.put("updated_round", round);
+        task.put("updated_at", now);
+        notes.add("已放弃 " + task.get("id") + "：" + task.get("content") + "（理由：" + reason + "）");
+    }
+
+    private static void reopen(List<Map<String, Object>> tasks, Map<String, Object> op, int round, String now,
+                               List<String> notes) {
+        Map<String, Object> task = find(tasks, op);
+        if (!"dropped".equals(text(task.get("status")))) {
+            throw new LedgerException("只有 dropped 任务需要 reopen；" + task.get("id")
+                    + " 当前状态是 " + task.get("status") + "。");
+        }
+        task.put("status", "pending");
+        task.put("drop_reason", "");
+        task.put("updated_round", round);
+        task.put("updated_at", now);
+        notes.add("已恢复 " + task.get("id") + "：" + task.get("content"));
+    }
+
+    private static void validate(List<Map<String, Object>> tasks) {
+        if (tasks.size() > MAX_TASKS) {
+            throw new LedgerException("任务数超过上限 " + MAX_TASKS + "。");
+        }
+        List<String> inProgress = new ArrayList<>();
+        for (Map<String, Object> t : tasks) {
+            if ("in_progress".equals(text(t.get("status")))) {
+                inProgress.add(String.valueOf(t.get("id")));
+            }
+        }
+        if (inProgress.size() > 1) {
+            throw new LedgerException("同时 in_progress 有 " + inProgress.size() + " 条" + inProgress
+                    + "，至多 1 条。请先把其他任务置为 completed / pending。");
+        }
+    }
+
+    private static Map<String, Object> find(List<Map<String, Object>> tasks, Map<String, Object> op) {
+        String id = text(op.get("id"));
+        if (id.isBlank()) {
+            throw new LedgerException("该操作缺少 id。");
+        }
+        for (Map<String, Object> t : tasks) {
+            if (id.equals(t.get("id"))) {
+                return t;
+            }
+        }
+        StringBuilder ids = new StringBuilder();
+        for (int i = 0; i < tasks.size() && i < 12; i++) {
+            Map<String, Object> t = tasks.get(i);
+            if (ids.length() > 0) {
+                ids.append("、");
+            }
+            ids.append(t.get("id")).append("(").append(t.get("content")).append(")");
+        }
+        throw new LedgerException("未知任务 id：" + id + "。当前任务："
+                + (ids.length() == 0 ? "空" : ids.toString()));
+    }
+
+    private static Map<String, Object> newTask(String content, String status, String source, int round, String now) {
+        Map<String, Object> t = new LinkedHashMap<>();
+        t.put("id", "t_" + UUID.randomUUID().toString().substring(0, 8));
+        t.put("content", content);
+        t.put("status", status);
+        t.put("note", "");
+        t.put("source", source);
+        t.put("drop_reason", "");
+        t.put("created_round", round);
+        t.put("updated_round", round);
+        t.put("created_at", now);
+        t.put("updated_at", now);
+        return t;
+    }
+
+    private static void requireLength(String text, String field) {
+        if (text.length() > MAX_TEXT) {
+            throw new LedgerException(field + " 超过 " + MAX_TEXT + " 字符，请精简。");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Ledger read(Path f) {
+        if (!Files.exists(f)) {
+            return Ledger.empty();
+        }
+        try {
+            Object o = Json.read(Files.readString(f, StandardCharsets.UTF_8));
+            if (!(o instanceof Map<?, ?> m)) {
+                return quarantine(f, "顶层不是对象");
+            }
+            List<Map<String, Object>> tasks = new ArrayList<>();
+            if (m.get("tasks") instanceof List<?> list) {
+                for (Object item : list) {
+                    if (!(item instanceof Map<?, ?> tm)) {
+                        continue;
+                    }
+                    Map<String, Object> task = normalizeTask((Map<String, Object>) tm);
+                    if (!String.valueOf(task.get("id")).isBlank()
+                            && !String.valueOf(task.get("content")).isBlank()) {
+                        tasks.add(task);
+                    }
+                }
+            }
+            int rev = m.get("rev") instanceof Number n ? n.intValue() : 0;
+            return new Ledger(rev, tasks, null);
+        } catch (Exception e) {
+            return quarantine(f, e.getMessage());
+        }
+    }
+
+    private static Map<String, Object> normalizeTask(Map<String, Object> raw) {
+        Map<String, Object> t = new LinkedHashMap<>();
+        t.put("id", text(raw.get("id")));
+        t.put("content", text(raw.get("content")));
+        String status = text(raw.get("status"));
+        t.put("status", STATUSES.contains(status) ? status : "pending");
+        t.put("note", text(raw.get("note")));
+        t.put("source", text(raw.get("source")));
+        t.put("drop_reason", text(raw.get("drop_reason")));
+        t.put("created_round", number(raw.get("created_round")));
+        t.put("updated_round", number(raw.get("updated_round")));
+        t.put("created_at", text(raw.get("created_at")));
+        t.put("updated_at", text(raw.get("updated_at")));
+        return t;
+    }
+
+    /** 损坏文件保留现场，从空台账继续，避免静默丢数据。 */
+    private static Ledger quarantine(Path f, String reason) {
+        try {
+            Files.move(f, f.resolveSibling(f.getFileName() + ".corrupt-" + System.currentTimeMillis()),
+                    StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception ignored) {
+            // 隔离失败也不阻断
+        }
+        return new Ledger(0, List.of(), "任务台账文件损坏已隔离（" + reason
+                + "），从空台账继续；原文件保留在同目录 .corrupt-*");
+    }
+
+    private static void write(Path f, int rev, List<Map<String, Object>> tasks) throws java.io.IOException {
+        Files.createDirectories(f.getParent());
+        Map<String, Object> root = new LinkedHashMap<>();
+        root.put("version", 1);
+        root.put("rev", rev);
+        root.put("tasks", tasks);
+        Path tmp = f.resolveSibling(f.getFileName() + ".tmp");
+        Files.writeString(tmp, Json.write(root), StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+        try {
+            Files.move(tmp, f, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    public static String renderSummary(int rev, List<Map<String, Object>> tasks, List<String> notes) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("任务台账 rev ").append(rev).append("：").append(countsLine(tasks)).append('\n');
+        appendTasks(sb, tasks, false);
+        for (String note : notes) {
+            sb.append("- ").append(note).append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    /** 宿主尾注入正文（不含 [宿主注入] 头）。 */
+    public static String renderHost(Ledger led) {
+        if (led.tasks().isEmpty() && led.warning() == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (led.warning() != null) {
+            sb.append("[台账告警] ").append(led.warning()).append('\n');
+        }
+        sb.append("任务 ").append(led.tasks().size()).append(" 项：").append(countsLine(led.tasks())).append('\n');
+        appendTasks(sb, led.tasks(), true);
+        return sb.toString().trim();
+    }
+
+    private static String countsLine(List<Map<String, Object>> tasks) {
+        int pending = 0, inProgress = 0, completed = 0, dropped = 0;
+        for (Map<String, Object> t : tasks) {
+            switch (text(t.get("status"))) {
+                case "in_progress" -> inProgress++;
+                case "completed" -> completed++;
+                case "dropped" -> dropped++;
+                default -> pending++;
+            }
+        }
+        return "completed " + completed + " · in_progress " + inProgress
+                + " · pending " + pending + " · dropped " + dropped;
+    }
+
+    private static void appendTasks(StringBuilder sb, List<Map<String, Object>> tasks, boolean withDroppedReason) {
+        for (String status : List.of("in_progress", "pending", "completed")) {
+            for (Map<String, Object> t : tasks) {
+                if (!status.equals(text(t.get("status")))) {
+                    continue;
+                }
+                sb.append("- [").append(status).append("] ").append(t.get("content"))
+                        .append("（").append(t.get("id")).append("）");
+                String note = text(t.get("note"));
+                if (!note.isBlank()) {
+                    sb.append(" 备注：").append(note);
+                }
+                sb.append('\n');
+            }
+        }
+        for (Map<String, Object> t : tasks) {
+            if (!"dropped".equals(text(t.get("status")))) {
+                continue;
+            }
+            sb.append("- [dropped] ").append(t.get("content")).append("（").append(t.get("id")).append("）");
+            if (withDroppedReason) {
+                String reason = text(t.get("drop_reason"));
+                if (!reason.isBlank()) {
+                    sb.append(" 理由：").append(reason);
+                }
+            }
+            sb.append('\n');
+        }
+    }
+
+    public static void clear(Path workspace, String sessionId) throws java.io.IOException {
+        Files.deleteIfExists(file(workspace, sessionId));
+    }
+
+    private static String normalize(String content) {
+        return content.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private static String text(Object o) {
+        return o == null ? "" : String.valueOf(o).trim();
+    }
+
+    private static int number(Object o) {
+        return o instanceof Number n ? n.intValue() : 0;
+    }
+}

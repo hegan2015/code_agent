@@ -16,6 +16,8 @@ import com.codeagent.skill.SkillMeta;
 import com.codeagent.skill.SkillsLoader;
 import com.codeagent.store.SessionStore;
 import com.codeagent.team.TeamRunner;
+import com.codeagent.tool.builtin.TaskLedger;
+import com.codeagent.tool.builtin.TodoListTool;
 import com.codeagent.util.Json;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -245,11 +247,39 @@ public class ApiController {
         return Map.of("session_id", id, "archived", false);
     }
 
-    /** 永久删除归档，不可恢复。 */
+    /** 永久删除归档，不可恢复。会话隔离的任务台账与执行步骤一并清理。 */
     @DeleteMapping("/archive/{id}")
     public Map<String, Object> deleteArchived(@PathVariable String id) {
+        String workspace = null;
+        for (Map<String, Object> row : store.listArchived()) {
+            if (id.equals(row.get("session_id")) && row.get("workspace") instanceof String ws) {
+                workspace = ws;
+                break;
+            }
+        }
         store.deleteArchived(id);
+        if (workspace != null) {
+            try {
+                TaskLedger.clear(Path.of(workspace), id);
+                TodoListTool.clear(Path.of(workspace), id);
+            } catch (Exception ignored) {
+                // 台账/步骤清理失败不影响归档删除结果
+            }
+        }
         return Map.of("session_id", id, "deleted", true);
+    }
+
+    /** 会话任务台账：跨轮稳定、可追溯的需求任务清单。 */
+    @GetMapping("/sessions/{id}/task-ledger")
+    public Map<String, Object> taskLedger(@PathVariable String id) {
+        AgentSession s = sessions.get(id);
+        TaskLedger.Ledger led = TaskLedger.load(s.workspace, s.id);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("session_id", s.id);
+        out.put("rev", led.rev());
+        out.put("tasks", led.tasks());
+        out.put("warning", led.warning());
+        return out;
     }
 
     /** 任务监控：本会话后台进程与 SubAgent 的统一进展清单。 */

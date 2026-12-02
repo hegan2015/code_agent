@@ -20,6 +20,7 @@ import com.codeagent.store.SessionStore;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolRegistry;
+import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.tool.builtin.TodoListTool;
 import com.codeagent.util.Json;
 import org.springframework.beans.factory.ObjectProvider;
@@ -76,7 +77,7 @@ public class BuiltinCommands {
     public List<Command> list() {
         List<Command> out = new ArrayList<>();
         out.add(Command.control("help", "命令目录与当前能力概览", "[命令名]", true, false, this::help));
-        out.add(Command.control("clear", "清空上下文与待办（保留记忆/技能/模式/模型，磁盘轨迹不删）", "", false, true, this::clear));
+        out.add(Command.control("clear", "清空上下文、任务台账与本轮步骤（保留记忆/技能/模式/模型，磁盘轨迹不删）", "", false, true, this::clear));
         out.add(Command.control("compact", "立即压缩上下文", "[聚焦指示]", false, false, this::compact));
         out.add(Command.control("model", "查看或切换模型（下一轮生效）", "[模型名]", true, false, this::model));
         out.add(Command.control("mode", "查看或切换权限模式（升权需审批）", "[ASK|AUTO|READ_ONLY|PLAN]", false, false, this::mode));
@@ -85,9 +86,10 @@ public class BuiltinCommands {
         out.add(Command.control("mcp", "MCP server 状态与重连", "[reconnect <server>]", true, false, this::mcpCmd));
         out.add(Command.control("resume", "列出或恢复历史会话", "[会话id]", false, true, this::resume));
         out.add(Command.control("cost", "本会话 token/金额/时长/磁盘全口径账单", "", true, false, this::costCmd));
-        out.add(Command.control("todo", "渲染当前待办", "", true, false, this::todo));
+        out.add(Command.control("todo", "渲染本轮执行步骤", "", true, false, this::todo));
+        out.add(Command.control("tasks", "渲染会话任务台账", "", true, false, this::tasksCmd));
         out.add(Command.control("export", "导出会话轨迹", "[md|jsonl]", true, false, this::export));
-        out.add(Command.control("clean", "清理过期 exports 与会话轨迹（先出清单再确认；memory/todos 永不删）",
+        out.add(Command.control("clean", "清理过期 exports 与会话轨迹（先出清单再确认；memory/台账/步骤永不删）",
                 "[exports|sessions]", false, true, this::clean));
         return out;
     }
@@ -113,7 +115,7 @@ public class BuiltinCommands {
             }
         }
         if (items.isEmpty()) {
-            return Command.Result.ok("没有到期产物，无需清理。memory / todos / 技能 / 命令本就不在清理范围内。",
+            return Command.Result.ok("没有到期产物，无需清理。memory / 任务台账 / 执行步骤 / 技能 / 命令本就不在清理范围内。",
                     Map.of("candidates", List.of(), "deleted", List.of()));
         }
         StringBuilder sb = new StringBuilder();
@@ -125,7 +127,7 @@ public class BuiltinCommands {
                     .append(e.get("basis")).append("）\n");
         }
         String manifest = "待清理 " + items.size() + " 项，合计 " + total + " 字节：\n" + sb
-                + "memory / todos / 技能 / 命令与用户未提交改动不在其中。";
+                + "memory / 任务台账 / 执行步骤 / 技能 / 命令与用户未提交改动不在其中。";
         if (!confirmed) {
             return Command.Result.needConfirm(manifest + "确认删除？");
         }
@@ -167,7 +169,7 @@ public class BuiltinCommands {
 
     private Command.Result clear(AgentSession s, String args, boolean confirmed) {
         if (!confirmed) {
-            return Command.Result.needConfirm("将清空上下文与待办（记忆、技能、权限模式、模型保留；磁盘轨迹不删，仍可 /resume 找回）。确认？");
+            return Command.Result.needConfirm("将清空上下文、任务台账与本轮步骤（记忆、技能、权限模式、模型保留；磁盘轨迹不删，仍可 /resume 找回）。确认？");
         }
         int beforeMsgs;
         synchronized (s.history) {
@@ -176,9 +178,11 @@ public class BuiltinCommands {
         int beforeTokens = context.budget(s, "", List.of(), "", "").total();
         sessions.clear(s);
         try {
-            Files.deleteIfExists(TodoListTool.todoFile(sessions.context(s)));
+            TodoListTool.clear(s.workspace, s.id);
+            TaskLedger.clear(s.workspace, s.id);
+            s.extra.remove("host_tail_hash");
         } catch (Exception e) {
-            return Command.Result.fail("待办清理失败：" + e.getMessage());
+            return Command.Result.fail("台账/步骤清理失败：" + e.getMessage());
         }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("messages_before", beforeMsgs);
@@ -446,8 +450,16 @@ public class BuiltinCommands {
     }
 
     private Command.Result todo(AgentSession s, String args, boolean confirmed) {
-        String rendered = TodoListTool.render(TodoListTool.todoFile(sessions.context(s)));
-        return Command.Result.ok(rendered.isBlank() ? "当前无待办。写入走 TodoList 工具。" : rendered, Map.of());
+        String rendered = TodoListTool.render(TodoListTool.stepsFile(s.workspace, s.id));
+        return Command.Result.ok(rendered.isBlank() ? "当前无执行步骤。写入走 TodoList 工具。" : rendered, Map.of());
+    }
+
+    private Command.Result tasksCmd(AgentSession s, String args, boolean confirmed) {
+        TaskLedger.Ledger ledger = TaskLedger.load(s.workspace, s.id);
+        if (ledger.tasks().isEmpty() && ledger.warning() == null) {
+            return Command.Result.ok("当前无任务台账。写入走 TaskUpdate 工具（add/update/drop/reopen）。", Map.of());
+        }
+        return Command.Result.ok(TaskLedger.renderSummary(ledger.rev(), ledger.tasks(), List.of()), Map.of());
     }
 
     private Command.Result export(AgentSession s, String args, boolean confirmed) {

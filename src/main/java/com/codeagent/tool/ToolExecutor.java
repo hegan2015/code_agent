@@ -169,6 +169,15 @@ public class ToolExecutor {
                     com.codeagent.tool.builtin.TodoListTool.todoFile(ctx)));
             emit(listener, "todos", todos);
         }
+        if ("TaskUpdate".equals(tool.name()) && result.ok) {
+            com.codeagent.tool.builtin.TaskLedger.Ledger ledger =
+                    com.codeagent.tool.builtin.TaskLedger.load(ctx.session.workspace, ctx.sessionId());
+            Map<String, Object> tasks = new LinkedHashMap<>();
+            tasks.put("tasks", ledger.tasks());
+            tasks.put("rev", ledger.rev());
+            tasks.put("round", round);
+            emit(listener, "tasks", tasks);
+        }
         return result;
     }
 

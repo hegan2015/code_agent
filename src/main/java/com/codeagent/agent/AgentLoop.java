@@ -121,6 +121,13 @@ public class AgentLoop {
         m.put("usage_measured", s.usageMeasured);
         m.put("todos", com.codeagent.tool.builtin.TodoListTool.load(
                 com.codeagent.tool.builtin.TodoListTool.todoFile(ctx)));
+        com.codeagent.tool.builtin.TaskLedger.Ledger ledger = com.codeagent.tool.builtin.TaskLedger.load(
+                s.workspace, s.id);
+        m.put("tasks", ledger.tasks());
+        m.put("tasks_rev", ledger.rev());
+        if (ledger.warning() != null) {
+            m.put("tasks_warning", ledger.warning());
+        }
         return m;
     }
 
@@ -225,17 +232,17 @@ public class AgentLoop {
                     synchronized (s.history) {
                         wire.addAll(s.history);
                     }
-                    // 待办只进本轮报文，不入 history；未变化时不重复注入，减少每轮未命中段
-                    String hostTail = ContextManager.hostTodos(s);
+                    // 台账与步骤只进本轮报文，不入 history；未变化时不重复注入，减少每轮未命中段
+                    String hostTail = ContextManager.hostTail(s);
                     if (hostTail.isEmpty()) {
-                        s.extra.remove("todo_tail_hash");
+                        s.extra.remove("host_tail_hash");
                     } else {
-                        int todoHash = hostTail.hashCode();
-                        boolean todoChanged = !Integer.valueOf(todoHash).equals(s.extra.get("todo_tail_hash"));
-                        if (ContextManager.shouldInjectTodos(turnRounds == 1,
-                                "summary".equals(cr.kind()), todoChanged)) {
+                        int tailHash = hostTail.hashCode();
+                        boolean tailChanged = !Integer.valueOf(tailHash).equals(s.extra.get("host_tail_hash"));
+                        if (ContextManager.shouldInjectHostTail(turnRounds == 1,
+                                "summary".equals(cr.kind()), tailChanged)) {
                             wire.add(ChatMessage.user(hostTail));
-                            s.extra.put("todo_tail_hash", todoHash);
+                            s.extra.put("host_tail_hash", tailHash);
                         }
                     }
                     resp = model.call(wire, schemas, new AgentEventListenerSink(out, messageId));
@@ -355,6 +362,11 @@ public class AgentLoop {
                         com.codeagent.tool.builtin.TodoListTool.todoFile(ctx));
                 remaining.put("open_todos", todos.stream()
                         .filter(t -> !"completed".equals(String.valueOf(t.get("status")))).toList());
+                List<Map<String, Object>> tasks = com.codeagent.tool.builtin.TaskLedger.load(
+                        s.workspace, s.id).tasks();
+                remaining.put("open_tasks", tasks.stream()
+                        .filter(t -> List.of("pending", "in_progress")
+                                .contains(String.valueOf(t.get("status")))).toList());
                 remaining.put("reason", reason.name());
                 rp.put("remaining", remaining);
             }

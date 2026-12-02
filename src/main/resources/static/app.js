@@ -25,6 +25,7 @@ const S = {
   turnFinished: false,
   chg: { open: false, selected: null, follow: true, mode: 'full', timer: 0, unchecked: new Set(), busy: false },
   todos: [],
+  tasks: [],
   planCard: null,
   hasTools: false,
   turnTools: new Set(),
@@ -283,6 +284,37 @@ function currentFileStats() {
   const items = S.stepList.flatMap((step) => [...step._list.querySelectorAll('.change-item')]);
   return summarizeFileChanges(items);
 }
+function renderTaskLedger(tasks) {
+  const list = $('turnSummaryTasksList');
+  const head = $('turnSummaryTaskHead');
+  list.textContent = '';
+  if (!tasks.length) {
+    list.classList.add('hidden');
+    head.classList.add('hidden');
+    return;
+  }
+  const order = { in_progress: 0, pending: 1, completed: 2, dropped: 3 };
+  const sorted = [...tasks].sort((a, b) => (order[a && a.status] ?? 9) - (order[b && b.status] ?? 9));
+  sorted.forEach((t) => {
+    if (!t) return;
+    const status = ['completed', 'in_progress', 'dropped'].includes(t.status) ? t.status : 'pending';
+    const rowEl = el('div', 'summary-step summary-step-' + status);
+    if (status === 'dropped') {
+      rowEl.appendChild(el('span', 'summary-step-mark', '⊘'));
+      rowEl.appendChild(el('span', 'summary-step-text', String(t.content || '')));
+      if (t.drop_reason) rowEl.title = '已放弃：' + t.drop_reason;
+    } else {
+      const icon = stepIcon(status);
+      icon.classList.add('summary-step-mark');
+      rowEl.appendChild(icon);
+      rowEl.appendChild(el('span', 'summary-step-text', String(t.content || '')));
+      if (t.note) rowEl.title = String(t.note);
+    }
+    list.appendChild(rowEl);
+  });
+  list.classList.remove('hidden');
+  head.classList.remove('hidden');
+}
 function renderTurnSummarySteps(todos) {
   const list = $('turnSummaryStepsList');
   list.textContent = '';
@@ -323,13 +355,14 @@ function renderTurnSummaryFiles(files) {
   });
 }
 function updateTurnSummary() {
-  if (!S.hasTools) return;
+  const tasks = Array.isArray(S.tasks) ? S.tasks : [];
+  if (!S.hasTools && !tasks.length) return;
   const summary = $('turnSummary');
   const stats = currentFileStats();
   const tools = [...S.turnTools];
   const failures = stats.failed + tools.filter((card) => card.classList.contains('fail')).length;
-  const running = !S.turnFinished && (stats.running > 0 || tools.some((card) => card.classList.contains('running')));
-  const state = failures ? 'fail' : running || !S.turnFinished ? 'running' : 'ok';
+  const running = S.hasTools && !S.turnFinished && (stats.running > 0 || tools.some((card) => card.classList.contains('running')));
+  const state = failures ? 'fail' : running || (S.hasTools && !S.turnFinished) ? 'running' : 'ok';
   summary.classList.remove('hidden');
   summary.dataset.state = state;
   $('turnSummaryFiles').textContent = stats.count ? stats.count + ' 个文件已修改'
@@ -337,7 +370,19 @@ function updateTurnSummary() {
   $('turnSummaryAdd').textContent = '+' + stats.added;
   $('turnSummaryDel').textContent = '−' + stats.removed;
   $('turnSummaryStats').classList.toggle('hidden', stats.count === 0);
-  $('turnSummaryState').textContent = failures ? failures + ' 失败' : S.turnFinished ? '已完成' : '运行中';
+  $('turnSummaryState').textContent = failures ? failures + ' 失败'
+    : !S.hasTools ? '就绪' : S.turnFinished ? '已完成' : '运行中';
+  const tasksEl = $('turnSummaryTasks');
+  const taskTotal = tasks.filter((t) => t && t.status !== 'dropped').length;
+  const taskDone = tasks.filter((t) => t && t.status === 'completed').length;
+  if (taskTotal) {
+    tasksEl.textContent = '任务 ' + taskDone + '/' + taskTotal;
+    tasksEl.classList.toggle('done', taskDone === taskTotal);
+    tasksEl.classList.remove('hidden');
+  } else {
+    tasksEl.classList.add('hidden');
+  }
+  renderTaskLedger(tasks);
   const todos = Array.isArray(S.todos) ? S.todos : [];
   const stepsEl = $('turnSummarySteps');
   const done = todos.filter((t) => t && t.status === 'completed').length;
@@ -348,8 +393,9 @@ function updateTurnSummary() {
   } else {
     stepsEl.classList.add('hidden');
   }
+  $('turnSummaryStepHead').classList.toggle('hidden', !todos.length);
   renderTurnSummarySteps(todos);
-  $('turnSummaryFileHead').classList.toggle('hidden', !todos.length);
+  $('turnSummaryFileHead').classList.toggle('hidden', !todos.length && !tasks.length);
   $('turnSummaryFileHead').textContent = '变更文件' + (stats.count ? ' · ' + stats.count : '');
   renderTurnSummaryFiles(stats.files);
   const steps = [...document.querySelectorAll('#stream .run-timeline'), ...S.stepList, ...S.turnTools];
@@ -587,6 +633,10 @@ function stepIcon(status) {
 }
 function applyTodos(todos) {
   S.todos = Array.isArray(todos) ? todos : [];
+  updateTurnSummary();
+}
+function applyTasks(tasks) {
+  S.tasks = Array.isArray(tasks) ? tasks : [];
   updateTurnSummary();
 }
 
@@ -1128,7 +1178,12 @@ function paintSnapshot(s) {
   }
   renderQueue(s.queued_messages || []);
   /* 待办只认本轮 todos 事件：快照里的 todos 来自跨轮持久化的 todo 文件，
-     刷新（permission/result）时套用会把上一轮步骤注回本轮概览 */
+     刷新（permission/result）时套用会把上一轮步骤注回本轮概览。
+     任务台账跨轮稳定，快照可直接套用。 */
+  if (Array.isArray(s.tasks)) {
+    S.tasks = s.tasks;
+    updateTurnSummary();
+  }
   syncApprovals(s.pending_approvals || []);
   (s.subagent_tasks || []).forEach(paintSubAgent);
 }
@@ -1376,7 +1431,7 @@ function connect() {
   const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
     'message', 'budget', 'compacting', 'compressed', 'workspace_lock', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
-    'todos', 'plan_approved', 'checkpoint_reverted', 'worktree'];
+    'todos', 'tasks', 'plan_approved', 'checkpoint_reverted', 'worktree'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
     if (ev.lastEventId && /^\d+$/.test(ev.lastEventId)) S.lastEventId = Number(ev.lastEventId);
     let p = {};
@@ -1677,6 +1732,9 @@ function handle(name, p) {
     case 'todos':
       applyTodos(p.todos || []);
       break;
+    case 'tasks':
+      applyTasks(p.tasks || []);
+      break;
     case 'plan_approved': {
       if (p.mode) { $('modeLabel').textContent = p.mode; S.pendingMode = p.mode; }
       const card = S.planCard;
@@ -1895,6 +1953,7 @@ function resetStream() {
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
   S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
   resetStepTracking();
+  S.tasks = [];
   S.changes = {};
   closeChangesPanel();
   S.chg.selected = null;
