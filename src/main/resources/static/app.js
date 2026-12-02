@@ -190,8 +190,8 @@ function closeCompletedSteps() {
 }
 function summarizeFileChanges(items) {
   const successful = items.filter((item) => item.classList.contains('ok'));
-  const failed = items.filter((item) => item.classList.contains('fail')).length;
-  const running = items.length - successful.length - failed;
+  const failedItems = items.filter((item) => item.classList.contains('fail'));
+  const running = items.length - successful.length - failedItems.length;
   const netChanges = new Map();
   successful.forEach((item) => {
     const change = item._change;
@@ -207,7 +207,9 @@ function summarizeFileChanges(items) {
     removed += stat.removed;
     return Object.assign({}, change, stat);
   });
-  return { files, count: files.length, added, removed, failed, running };
+  /* 同一路径失败后又改成功，只算失败尝试，不算失败文件。 */
+  const failedPaths = new Set(failedItems.filter((item) => !netChanges.has(item._path)).map((item) => item._path));
+  return { files, count: files.length, added, removed, failed: failedPaths.size, running };
 }
 function updateAgentStep(step) {
   const stats = summarizeFileChanges([...step._list.querySelectorAll('.change-item')]);
@@ -434,6 +436,7 @@ function fmtElapsed(ms) {
 function collectTurnChanges() {
   const net = new Map();
   const failed = [];
+  const failedAt = new Map();
   const running = [];
   S.stepList.forEach((step) => {
     [...step._list.querySelectorAll('.change-item')].forEach((item) => {
@@ -442,6 +445,7 @@ function collectTurnChanges() {
         return;
       }
       if (item.classList.contains('fail')) {
+        failedAt.set(item._path, (failedAt.get(item._path) || 0) + 1);
         if (!failed.some((f) => f.path === item._path)) failed.push({ path: item._path, round: step._round });
         return;
       }
@@ -456,10 +460,15 @@ function collectTurnChanges() {
       }
     });
   });
-  const files = [...net.values()].map((f) => Object.assign(f, changeStats(f.change.before, f.change.after)));
+  /* 失败尝试不能盖掉同路径的成功变更：文件状态看最终是否有成功写入。 */
+  const failedOnly = failed.filter((f) => !net.has(f.path));
+  const files = [...net.values()].map((f) => {
+    const attempts = failedAt.get(f.path) || 0;
+    return Object.assign(f, changeStats(f.change.before, f.change.after), attempts ? { failedAttempts: attempts } : {});
+  });
   const added = files.reduce((n, f) => n + f.added, 0);
   const removed = files.reduce((n, f) => n + f.removed, 0);
-  return { files, failed, running, added, removed };
+  return { files, failed: failedOnly, running, added, removed };
 }
 function turnStatus() {
   const changes = collectTurnChanges();
@@ -499,7 +508,7 @@ function renderChangesPanel() {
   changes.files.forEach((f) => rows.push({
     path: f.path, kind: f.change.kind === 'created' ? 'created' : 'modified',
     label: f.change.kind === 'created' ? '新增' : '修改',
-    add: f.added, del: f.removed, selectable: true
+    add: f.added, del: f.removed, selectable: true, attempts: f.failedAttempts || 0
   }));
   changes.running.forEach((r) => {
     if (!rows.some((x) => x.path === r.path)) rows.push({ path: r.path, kind: 'running', label: '进行中', selectable: false });
@@ -539,7 +548,9 @@ function renderChangesPanel() {
     pathEl.title = r.path;
     main.appendChild(pathEl);
     main.appendChild(el('span', 'chg-file-sub',
-      r.kind === 'running' ? '写入中…' : r.kind === 'failed' ? '未获得可对比内容' : '点击查看完整对比'));
+      r.kind === 'running' ? '写入中…'
+        : r.kind === 'failed' ? '本次未写入成功，详情见左侧时间线'
+          : '点击查看完整对比' + (r.attempts ? ' · 含 ' + r.attempts + ' 次失败尝试' : '')));
     rowEl.appendChild(main);
     if (r.add != null) {
       const statsEl = el('span', 'chg-file-stats');
