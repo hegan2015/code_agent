@@ -492,6 +492,7 @@ public class SessionManager {
         target.cost = r.cost();
         target.activeMs = r.activeMs();
         target.rounds.set(r.rounds());
+        target.turnStartRound = r.rounds();
         target.loadedSkills.clear();
         target.loadedSkills.addAll(r.loadedSkills());
         if (r.mode() != null) {
@@ -556,6 +557,8 @@ public class SessionManager {
         s.cost = r.cost();
         s.activeMs = r.activeMs();
         s.rounds.set(r.rounds());
+        /* 恢复的历史会话没有「本轮」：历史台账不当作本轮任务展示。 */
+        s.turnStartRound = r.rounds();
         s.loadedSkills.addAll(r.loadedSkills());
         s.title = store.readTitle(id);
         s.state = SessionState.IDLE;
@@ -595,6 +598,7 @@ public class SessionManager {
             s.history.clear();
         }
         s.rounds.set(0);
+        s.turnStartRound = 0;
         s.consecutiveFailures = 0;
         s.signatureCounts.clear();
         s.toolsWithdrawn = false;

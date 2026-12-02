@@ -61,6 +61,8 @@ public class AgentSession {
     public final Map<String, String> skillToolOwners = new ConcurrentHashMap<>();
 
     public final AtomicInteger rounds = new AtomicInteger(0);
+    /** 本轮开始时的累计轮次：台账按此切分「本轮任务」，跨轮台账本身仍完整保留。 */
+    public volatile int turnStartRound = 0;
     public volatile int lastTurnRounds = 0;
     public volatile int lastMaxRounds = 0;
     public volatile String lastStopReason = "completed";

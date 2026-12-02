@@ -98,6 +98,7 @@ public class AgentLoop {
             m.put("worktree_branch", s.worktreeBranch);
         }
         m.put("rounds", s.rounds.get());
+        m.put("turn_start_round", s.turnStartRound);
         m.put("last_turn_rounds", s.lastTurnRounds);
         m.put("last_max_rounds", s.lastMaxRounds);
         m.put("last_stop_reason", s.lastStopReason);
@@ -160,6 +161,7 @@ public class AgentLoop {
             }
             s.toolsWithdrawn = false;
             s.consecutiveFailures = 0;
+            s.turnStartRound = s.rounds.get();
             s.enterRunning();
             bus.emit(s.id, "phase", Map.of("state", SessionState.RUNNING.name()));
 

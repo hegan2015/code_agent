@@ -46,6 +46,7 @@ const S = {
   busy: false,
   continueBtn: null,
   turnRounds: null,
+  turnStartRound: null,
   maxRounds: null,
   pendingModel: null,
   pendingMode: 'ASK',
@@ -356,8 +357,14 @@ function renderTurnSummaryFiles(files) {
     list.appendChild(row);
   });
 }
+/* 任务台账跨轮持久化；「本轮概览」只展示本轮创建或更新过的任务。完整台账看 /tasks。 */
+function turnScopedTasks() {
+  const all = Array.isArray(S.tasks) ? S.tasks : [];
+  if (S.turnStartRound == null) return all;
+  return all.filter((t) => t && Number(t.updated_round || 0) > S.turnStartRound);
+}
 function updateTurnSummary() {
-  const tasks = Array.isArray(S.tasks) ? S.tasks : [];
+  const tasks = turnScopedTasks();
   if (!S.hasTools && !tasks.length) return;
   const summary = $('turnSummary');
   const stats = currentFileStats();
@@ -494,7 +501,9 @@ function renderChangesPanel() {
     if (value !== undefined) c.appendChild(el('b', null, String(value)));
     head.appendChild(c);
   };
-  chip('工具', S.turnTools.size);
+  /* 文件工具也计入工具数：change-item 与工具调用一一对应。 */
+  const fileToolCalls = S.stepList.reduce((n, step) => n + step._list.querySelectorAll('.change-item').length, 0);
+  chip('工具', S.turnTools.size + fileToolCalls);
   chip('文件', changes.files.length);
   if (changes.files.length) {
     const diffChip = el('span', 'chg-chip');
@@ -1190,7 +1199,8 @@ function paintSnapshot(s) {
   renderQueue(s.queued_messages || []);
   /* 待办只认本轮 todos 事件：快照里的 todos 来自跨轮持久化的 todo 文件，
      刷新（permission/result）时套用会把上一轮步骤注回本轮概览。
-     任务台账跨轮稳定，快照可直接套用。 */
+     任务台账快照是跨轮全量，展示时按 turn_start_round 过滤为本轮任务。 */
+  if (s.turn_start_round != null) S.turnStartRound = s.turn_start_round;
   if (Array.isArray(s.tasks)) {
     S.tasks = s.tasks;
     updateTurnSummary();
@@ -1497,6 +1507,9 @@ function handle(name, p) {
       if (p.queued) break;
       hideWelcome();
       resetStepTracking();
+      /* 新一轮开始：上一轮的任务不再算「本轮任务」，等本轮 TaskUpdate 事件重新带回。 */
+      S.tasks = [];
+      S.turnStartRound = null;
       S.turnStartedAt = Date.now();
       row('user', '你', p.text);
       break;
@@ -1744,6 +1757,7 @@ function handle(name, p) {
       applyTodos(p.todos || []);
       break;
     case 'tasks':
+      if (p.turn_start_round != null) S.turnStartRound = p.turn_start_round;
       applyTasks(p.tasks || []);
       break;
     case 'plan_approved': {

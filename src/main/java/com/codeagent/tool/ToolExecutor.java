@@ -176,6 +176,7 @@ public class ToolExecutor {
             tasks.put("tasks", ledger.tasks());
             tasks.put("rev", ledger.rev());
             tasks.put("round", round);
+            tasks.put("turn_start_round", ctx.session.turnStartRound);
             emit(listener, "tasks", tasks);
         }
         return result;
