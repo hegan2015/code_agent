@@ -185,6 +185,10 @@
   <div class="modal-card diff-modal">
     <div class="modal-head">
       <div class="modal-title-wrap"><span class="modal-kicker">文件对比</span><span id="diffPath" class="modal-path"></span></div>
+      <div class="chg-seg" role="group" aria-label="对比范围">
+        <button id="diffModeFull" class="chg-seg-btn on" type="button" aria-pressed="true">全量</button>
+        <button id="diffModeDiff" class="chg-seg-btn" type="button" aria-pressed="false">仅变更</button>
+      </div>
       <button id="diffClose" class="ghost icon" title="关闭对比">×</button>
     </div>
     <div id="diffMeta" class="diff-meta"></div>

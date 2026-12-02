@@ -24,6 +24,7 @@ const S = {
   turnElapsedMs: null,
   turnFinished: false,
   chg: { open: false, selected: null, follow: true, mode: 'full', timer: 0, unchecked: new Set(), busy: false },
+  fileDiff: { path: null, record: null, mode: 'full' },
   todos: [],
   tasks: [],
   planCard: null,
@@ -1084,12 +1085,29 @@ function diffPane(title, lines, start, end, mode, baseNo = 1) {
   pane.appendChild(body);
   return pane;
 }
+function syncDiffMode() {
+  [['diffModeFull', 'full'], ['diffModeDiff', 'diff']].forEach(([id, mode]) => {
+    const on = S.fileDiff.mode === mode;
+    $(id).classList.toggle('on', on);
+    $(id).setAttribute('aria-pressed', String(on));
+  });
+}
 function openFileDiff(path, record) {
   const rec = record || S.changes[path];
+  if (!rec) return;
+  S.fileDiff.path = path;
+  S.fileDiff.record = rec;
+  renderFileDiff();
+  $('diffModal').classList.remove('hidden');
+  $('diffClose').focus();
+}
+function renderFileDiff() {
+  const { path, record: rec, mode } = S.fileDiff;
   if (!rec) return;
   const change = rec.change || rec;
   $('diffPath').textContent = path;
   $('diffPath').title = path;
+  syncDiffMode();
   const meta = $('diffMeta'); meta.textContent = '';
   const body = $('diffBody'); body.textContent = '';
   const before = change.before;
@@ -1100,19 +1118,30 @@ function openFileDiff(path, record) {
     const preview = el('button', 'ghost mini', '打开当前文件预览');
     preview.onclick = () => { closeFileDiff(); jumpToPreview(path); };
     meta.appendChild(preview);
-  } else {
-    const d = diffLineArrays(before, after);
-    const removed = Math.max(0, d.aEnd - d.prefix);
-    const added = Math.max(0, d.bEnd - d.prefix);
-    meta.appendChild(el('span', 'diff-stat del', '−' + removed));
-    meta.appendChild(el('span', 'diff-stat add', '+' + added));
-    meta.appendChild(el('span', 'diff-note', change.snippet ? '编辑片段对比' :
-      change.kind === 'created' ? '新建文件' : '修改前后对比'));
-    body.appendChild(diffPane('修改前', d.a, d.prefix, d.aEnd, 'del'));
-    body.appendChild(diffPane('修改后', d.b, d.prefix, d.bEnd, 'add'));
+    return;
   }
-  $('diffModal').classList.remove('hidden');
-  $('diffClose').focus();
+  const d = diffLineArrays(before, after);
+  const removed = Math.max(0, d.aEnd - d.prefix);
+  const added = Math.max(0, d.bEnd - d.prefix);
+  meta.appendChild(el('span', 'diff-stat del', '−' + removed));
+  meta.appendChild(el('span', 'diff-stat add', '+' + added));
+  meta.appendChild(el('span', 'diff-note', change.snippet ? '编辑片段对比' :
+    change.kind === 'created' ? '新建文件' : '修改前后对比'));
+  if (mode === 'full') {
+    if (d.a.length > CHG_LINE_CAP || d.b.length > CHG_LINE_CAP) {
+      meta.appendChild(el('span', 'diff-warning', '已显示前 ' + CHG_LINE_CAP + ' 行（共 '
+        + d.a.length + ' / ' + d.b.length + ' 行）'));
+    }
+    body.appendChild(diffPane('修改前', d.a.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.aEnd, CHG_LINE_CAP), 'del', 1));
+    body.appendChild(diffPane('修改后', d.b.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.bEnd, CHG_LINE_CAP), 'add', 1));
+  } else {
+    const start = Math.max(0, d.prefix - CHG_CONTEXT);
+    const aEnd = Math.min(d.a.length, d.aEnd + CHG_CONTEXT);
+    const bEnd = Math.min(d.b.length, d.bEnd + CHG_CONTEXT);
+    meta.appendChild(el('span', 'diff-note', '仅变更附近 ' + CHG_CONTEXT + ' 行上下文'));
+    body.appendChild(diffPane('修改前', d.a.slice(start, aEnd), d.prefix - start, d.aEnd - start, 'del', start + 1));
+    body.appendChild(diffPane('修改后', d.b.slice(start, bEnd), d.prefix - start, d.bEnd - start, 'add', start + 1));
+  }
 }
 function closeFileDiff() { $('diffModal').classList.add('hidden'); }
 /* /compact、/model 预压缩走 command_result 收尾；轮次结束/出错也要清掉未收尾的压缩中卡片。 */
@@ -3656,6 +3685,8 @@ $('chgClose').onclick = closeChangesPanel;
 $('changesModal').onclick = (ev) => { if (ev.target === $('changesModal')) closeChangesPanel(); };
 $('chgModeFull').onclick = () => { S.chg.mode = 'full'; syncChgMode(); renderChangesPanel(); };
 $('chgModeDiff').onclick = () => { S.chg.mode = 'diff'; syncChgMode(); renderChangesPanel(); };
+$('diffModeFull').onclick = () => { S.fileDiff.mode = 'full'; renderFileDiff(); };
+$('diffModeDiff').onclick = () => { S.fileDiff.mode = 'diff'; renderFileDiff(); };
 $('chgCommit').onclick = () => commitChanges(false);
 $('chgCommitPush').onclick = () => commitChanges(true);
 $('chgMsg').addEventListener('keydown', (ev) => {

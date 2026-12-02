@@ -348,6 +348,7 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   background: var(--panel); border: 1px solid var(--line2); border-radius: 12px; box-shadow: 0 24px 80px rgba(0, 0, 0, .55);
 }
 .modal-head { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+.modal-head .chg-seg { flex-shrink: 0; }
 .modal-title-wrap { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; }
 .modal-kicker { color: var(--dim2); font-size: 10px; letter-spacing: .8px; text-transform: uppercase; flex: none; }
 .modal-path { color: var(--fg); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
