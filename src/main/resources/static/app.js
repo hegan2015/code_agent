@@ -47,6 +47,7 @@ const S = {
   continueBtn: null,
   turnRounds: null,
   turnStartRound: null,
+  replayClock: null,
   maxRounds: null,
   pendingModel: null,
   pendingMode: 'ASK',
@@ -99,7 +100,7 @@ function ensureTimeline() {
   t._meta = meta;
   t._badge = badge;
   t._body = body;
-  t._start = Date.now();
+  t._start = uiNow();
   push(t);
   S.timeline = t;
   S.timelineTimer = setInterval(() => {
@@ -112,16 +113,20 @@ function ensureTimeline() {
   }, 1000);
   return t;
 }
+/* 回放时事件是瞬间灌入的：计时一律走 uiNow，回放按事件 ts，实时按墙钟。 */
+function uiNow() {
+  return S.replayClock != null ? S.replayClock : Date.now();
+}
 function timelineSeconds(t) {
-  return Math.max(0, Math.floor((Date.now() - t._start) / 1000));
+  return Math.max(0, Math.floor((uiNow() - t._start) / 1000));
 }
 function roundSeconds(step) {
   if (step._roundStart == null) return 0;
-  return Math.max(0, Math.floor(((step._roundEnd == null ? Date.now() : step._roundEnd) - step._roundStart) / 1000));
+  return Math.max(0, Math.floor(((step._roundEnd == null ? uiNow() : step._roundEnd) - step._roundStart) / 1000));
 }
 function stampRoundSecs(step) {
   if (!step || step._roundEnd != null || step._roundStart == null) return;
-  step._roundEnd = Date.now();
+  step._roundEnd = uiNow();
   if (step._secs) step._secs.textContent = ' · ' + roundSeconds(step) + '秒';
 }
 function refreshTimelineCount() {
@@ -157,7 +162,7 @@ function closeThinking() {
   const t = S.think;
   t.el.dataset.status = 'ok';
   t.el.open = false;
-  const secs = Math.max(0, Math.round((Date.now() - t.startedAt) / 1000));
+  const secs = Math.max(0, Math.round((uiNow() - t.startedAt) / 1000));
   t.sum.textContent = '已思考' + (t.snippet ? ' · ' + t.snippet : '') + ' · ' + secs + '秒';
   S.think = null;
 }
@@ -250,7 +255,7 @@ function ensureAgentStep(round) {
   const step = el('details', 'card agent-step');
   step.open = true;
   step._round = number;
-  step._roundStart = Date.now();
+  step._roundStart = uiNow();
   const head = el('summary', 'agent-step-head');
   head.appendChild(el('span', 'agent-step-title', '轮次 ' + number));
   const secsEl = el('span', 'agent-step-secs', ' · 0秒');
@@ -433,7 +438,7 @@ const CHG_CONTEXT = 3;
 function turnElapsedMs() {
   if (S.turnFinished && S.turnElapsedMs != null) return S.turnElapsedMs;
   if (!S.turnStartedAt) return 0;
-  return Date.now() - S.turnStartedAt;
+  return uiNow() - S.turnStartedAt;
 }
 function fmtElapsed(ms) {
   const s = Math.max(0, Math.round(ms / 1000));
@@ -522,17 +527,12 @@ function renderChangesPanel() {
   changes.running.forEach((r) => {
     if (!rows.some((x) => x.path === r.path)) rows.push({ path: r.path, kind: 'running', label: '进行中', selectable: false });
   });
-  changes.failed.forEach((f) => {
-    const hit = rows.find((x) => x.path === f.path);
-    if (hit) { hit.kind = 'failed'; hit.label = '失败'; hit.selectable = false; }
-    else rows.push({ path: f.path, kind: 'failed', label: '失败', selectable: false });
-  });
 
   const filesBox = $('chgFiles');
   filesBox.textContent = '';
+  /* 失败尝试没有产生文件变更，不列入变更文件；失败明细仍在时间线，失败计数见头部。 */
   $('chgFileMeta').textContent = changes.files.length
-    + (changes.running.length ? ' · ' + changes.running.length + ' 进行中' : '')
-    + (changes.failed.length ? ' · ' + changes.failed.length + ' 失败' : '');
+    + (changes.running.length ? ' · ' + changes.running.length + ' 进行中' : '');
   if (!rows.length) filesBox.appendChild(el('div', 'chg-empty', '本轮暂无文件变更。'));
   rows.forEach((r) => {
     const rowEl = el('div', 'chg-file');
@@ -558,8 +558,7 @@ function renderChangesPanel() {
     main.appendChild(pathEl);
     main.appendChild(el('span', 'chg-file-sub',
       r.kind === 'running' ? '写入中…'
-        : r.kind === 'failed' ? '本次未写入成功，详情见左侧时间线'
-          : '点击查看完整对比' + (r.attempts ? ' · 含 ' + r.attempts + ' 次失败尝试' : '')));
+        : '点击查看完整对比' + (r.attempts ? ' · 含 ' + r.attempts + ' 次失败尝试' : '')));
     rowEl.appendChild(main);
     if (r.add != null) {
       const statsEl = el('span', 'chg-file-stats');
@@ -859,7 +858,7 @@ function finalizeTurnSteps(turnRounds, status = 'ok') {
   S.activeStep = null;
   S.activeRound = total;
   S.turnTotal = total;
-  S.turnElapsedMs = S.turnStartedAt ? Date.now() - S.turnStartedAt : null;
+  S.turnElapsedMs = S.turnStartedAt ? uiNow() - S.turnStartedAt : null;
   S.turnFinished = true;
   closeThinking();
   finishTimeline(status);
@@ -1457,6 +1456,8 @@ function connect() {
     if (ev.lastEventId && /^\d+$/.test(ev.lastEventId)) S.lastEventId = Number(ev.lastEventId);
     let p = {};
     try { p = JSON.parse(ev.data); } catch (e) { p = { raw: ev.data }; }
+    /* 轨迹补发的事件带落盘 ts：耗时按事件时间还原；实时事件无 ts，用墙钟。 */
+    S.replayClock = p && p.replayed && p.ts ? Date.parse(p.ts) : null;
     handle(n, p);
   }));
 }
@@ -1510,7 +1511,7 @@ function handle(name, p) {
       /* 新一轮开始：上一轮的任务不再算「本轮任务」，等本轮 TaskUpdate 事件重新带回。 */
       S.tasks = [];
       S.turnStartRound = null;
-      S.turnStartedAt = Date.now();
+      S.turnStartedAt = uiNow();
       row('user', '你', p.text);
       break;
     case 'token': {
@@ -1547,7 +1548,7 @@ function handle(name, p) {
         const pre = el('pre');
         d.append(sum, pre);
         timelineAppend(d);
-        S.think = { el: d, pre: pre, raw: '', sum: sum, snippet: '', startedAt: Date.now() };
+        S.think = { el: d, pre: pre, raw: '', sum: sum, snippet: '', startedAt: uiNow() };
       }
       S.think.raw += (p.delta || p.text || '');
       S.think.pre.textContent = S.think.raw;
