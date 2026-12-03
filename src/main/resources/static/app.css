@@ -275,21 +275,35 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   color: var(--dim); font-family: var(--mono); font-size: 11px; line-height: 1.6;
   white-space: pre-wrap; overflow-wrap: anywhere; overscroll-behavior: contain;
 }
-.event-progress { height: 3px; overflow: hidden; border-radius: 999px; background: var(--panel3); }
-.event-progress span {
-  display: block; width: 38%; height: 100%; border-radius: inherit;
-  background: linear-gradient(90deg, transparent, var(--event-color), transparent);
-  animation: event-progress 1.5s ease-in-out infinite;
-}
-@keyframes event-progress {
-  from { transform: translateX(-110%); }
-  to { transform: translateX(370%); }
-}
 .event-loop .loop-continue { align-self: flex-start; margin-top: 2px; }
 .event-result .loop-continue { align-self: flex-start; }
 .event-result.tone-error { --event-color: var(--err); }
 .event-result.tone-warn { --event-color: var(--warn); }
-.event-compact.tone-info { --event-color: var(--accent); }
+/* 压缩事件：单行提示，避免大卡片刷屏 */
+.compact-line {
+  --event-color: var(--accent);
+  margin: 3px 0;
+  padding: 5px 10px;
+  border-left: 2px solid color-mix(in srgb, var(--event-color) 55%, var(--line));
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  background: color-mix(in srgb, var(--event-color) 4%, transparent);
+  color: var(--dim);
+  font-size: 11px;
+  line-height: 1.55;
+}
+.compact-main { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+.compact-glyph { flex: none; color: var(--event-color); font-weight: 700; }
+.compact-text { min-width: 0; overflow-wrap: anywhere; }
+.compact-details { margin-top: 3px; }
+.compact-details summary { color: var(--dim2); font-size: 11px; cursor: pointer; user-select: none; }
+.compact-details summary:hover { color: var(--accent2); }
+.compact-details pre {
+  margin: 6px 0 2px; padding: 8px 10px; max-height: min(36vh, 300px); overflow: auto;
+  border: 1px solid var(--line); border-radius: var(--r-md); background: var(--bg2);
+  color: var(--dim); font-family: var(--mono); font-size: 11px; line-height: 1.6;
+  white-space: pre-wrap; overflow-wrap: anywhere; overscroll-behavior: contain;
+}
+.compact-line .event-warning { margin-top: 5px; }
 .tone-running { --event-color: var(--accent); }
 .tone-info { --event-color: var(--accent); }
 .tone-ok { --event-color: var(--ok); }
@@ -780,7 +794,6 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   .run-timeline-head::before { transition: none !important; }
   .run-timeline-spinner::before { animation: none; }
   .turn-summary-spinner::before { animation: none; transition: none !important; }
-  .event-progress span { animation: none; width: 100%; opacity: .55; }
   .step-icon-in_progress svg { animation: none; }
 }
 

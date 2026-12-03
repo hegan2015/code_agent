@@ -1024,6 +1024,44 @@ function eventDetails(label, text, open = false) {
 function fmtEventNumber(value) {
   return Number(value || 0).toLocaleString('en-US');
 }
+/* 压缩事件只占一行：token 数字用 k/M 短格式，摘要与告警按需展开。 */
+function fmtTok(value) {
+  const n = Number(value || 0);
+  if (n >= 1000000) return (Math.round(n / 100000) / 10) + 'M';
+  if (n >= 1000) return (Math.round(n / 100) / 10) + 'k';
+  return String(n);
+}
+function compactLine(tone, glyph, text) {
+  const box = el('div', 'compact-line tone-' + tone);
+  const main = el('div', 'compact-main');
+  main.appendChild(el('span', 'compact-glyph', glyph));
+  main.appendChild(el('span', 'compact-text', text));
+  box.appendChild(main);
+  push(box);
+  return box;
+}
+function compactDetails(label, text) {
+  const d = el('details', 'compact-details');
+  d.appendChild(el('summary', null, label));
+  d.appendChild(el('pre', null, text));
+  return d;
+}
+/* compressed 事件与 /compact 命令的 data 结构一致，共用同一行文案。 */
+function compactOutcomeLine(p) {
+  const before = Number(p.before_tokens || 0), after = Number(p.after_tokens || 0);
+  const delta = after - before;
+  const warningOnly = !p.kind;
+  const kind = ({ evict: '降级', summary: '摘要' })[p.kind] || p.kind || '告警';
+  const text = warningOnly
+    ? '上下文压缩告警 · ' + fmtTok(before) + ' → ' + fmtTok(after) + ' tokens'
+    : '上下文压缩 · ' + kind + ' · ' + fmtTok(before) + ' → ' + fmtTok(after) + ' tokens（'
+      + (delta <= 0 ? '节省 ' + fmtTok(-delta) : '增加 ' + fmtTok(delta)) + '）'
+      + (p.merged_previous_summary ? ' · 已合并历史摘要' : '');
+  const line = compactLine(warningOnly || delta > 0 ? 'warn' : 'info',
+    warningOnly ? '!' : delta <= 0 ? '↓' : '↔', text);
+  if (p.warnings && p.warnings.length) line.appendChild(el('div', 'event-warning', p.warnings.join('\n')));
+  return line;
+}
 function diffLineArrays(before, after) {
   const a = diffTextLines(before);
   const b = diffTextLines(after);
@@ -1608,28 +1646,14 @@ function handle(name, p) {
     case 'compacting': {
       clearCompacting();
       const trigger = ({ evict: '降级', summary: '摘要', manual: '手动' })[p.trigger] || p.trigger || '自动';
-      const ev = eventCard('compact', 'running', '上下文压缩', '↔', '处理中');
-      eventMeta(ev.head, trigger);
-      ev.body.appendChild(eventMetrics([['压缩前', fmtEventNumber(p.before_tokens) + ' tokens']]));
-      const progress = el('div', 'event-progress');
-      progress.appendChild(el('span'));
-      ev.body.appendChild(progress);
-      S.compactingCard = ev.card;
+      S.compactingCard = compactLine('running', '↔',
+        '上下文压缩中 · ' + trigger + ' · 压缩前 ' + fmtTok(p.before_tokens) + ' tokens');
       break;
     }
     case 'compressed': {
       clearCompacting();
-      const before = Number(p.before_tokens || 0), after = Number(p.after_tokens || 0);
-      const delta = after - before;
-      const warningOnly = !p.kind;
-      const kind = ({ evict: '降级', summary: '摘要' })[p.kind] || p.kind || '告警';
-      const ev = eventCard('compact', warningOnly || delta > 0 ? 'warn' : 'info',
-        warningOnly ? '上下文压缩告警' : '上下文压缩', warningOnly ? '!' : delta <= 0 ? '↓' : '↔',
-        warningOnly ? '需要关注' : delta <= 0 ? '节省 ' + fmtEventNumber(-delta) : '增加 ' + fmtEventNumber(delta));
-      eventMeta(ev.head, kind + (p.merged_previous_summary ? ' · 已合并历史摘要' : ''));
-      ev.body.appendChild(eventMetrics([['压缩前', fmtEventNumber(before)], ['压缩后', fmtEventNumber(after)]]));
-      if (p.summary) ev.body.appendChild(eventDetails('查看压缩摘要', p.summary));
-      if (p.warnings && p.warnings.length) ev.body.appendChild(eventDetails('告警 ' + p.warnings.length, p.warnings.join('\n'), true));
+      const line = compactOutcomeLine(p);
+      if (p.summary) line.appendChild(compactDetails('查看压缩摘要', p.summary));
       if (p.breakdown) paintBudget(p.breakdown);
       break;
     }
@@ -1764,6 +1788,14 @@ function handle(name, p) {
     }
     case 'command_result': {
       clearCompacting();
+      /* /compact 直接调用压缩器，没有 compressed 事件；用命令返回的同一组数字渲染单行。 */
+      if (p.command === 'compact' && p.data && p.data.before_tokens != null) {
+        compactOutcomeLine(p.data);
+        if (p.data.breakdown) paintBudget(p.data.breakdown);
+        if (!p.ok && p.text) compactLine('warn', '!', String(p.text));
+        refresh();
+        break;
+      }
       const ev = eventCard('command', p.ok ? 'ok' : 'error', '命令结果', p.ok ? '›' : '×', p.ok ? '成功' : '失败');
       eventMeta(ev.head, '/' + p.command + (p.kind ? ' · ' + p.kind : ''));
       if (p.audited) eventMeta(ev.head, '已审计');
