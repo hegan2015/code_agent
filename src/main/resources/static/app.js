@@ -23,7 +23,10 @@ const S = {
   turnStartedAt: null,
   turnElapsedMs: null,
   turnFinished: false,
-  chg: { open: false, selected: null, follow: true, mode: 'full', timer: 0, unchecked: new Set(), busy: false },
+  chg: { open: false, selected: null, follow: true, mode: 'full', timer: 0, unchecked: new Set(), busy: false, scope: 'current' },
+  turnChanges: [],
+  turnSeq: 0,
+  turnSnapshotTaken: false,
   fileDiff: { path: null, record: null, mode: 'full' },
   todos: [],
   tasks: [],
@@ -169,6 +172,10 @@ function closeThinking() {
 }
 
 function resetStepTracking() {
+  /* 新一轮开始前把上一轮完结的变更存进历史，抽屉里仍可回看对比。 */
+  snapshotCompletedTurn();
+  S.turnSnapshotTaken = false;
+  S.chg.scope = 'current';
   S.steps = {};
   S.stepList = [];
   S.activeStep = null;
@@ -491,14 +498,71 @@ function turnStatus() {
   if (S.turnFinished) return { key: failed ? 'fail' : 'ok', text: failed ? '失败' : '已完成', failed };
   return { key: 'running', text: '运行中', failed };
 }
+/* 完结轮次快照：新一轮开始前调用，保留文件变更供抽屉回看（提交仍只针对本轮）。 */
+function snapshotCompletedTurn() {
+  if (!S.turnFinished || S.turnSnapshotTaken) return;
+  S.turnSnapshotTaken = true;
+  const changes = collectTurnChanges();
+  if (!changes.files.length) return;
+  const status = turnStatus();
+  const rounds = S.stepList.map((step) => step._round).filter(Boolean);
+  const from = rounds.length ? Math.min(...rounds) : 1;
+  const to = S.turnTotal || Math.max(from, ...rounds, 1);
+  const started = S.turnStartedAt ? new Date(S.turnStartedAt) : new Date();
+  S.turnSeq += 1;
+  S.turnChanges.push({
+    id: 'turn-' + S.turnSeq,
+    time: started.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }),
+    rounds: from === to ? String(from) : from + '–' + to,
+    files: changes.files,
+    added: changes.added, removed: changes.removed,
+    toolCount: S.turnTools.size + S.stepList.reduce((n, step) => n + step._list.querySelectorAll('.change-item').length, 0),
+    failed: status.failed, status: status.key, statusText: status.text,
+    elapsed: turnElapsedMs()
+  });
+  if (S.turnChanges.length > 20) S.turnChanges.splice(0, S.turnChanges.length - 20);
+}
+function activeChangeSet() {
+  const hit = S.turnChanges.find((t) => t.id === S.chg.scope);
+  return hit || collectTurnChanges();
+}
+function isHistoryScope() {
+  return S.chg.scope !== 'current' && S.turnChanges.some((t) => t.id === S.chg.scope);
+}
+function renderScopeOptions() {
+  const sel = $('chgScope');
+  if (!sel) return;
+  sel.textContent = '';
+  const currentFiles = collectTurnChanges().files.length;
+  const cur = document.createElement('option');
+  cur.value = 'current';
+  cur.textContent = '本轮' + (currentFiles ? ' · ' + currentFiles + ' 文件' : '');
+  sel.appendChild(cur);
+  [...S.turnChanges].reverse().forEach((t) => {
+    const opt = document.createElement('option');
+    opt.value = t.id;
+    opt.textContent = t.time + ' · 轮次 ' + t.rounds + ' · ' + t.files.length + ' 文件';
+    sel.appendChild(opt);
+  });
+  if (S.chg.scope !== 'current' && !S.turnChanges.some((t) => t.id === S.chg.scope)) S.chg.scope = 'current';
+  sel.value = S.chg.scope;
+  sel.classList.toggle('hidden', !S.turnChanges.length);
+}
 function renderChangesPanel() {
   if (!S.chg.open) return;
-  const changes = collectTurnChanges();
-  const status = turnStatus();
+  const historical = isHistoryScope();
+  const snap = historical ? S.turnChanges.find((t) => t.id === S.chg.scope) : null;
+  const changes = historical ? { files: snap.files, running: [], failed: [], added: snap.added, removed: snap.removed }
+    : collectTurnChanges();
+  const status = historical ? { key: snap.status, text: snap.statusText, failed: snap.failed } : turnStatus();
   const stateEl = $('chgState');
-  stateEl.textContent = status.text;
+  stateEl.textContent = historical ? '历史轮次 · ' + snap.statusText : status.text;
   stateEl.dataset.state = status.key;
-  $('chgElapsed').textContent = status.key === 'idle' ? '0秒' : fmtElapsed(turnElapsedMs());
+  $('chgElapsed').textContent = historical
+    ? fmtElapsed(snap.elapsed)
+    : status.key === 'idle' ? '0秒' : fmtElapsed(turnElapsedMs());
+
+  renderScopeOptions();
 
   const head = $('chgHeadStats');
   head.textContent = '';
@@ -509,7 +573,7 @@ function renderChangesPanel() {
   };
   /* 文件工具也计入工具数：change-item 与工具调用一一对应。 */
   const fileToolCalls = S.stepList.reduce((n, step) => n + step._list.querySelectorAll('.change-item').length, 0);
-  chip('工具', S.turnTools.size + fileToolCalls);
+  chip('工具', historical ? snap.toolCount : S.turnTools.size + fileToolCalls);
   chip('文件', changes.files.length);
   if (changes.files.length) {
     const diffChip = el('span', 'chg-chip');
@@ -531,10 +595,15 @@ function renderChangesPanel() {
 
   const filesBox = $('chgFiles');
   filesBox.textContent = '';
+  filesBox.classList.toggle('history', historical);
   /* 失败尝试没有产生文件变更，不列入变更文件；失败明细仍在时间线，失败计数见头部。 */
   $('chgFileMeta').textContent = changes.files.length
     + (changes.running.length ? ' · ' + changes.running.length + ' 进行中' : '');
-  if (!rows.length) filesBox.appendChild(el('div', 'chg-empty', '本轮暂无文件变更。'));
+  if (!rows.length) {
+    filesBox.appendChild(el('div', 'chg-empty', historical
+      ? '该轮次没有文件变更。'
+      : S.turnChanges.length ? '本轮暂无文件变更；可切换上方历史轮次查看。' : '本轮暂无文件变更。'));
+  }
   rows.forEach((r) => {
     const rowEl = el('div', 'chg-file');
     rowEl.setAttribute('role', 'button');
@@ -542,8 +611,8 @@ function renderChangesPanel() {
     if (!r.selectable) rowEl.dataset.disabled = 'true';
     const check = el('input', 'chg-check');
     check.type = 'checkbox';
-    check.checked = r.selectable && !S.chg.unchecked.has(r.path);
-    check.disabled = !r.selectable;
+    check.checked = !historical && r.selectable && !S.chg.unchecked.has(r.path);
+    check.disabled = !r.selectable || historical;
     check.setAttribute('aria-label', '勾选提交 ' + r.path);
     check.onclick = (ev) => ev.stopPropagation();
     check.onchange = () => {
@@ -593,12 +662,15 @@ function selectedCommitFiles() {
   return collectTurnChanges().files.map((f) => f.path).filter((p) => !S.chg.unchecked.has(p));
 }
 function renderCommitMeta() {
-  const all = collectTurnChanges().files.length;
-  const picked = selectedCommitFiles().length;
-  $('chgSelMeta').textContent = all ? picked + ' / ' + all + ' 已勾选' : '暂无文件';
+  const historical = isHistoryScope();
+  const all = historical ? 0 : collectTurnChanges().files.length;
+  const picked = historical ? 0 : selectedCommitFiles().length;
+  $('chgSelMeta').textContent = historical ? '历史轮次 · 仅供查看'
+    : all ? picked + ' / ' + all + ' 已勾选' : '暂无文件';
+  $('chgMsg').disabled = historical;
   [['chgCommit', false], ['chgCommitPush', true]].forEach(([id]) => {
     const btn = $(id);
-    if (btn) btn.disabled = S.chg.busy || picked === 0;
+    if (btn) btn.disabled = S.chg.busy || historical || picked === 0;
   });
 }
 function showCommitOut(text) {
@@ -608,6 +680,7 @@ function showCommitOut(text) {
 }
 async function commitChanges(push) {
   if (S.chg.busy) return;
+  if (isHistoryScope()) { showCommitOut('历史轮次仅供查看，提交只针对本轮。'); return; }
   const files = selectedCommitFiles();
   const message = ($('chgMsg').value || '').trim();
   if (!files.length) { showCommitOut('请先勾选要提交的文件。'); return; }
@@ -760,7 +833,7 @@ function syncChgMode() {
   });
 }
 function openChangesPanel(path) {
-  if (path) { S.chg.selected = path; S.chg.follow = false; }
+  if (path) { S.chg.scope = 'current'; S.chg.selected = path; S.chg.follow = false; }
   S.chg.open = true;
   $('changesModal').classList.remove('hidden');
   syncChgMode();
@@ -2024,6 +2097,7 @@ async function newSession() {
 }
 function adoptSession(s) {
   if (S.continueBtn) { S.continueBtn.remove(); S.continueBtn = null; }
+  S.turnChanges = []; S.turnSeq = 0;
   S.turnRounds = null; S.maxRounds = null;
   input.placeholder = '给 code-agent 发消息…';
   S.id = s.session_id;
@@ -2040,6 +2114,7 @@ function resetStream() {
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
   S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
   resetStepTracking();
+  S.turnChanges = []; S.turnSeq = 0; S.turnSnapshotTaken = false;
   S.tasks = [];
   S.changes = {};
   closeChangesPanel();
@@ -3711,12 +3786,18 @@ $('diffClose').onclick = closeFileDiff;
 $('diffModal').onclick = (ev) => { if (ev.target === $('diffModal')) closeFileDiff(); };
 $('btnChanges').onclick = (ev) => {
   ev.stopPropagation();
-  if ($('changesModal').classList.contains('hidden')) openChangesPanel(); else closeChangesPanel();
+  if ($('changesModal').classList.contains('hidden')) { S.chg.scope = 'current'; openChangesPanel(); } else closeChangesPanel();
 };
 $('chgClose').onclick = closeChangesPanel;
 $('changesModal').onclick = (ev) => { if (ev.target === $('changesModal')) closeChangesPanel(); };
 $('chgModeFull').onclick = () => { S.chg.mode = 'full'; syncChgMode(); renderChangesPanel(); };
 $('chgModeDiff').onclick = () => { S.chg.mode = 'diff'; syncChgMode(); renderChangesPanel(); };
+$('chgScope').onchange = () => {
+  S.chg.scope = $('chgScope').value;
+  S.chg.selected = null;
+  S.chg.follow = false;
+  renderChangesPanel();
+};
 $('diffModeFull').onclick = () => { S.fileDiff.mode = 'full'; renderFileDiff(); };
 $('diffModeDiff').onclick = () => { S.fileDiff.mode = 'diff'; renderFileDiff(); };
 $('chgCommit').onclick = () => commitChanges(false);
@@ -3724,7 +3805,7 @@ $('chgCommitPush').onclick = () => commitChanges(true);
 $('chgMsg').addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); commitChanges(false); }
 });
-$('turnChangesOpen').onclick = () => { closeTurnSummary(); openChangesPanel(); };
+$('turnChangesOpen').onclick = () => { closeTurnSummary(); S.chg.scope = 'current'; openChangesPanel(); };
 $('btnInterrupt').onclick = interrupt;
 $('btnSessions').onclick = () => { $('drawer').classList.contains('hidden') ? openDrawer() : closeDrawer(); };
 $('btnDrawerClose').onclick = closeDrawer;

@@ -413,7 +413,15 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   color: var(--dim2); font-size: 10px; letter-spacing: .6px; text-transform: uppercase;
 }
 .chg-sec-meta { text-transform: none; letter-spacing: 0; }
+/* 历史轮次切换：完结的轮次也能回看变更 */
+.chg-scope {
+  width: 100%; margin: 0 0 6px; padding: 4px 8px;
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--bg2); color: var(--dim); font-family: var(--mono); font-size: 11px;
+}
+.chg-scope:hover { border-color: var(--line2); }
 .chg-files { display: flex; flex-direction: column; gap: 6px; }
+.chg-files.history .chg-check { display: none; }
 .chg-file {
   display: grid; align-items: center; gap: 8px; padding: 7px 8px; text-align: left;
   border: 1px solid var(--line); border-radius: 8px; background: var(--panel2);
