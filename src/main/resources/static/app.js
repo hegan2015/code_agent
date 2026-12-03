@@ -9,6 +9,7 @@ const S = {
   id: null,
   es: null,
   lastEventId: 0,
+  needsFlashUntil: 0,
   live: {},
   cards: {},
   subagents: {},
@@ -2149,7 +2150,7 @@ function clearCurrentSession() {
 }
 async function switchLive(id) {
   closeMonitor();
-  if (id === S.id) { closeDrawerIfOverlay(); return; }
+  if (id === S.id) { closeDrawerIfOverlay(); focusApprovals(); return; }
   resetStream();
   S.id = id;
   S.lastEventId = 0;
@@ -2288,12 +2289,36 @@ function setDrawer(open) {
   $('drawer').classList.toggle('hidden', !open);
   document.body.classList.toggle('docked', dock);
   $('scrim').classList.toggle('hidden', !open || dock);
-  if (open) loadSessions();
+  const settled = open ? loadSessions() : null;
   syncPanelWidth();
+  return settled;
 }
 function openDrawer() { setDrawer(true); }
 function closeDrawer() { setDrawer(false); }
 function closeDrawerIfOverlay() { if (!document.body.classList.contains('docked')) closeDrawer(); }
+function flashNode(node) {
+  if (!node) return;
+  node.classList.remove('flash');
+  void node.offsetWidth;
+  node.classList.add('flash');
+  setTimeout(() => node.classList.remove('flash'), 1400);
+}
+async function openNeedsInbox() {
+  S.needsFlashUntil = Date.now() + 1400;
+  if ($('drawer').classList.contains('hidden')) await setDrawer(true);
+  else await loadSessions();
+  const group = $('sessionList').querySelector('.sess-group.needs');
+  if (!group) return;
+  group.scrollIntoView({ block: 'nearest' });
+  flashNode(group);
+}
+/* 已停留在该会话时再点行：把待审批卡片滚进视野并高亮，避免「点了没反应」。 */
+function focusApprovals() {
+  const box = $('approvals').querySelector('.approval');
+  if (!box) return;
+  if (box.scrollIntoView) box.scrollIntoView({ block: 'nearest' });
+  flashNode(box);
+}
 async function loadSessions() {
   try {
     const r = await api('/sessions');
@@ -2367,7 +2392,10 @@ function renderSessionList() {
 
   const needs = live.filter((s) => s.pending_approvals > 0);
   if (needs.length) {
-    list.appendChild(el('div', 'sess-group needs', 'Needs Me · 待审批 ' + needs.length));
+    const head = el('div', 'sess-group needs', 'Needs Me · 待审批 ' + needs.length);
+    /* 轮询重渲染会清掉一次性高亮，点击后的短暂窗口里重新带上。 */
+    if (Date.now() < S.needsFlashUntil) head.classList.add('flash');
+    list.appendChild(head);
     needs.forEach((s) => list.appendChild(sessionItem(s, 'live')));
   }
   const pinned = all.filter(([s]) => meta(s).pinned);
@@ -3799,7 +3827,8 @@ $('btnSessions').onclick = () => { $('drawer').classList.contains('hidden') ? op
 $('btnDrawerClose').onclick = closeDrawer;
 $('btnDrawerNew').onclick = () => { closeDrawerIfOverlay(); startFresh(); };
 $('scrim').onclick = () => { closeDrawer(); closeMonitor(); closeExplorer(); };
-$('btnNeeds').onclick = (ev) => { ev.stopPropagation(); openDrawer(); };
+/* 宽带停靠时侧栏本来就在：点击仍需把「待审批」分组滚进视野并高亮，否则看起来像点不开。 */
+$('btnNeeds').onclick = (ev) => { ev.stopPropagation(); openNeedsInbox(); };
 $('btnFiles').onclick = (ev) => { ev.stopPropagation(); toggleExplorer(); };
 $('btnExplorerClose').onclick = closeExplorer;
 $('btnExplorerRefresh').onclick = () => { $('fileSearch').value = ''; loadTree('', true); };

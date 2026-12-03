@@ -1366,6 +1366,12 @@ body.panel-resizing { cursor: col-resize; user-select: none; }
 
 /* ── 侧栏 Qoder 式标记 ──────────────────────────── */
 .sess-group.needs { color: var(--warn, #e5b567); }
+@keyframes flashRing {
+  0% { box-shadow: 0 0 0 0 rgba(229, 181, 103, .55); }
+  100% { box-shadow: 0 0 0 10px rgba(229, 181, 103, 0); }
+}
+.sess-group.flash { animation: flashRing .7s ease-out 2; border-radius: var(--r-sm); }
+.approval.flash { animation: flashRing .7s ease-out 2; }
 .unread-dot {
   display: inline-block; width: 7px; height: 7px; border-radius: 50%;
   background: var(--accent); margin-right: 6px; vertical-align: middle;
