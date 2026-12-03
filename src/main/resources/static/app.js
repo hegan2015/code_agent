@@ -1310,7 +1310,6 @@ function paintSnapshot(s) {
   if (s.title) {
     $('title').textContent = s.title;
     $('title').title = s.title + '（' + s.session_id + '）';
-    updateDocTitle();
   }
   paintState(s.waiting_workspace_lock ? 'WAITING_LOCK' : s.state);
   paintBudget(s.breakdown);
@@ -1536,13 +1535,6 @@ async function removeQueued(queueId, button) {
     button.disabled = false;
     row('error', '移除失败', e.message);
   }
-}
-
-function updateDocTitle() {
-  const d = S.sessData || { live: [], persisted: [], archived: [] };
-  const n = [...d.live, ...d.persisted, ...d.archived]
-    .reduce((a, s) => a + (s.meta && s.meta.unread ? 1 : 0), 0);
-  document.title = (n ? '(' + n + ') ' : '') + 'code-agent';
 }
 
 /* 后台会话完成/待审批的页面内提醒：轮询到状态跃迁才提示，点击跳到该会话。 */
@@ -2141,7 +2133,6 @@ function clearCurrentSession() {
   S.commands = [];
   setChip('sid', '未连接');
   $('title').textContent = '新会话'; $('title').removeAttribute('title');
-  updateDocTitle();
   paintState('IDLE');
   $('fill').style.width = '0%'; $('fill').className = 'fill';
   $('budgetText').textContent = '窗口 0 / 0（0.0%）'; $('budgetText').removeAttribute('title');
@@ -2311,7 +2302,6 @@ async function loadSessions() {
     S.sessData = { live: [], persisted: [], archived: [] };
   }
   watchBackgroundSessions();
-  updateDocTitle();
   paintMonitorBadge();
   paintNeedsBadge();
   if (!$('drawer').classList.contains('hidden')) renderSessionList();
@@ -2347,13 +2337,11 @@ function notifyDone(s) {
   const ok = s.state === 'IDLE';
   notifySession(ok ? '会话已完成' : '会话异常结束',
     '《' + (s.title || s.session_id) + '》' + (ok ? ' 本轮已完成' : ' 状态 ' + s.state), s.session_id);
-  updateDocTitle();
 }
 function notifyNeedsMe(s) {
   markUnread(s);
   notifySession('会话等待审批',
     '《' + (s.title || s.session_id) + '》有 ' + s.pending_approvals + ' 个待审批请求', s.session_id);
-  updateDocTitle();
 }
 function paintNeedsBadge() {
   const n = S.sessData.live.reduce((a, s) => a + (s.pending_approvals || 0), 0);
