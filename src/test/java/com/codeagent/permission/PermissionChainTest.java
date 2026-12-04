@@ -167,9 +167,58 @@ class PermissionChainTest {
         session.sessionDirAllows.put(temp.resolve("src").toString(), "WriteFile");
 
         PermissionDecision decision = chain.evaluate(new BashTool(new AppProps()),
-                Map.of("command", "echo hi", "cwd", "src"), ctx(session));
+                Map.of("command", "custom-tool hi", "cwd", "src"), ctx(session));
 
         assertThat(decision.verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+    }
+
+    @Test
+    void askModeAllowsReadOnlyCommandInsideWorkspace() {
+        PermissionDecision decision = evaluateBash(session(temp), "ls src");
+
+        assertThat(decision.verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+    }
+
+    @Test
+    void askModeAllowsWorkspaceWritesAndLocalGit() {
+        AgentSession session = session(temp);
+
+        assertThat(evaluateBash(session, "mkdir -p a/b").verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(evaluateBash(session, "git status --short").verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(evaluateBash(session, "git commit -m \"fix\"").verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+    }
+
+    @Test
+    void askModeAsksWhenPathEscapesWorkspaceOrIsSensitive() {
+        AgentSession session = session(temp);
+
+        assertThat(evaluateBash(session, "cat /etc/hosts").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "cat ~/.ssh/id_rsa").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "cat .env").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "echo hi >/tmp/x").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+    }
+
+    @Test
+    void askModeStillAsksForDangerousOrRemoteCommands() {
+        AgentSession session = session(temp);
+
+        assertThat(evaluateBash(session, "rm -rf build").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "git push origin main").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "npm publish").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "npm i -g left-pad").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "find . -exec rm {} \\;").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+    }
+
+    @Test
+    void explicitAskRuleStillWinsForWorkspaceSafeCommand() {
+        AgentSession session = session(temp);
+        session.askRules.add("Bash(ls:*)");
+
+        assertThat(evaluateBash(session, "ls src").verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+    }
+
+    private PermissionDecision evaluateBash(AgentSession session, String command) {
+        return chain.evaluate(new BashTool(new AppProps()), Map.of("command", command), ctx(session));
     }
 
     private AgentSession session() {

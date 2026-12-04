@@ -11,6 +11,7 @@ import java.nio.file.PathMatcher;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.springframework.stereotype.Component;
 
@@ -23,6 +24,28 @@ public class PermissionChain {
     private static final String[] SENSITIVE_GLOBS = {"**/.git/**", "**/.ssh/**", "**/.env", "**/*.pem", "**/id_rsa"};
     private static final String[] PATH_ARGS = {"path", "file_path", "cwd", "notebook_path"};
     private static final String[] WRITE_PATH_ARGS = {"path", "file_path", "notebook_path"};
+
+    /** 无风险只读命令：参数里的路径全在工作区内即放行。 */
+    private static final Set<String> SAFE_READ = Set.of(
+            "ls", "cat", "head", "tail", "grep", "rg", "find", "pwd", "wc", "sort", "uniq", "cut",
+            "tr", "diff", "stat", "file", "du", "df", "tree", "which", "type", "basename", "dirname",
+            "realpath", "readlink", "md5sum", "shasum", "sha256sum", "jq", "column", "echo", "printf",
+            "date", "true", "false", "test");
+    /** 仅作用于工作区内文件的常规写命令。 */
+    private static final Set<String> SAFE_WRITE = Set.of(
+            "mkdir", "touch", "rm", "rmdir", "cp", "mv", "ln", "sed", "tee", "cd");
+    /** 常规构建/测试工具链：在工程目录内跑测试与编译不再逐条询问。 */
+    private static final Set<String> SAFE_BUILD = Set.of(
+            "mvn", "mvnw", "gradle", "gradlew", "npm", "npx", "pnpm", "yarn", "node", "tsc",
+            "eslint", "prettier", "jest", "vitest", "pytest", "python", "python3", "javac", "java",
+            "go", "cargo", "make", "dotnet", "ruff", "black", "gofmt");
+    /** git 只允许本地、可回滚子命令；push/checkout/reset/clean 等仍走审批。 */
+    private static final Set<String> SAFE_GIT = Set.of(
+            "status", "diff", "log", "show", "rev-parse", "blame", "ls-files", "describe",
+            "shortlog", "remote", "config", "add", "commit", "fetch");
+    /** 构建工具里会对外发布或改全局环境的动作，不自动放行。 */
+    private static final Set<String> BUILD_EXTERNAL = Set.of(
+            "publish", "unpublish", "deploy", "dist-tag", "login", "logout", "adduser");
 
     private final com.codeagent.team.TeamOwnership ownership;
 
@@ -169,8 +192,19 @@ public class PermissionChain {
         }
 
         // 40 CommandRule
+        boolean workspaceSafeCommand = false;
         if ("Bash".equals(tool.name())) {
-            PermissionDecision cmd = commandRule(args, s, ruleAllowed);
+            /* 工作区内低风险命令视同 allow 规则：只免除第 50 层兜底询问，显式 ask/deny 与高危识别照旧 */
+            if (!ruleAllowed) {
+                BashTokenizer.Parsed parsed = BashTokenizer.parse(String.valueOf(args.get("command")));
+                boolean safe = !parsed.unparseable() && !parsed.dangerous() && !parsed.commands().isEmpty();
+                for (String sub : parsed.commands()) {
+                    safe &= workspaceSafe(sub, ctx);
+                }
+                ruleAllowed = safe;
+                workspaceSafeCommand = safe;
+            }
+            PermissionDecision cmd = commandRule(args, s, ruleAllowed, ctx);
             if (cmd.verdict != PermissionDecision.Verdict.ALLOW) {
                 return cmd;
             }
@@ -189,7 +223,9 @@ public class PermissionChain {
             return PermissionDecision.allow(50, "会话任务台账维护，免询问");
         }
         if (ruleAllowed) {
-            return PermissionDecision.allow(50, "命中 allow 规则且未触发高危识别");
+            return PermissionDecision.allow(50, workspaceSafeCommand
+                    ? "工作区内低风险命令（只读/常规写入/构建），免兜底询问"
+                    : "命中 allow 规则且未触发高危识别");
         }
         if (s.mode == PermissionMode.AUTO) {
             return PermissionDecision.allow(50, "AUTO 模式免除兜底询问（deny 与高危识别仍生效）");
@@ -201,7 +237,8 @@ public class PermissionChain {
         return tool + "(" + new java.util.TreeMap<>(args) + ")";
     }
 
-    private PermissionDecision commandRule(Map<String, Object> args, AgentSession s, boolean ruleAllowed) {
+    private PermissionDecision commandRule(Map<String, Object> args, AgentSession s, boolean ruleAllowed,
+                                           ToolContext ctx) {
         if (s.sessionAllows.containsKey(signature("Bash", args))) {
             return PermissionDecision.allow(40, "本会话已允许相同命令");
         }
@@ -237,6 +274,114 @@ public class PermissionChain {
             return PermissionDecision.ask(40, "子命令需审批（多子命令取最严结果）");
         }
         return PermissionDecision.allow(40, "全部子命令命中 allow 或 AUTO 免除兜底询问");
+    }
+
+    /**
+     * 工作区内低风险命令豁免（第 40 层）：只读/常规文件操作/构建工具，且参数中的路径全部落在工作区。
+     * 显式 ask 规则、deny 规则与高危识别在此之前已判定，不受影响。
+     */
+    private boolean workspaceSafe(String sub, ToolContext ctx) {
+        List<String> tokens = BashTokenizer.tokenize(sub);
+        if (tokens.isEmpty()) {
+            return false;
+        }
+        for (String t : tokens) {
+            if (Set.of("-exec", "-execdir", "-ok", "-okdir").contains(t)) {
+                return false;
+            }
+        }
+        String head = BashTokenizer.head(sub);
+        String cmd = head.split(" ", 2)[0];
+        if ("git".equals(cmd)) {
+            String gitSub = head.contains(" ") ? head.substring(head.indexOf(' ') + 1) : "";
+            if (!SAFE_GIT.contains(gitSub) || touchesGlobal(tokens)) {
+                return false;
+            }
+        } else if (SAFE_BUILD.contains(cmd)) {
+            if (touchesGlobal(tokens)) {
+                return false;
+            }
+            for (String t : tokens) {
+                if (BUILD_EXTERNAL.contains(t)) {
+                    return false;
+                }
+            }
+        } else if (!SAFE_READ.contains(cmd) && !SAFE_WRITE.contains(cmd)) {
+            return false;
+        }
+        return argsInsideWorkspace(tokens, ctx);
+    }
+
+    /** --global/-g/--system 会写到工作区外（全局安装、全局 git 配置）。 */
+    private static boolean touchesGlobal(List<String> tokens) {
+        for (String t : tokens) {
+            if (t.equals("--global") || t.equals("--system") || t.equals("-g")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean argsInsideWorkspace(List<String> tokens, ToolContext ctx) {
+        for (String raw : tokens) {
+            String t = stripRedirect(raw);
+            if (t.isEmpty()) {
+                continue;
+            }
+            if (t.startsWith("-")) {
+                int eq = t.indexOf('=');
+                if (eq < 0) {
+                    continue;
+                }
+                t = t.substring(eq + 1);
+            }
+            // 裸文件名也可能是敏感文件（.env/id_rsa），所有非开关 token 都按工作区相对路径判定
+            if (!contained(t, ctx)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 重定向运算符与路径可能粘连（>/tmp/x、2>log），先剥离运算符再判定目标。 */
+    private static String stripRedirect(String t) {
+        int i = 0;
+        if (t.length() > 1 && Character.isDigit(t.charAt(0)) && (t.charAt(1) == '>' || t.charAt(1) == '<')) {
+            i = 1;
+        }
+        while (i < t.length() && (t.charAt(i) == '>' || t.charAt(i) == '<')) {
+            i++;
+        }
+        return i == 0 ? t : t.substring(i);
+    }
+
+    private boolean contained(String raw, ToolContext ctx) {
+        if (raw.startsWith("~") || raw.contains("$")) {
+            return false;
+        }
+        Path p;
+        try {
+            p = ctx.workspaceRoot.toAbsolutePath().normalize().resolve(raw).normalize();
+        } catch (Exception e) {
+            return false;
+        }
+        if (!ctx.insideWorkspace(p)) {
+            return false;
+        }
+        for (String g : SENSITIVE_GLOBS) {
+            if (matcher(g).matches(p)) {
+                return false;
+            }
+        }
+        // 已存在的目标按真实路径复检，防工作区内符号链接指向工作区外
+        try {
+            if (Files.exists(p) && !ctx.insideWorkspace(p.toRealPath())) {
+                return false;
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        return true;
     }
 
     private boolean matchesBash(String rule, String head, String fullSub) {
