@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,6 +53,7 @@ public class AgentLoop {
     private final SkillsLoader skills;
     private final MemoryService memory;
     private final com.codeagent.llm.ModelCatalog models;
+    private final com.codeagent.llm.ModelRouter router;
     private final SessionEventBus bus;
     private final WorkspaceWriteGate writeGate;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
@@ -59,6 +61,7 @@ public class AgentLoop {
     public AgentLoop(AppProps props, ToolRegistry registry, ToolExecutor executor, ContextManager context,
                      CostAccountant cost, ResourceGuard guard, SessionStore store, HookBus hooks,
                      SkillsLoader skills, MemoryService memory, com.codeagent.llm.ModelCatalog models,
+                     com.codeagent.llm.ModelRouter router,
                      SessionEventBus bus, WorkspaceWriteGate writeGate) {
         this.props = props;
         this.registry = registry;
@@ -71,6 +74,7 @@ public class AgentLoop {
         this.skills = skills;
         this.memory = memory;
         this.models = models;
+        this.router = router;
         this.bus = bus;
         this.writeGate = writeGate;
     }
@@ -165,6 +169,7 @@ public class AgentLoop {
             }
             s.toolsWithdrawn = false;
             s.consecutiveFailures = 0;
+            s.extra.remove("auto_excluded");
             s.turnStartRound = s.rounds.get();
             s.enterRunning();
             bus.emit(s.id, "phase", Map.of("state", SessionState.RUNNING.name()));
@@ -196,13 +201,17 @@ public class AgentLoop {
                     reason = StopReason.max_rounds;
                 }
 
-                ChatModel model = models.get(resolveModel(s));
                 String skillMeta = skillMeta(s);
                 String mem = memory.inject(s);
                 String system = SystemPrompts.main(s, ctx, skillMeta, mem);
                 List<Map<String, Object>> schemas = s.toolsWithdrawn ? List.of() : registry.schemas(ctx);
 
-                ContextManager.CompressResult cr = context.compressIfNeeded(s, ctx, model, system, schemas, skillMeta, mem);
+                /* 窗口过滤要拿当前占用做分母，所以先算一次预算再定模型 */
+                int occupancy = context.budget(s, system, schemas, skillMeta, mem).total();
+                ChatModel model = models.get(resolveModel(s, out, occupancy));
+                ChatModel aux = compactionModel(s, model, occupancy);
+
+                ContextManager.CompressResult cr = context.compressIfNeeded(s, ctx, aux, system, schemas, skillMeta, mem);
                 if (shouldAnnounceCompaction(cr)) {
                     Map<String, Object> cp = new LinkedHashMap<>();
                     cp.put("kind", cr.kind());
@@ -257,6 +266,10 @@ public class AgentLoop {
                     if (!e.code().recoverable()) {
                         reason = StopReason.error;
                         break;
+                    }
+                    /* auto 下不把同一模型反复重试烧轮次：失败一次即把它剔出本轮候选，下一轮换模型 */
+                    if (ModelCatalog.AUTO.equals(s.modelName) && s.lastModelUsed != null) {
+                        excludeModel(s, out, s.lastModelUsed, e.getMessage());
                     }
                     s.history.add(ChatMessage.user("[宿主] 模型调用失败：" + e.getMessage() + "。请缩小输入或换方案后继续。"));
                     if (turnRounds >= maxRounds) {
@@ -543,25 +556,78 @@ public class AgentLoop {
         return cr.summary() != null || cr.after() < cr.before();
     }
 
-    /** auto：只读/计划模式与 explore/plan 子代理走最便宜可用模型，其余走默认强模型。 */
-    private String resolveModel(AgentSession s) {
-        String name = s.modelName;
-        if (ModelCatalog.AUTO.equals(name)) {
-            boolean cheap = s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
-                    || s.mode == com.codeagent.permission.PermissionMode.PLAN
-                    || "explore".equals(s.subagentType) || "plan".equals(s.subagentType);
-            if (cheap) {
-                String c = models.cheapestConfigured();
-                if (c != null) {
-                    name = c;
-                }
-            }
-            if (ModelCatalog.AUTO.equals(name)) {
-                name = models.strongDefault();
-            }
+    /**
+     * auto 路由：先用窗口/Key/单价过滤候选，再按成本排序（有实测样本用实测均次），
+     * 只读/规划走最便宜可用，干活走默认强模型，累计金额过降档线再降到窗口够用的最便宜。
+     */
+    private String resolveModel(AgentSession s, AgentEventListener out, int occupancy) {
+        if (!ModelCatalog.AUTO.equals(s.modelName)) {
+            s.lastModelUsed = s.modelName;
+            s.extra.remove("auto_reason");
+            return s.modelName;
+        }
+        boolean preferCheap = preferCheap(s);
+        com.codeagent.llm.ModelRouter.Decision d = router.route(s, occupancy, preferCheap, excludedModels(s));
+        s.extra.put("auto_occupancy", occupancy);
+        String name = d.model() == null ? models.strongDefault() : d.model();
+        s.extra.put("auto_reason", d.reason());
+        s.extra.put("auto_fallbacks", d.fallbacks());
+        if (!name.equals(s.lastModelUsed)) {
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("from", s.lastModelUsed);
+            ev.put("to", name);
+            ev.put("reason", d.reason());
+            out.onEvent("model_switch", ev);
         }
         s.lastModelUsed = name;
         return name;
+    }
+
+    /** 压缩/摘要是纯文本活，不必占用强模型额度；候选取不到时用主模型。 */
+    private ChatModel compactionModel(AgentSession s, ChatModel main, int occupancy) {
+        if (!ModelCatalog.AUTO.equals(s.modelName)) {
+            return main;
+        }
+        try {
+            return models.get(router.auxModel(s, occupancy, s.lastModelUsed, excludedModels(s)));
+        } catch (RuntimeException e) {
+            return main;
+        }
+    }
+
+    /** 窗口过滤的下一轮候选要与真实决策同口径，否则失败事件里的「下一个模型」是猜的。 */
+    private static boolean preferCheap(AgentSession s) {
+        return s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
+                || s.mode == com.codeagent.permission.PermissionMode.PLAN
+                || "explore".equals(s.subagentType) || "plan".equals(s.subagentType);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Set<String> excludedModels(AgentSession s) {
+        Object o = s.extra.get("auto_excluded");
+        return o instanceof Set<?> set ? new java.util.LinkedHashSet<>((Set<String>) set)
+                : new java.util.LinkedHashSet<>();
+    }
+
+    /** 本轮内把失败模型剔出候选，下一轮自然换到剩下的候选；无候选时回退强模型。 */
+    @SuppressWarnings("unchecked")
+    private void excludeModel(AgentSession s, AgentEventListener out, String failed, String why) {
+        Set<String> excluded = (Set<String>) s.extra.computeIfAbsent("auto_excluded",
+                k -> java.util.concurrent.ConcurrentHashMap.newKeySet());
+        if (!excluded.add(failed)) {
+            return;
+        }
+        int occupancy = s.extra.get("auto_occupancy") instanceof Number n ? n.intValue() : 0;
+        List<String> remaining = router.candidates(s, occupancy, excluded).stream()
+                .map(com.codeagent.llm.ModelRouter.Candidate::name).toList();
+        com.codeagent.llm.ModelRouter.Decision next = router.route(s, occupancy, preferCheap(s), excluded);
+        Map<String, Object> ev = new LinkedHashMap<>();
+        ev.put("failed", failed);
+        ev.put("reason", why);
+        ev.put("remaining", remaining);
+        ev.put("next", next.model() == null ? models.strongDefault() : next.model());
+        ev.put("note", next.model() == null ? "无可用候选，回退默认强模型" : next.reason());
+        out.onEvent("model_switch", ev);
     }
 
     private String pct(int tokens, ChatModel model) {

@@ -1,0 +1,181 @@
+package com.codeagent.llm;
+
+import com.codeagent.agent.AgentSession;
+import com.codeagent.config.AppProps;
+import com.codeagent.context.CostAccountant;
+import com.codeagent.context.PricingTable;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class ModelRouterTest {
+
+    @TempDir
+    Path temp;
+
+    private AppProps props;
+    private CostAccountant cost;
+    private ModelCatalog catalog;
+    private ModelRouter router;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        props = new AppProps();
+        props.setHome(temp.toString());
+        props.setWorkspace(temp.toString());
+        Files.writeString(temp.resolve("pricing.json"), """
+                {"currency":"CNY","unit":"per_million_tokens","source":"test","fetched_at":"%s","legacy_currency":"CNY",
+                 "models":{"cheap":{"input":1,"output":2},"mid":{"input":2,"output":4},"strong":{"input":10,"output":30}}}
+                """.formatted(LocalDate.now()));
+        cost = new CostAccountant(new PricingTable(props));
+        catalog = mock(ModelCatalog.class);
+        when(catalog.strongDefault()).thenReturn("strong");
+        router = new ModelRouter(catalog, cost, props);
+    }
+
+    private static ModelRouter.Candidate cand(String name, double est, Integer measured) {
+        return new ModelRouter.Candidate(name, 128000, est, measured == null ? null : measured.doubleValue());
+    }
+
+    @Test
+    void emptyPoolKeepsDefaultStrongModel() {
+        ModelRouter.Decision d = ModelRouter.decide(List.of(), "strong", true, 0, 5);
+
+        assertThat(d.model()).isNull();
+        assertThat(d.reason()).contains("无可用候选");
+        assertThat(d.fallbacks()).isEmpty();
+    }
+
+    @Test
+    void readOnlyRequestTakesCheapestCandidate() {
+        ModelRouter.Decision d = ModelRouter.decide(
+                List.of(cand("cheap", 0.01, null), cand("strong", 0.2, null)), "strong", true, 0, 5);
+
+        assertThat(d.model()).isEqualTo("cheap");
+        assertThat(d.reason()).contains("只读/规划类请求").contains("名义估算");
+    }
+
+    @Test
+    void workRequestUsesStrongModelUntilDowngradeLine() {
+        List<ModelRouter.Candidate> pool = List.of(cand("cheap", 0.01, null),
+                cand("mid", 0.05, null), cand("strong", 0.2, null));
+
+        assertThat(ModelRouter.decide(pool, "strong", false, 4.9, 5).model()).isEqualTo("strong");
+        ModelRouter.Decision after = ModelRouter.decide(pool, "strong", false, 5.0, 5);
+        assertThat(after.model()).isEqualTo("cheap");
+        assertThat(after.reason()).contains("自动降档线");
+    }
+
+    @Test
+    void unavailableStrongModelFallsBackToCheapest() {
+        ModelRouter.Decision d = ModelRouter.decide(
+                List.of(cand("cheap", 0.01, null), cand("mid", 0.05, null)), "strong", false, 0, 0);
+
+        assertThat(d.model()).isEqualTo("cheap");
+        assertThat(d.reason()).contains("strong 不可用").contains("降级到最便宜可用");
+    }
+
+    @Test
+    void fallbacksAreCheapestFirstAndExcludeChosen() {
+        ModelRouter.Decision d = ModelRouter.decide(List.of(cand("cheap", 0.01, null),
+                cand("mid", 0.05, null), cand("strong", 0.2, null), cand("extra", 0.9, null)),
+                "strong", false, 0, 5);
+
+        assertThat(d.model()).isEqualTo("strong");
+        assertThat(d.fallbacks()).containsExactly("cheap", "mid", "extra");
+    }
+
+    @Test
+    void candidatesFilterKeyPriceWindowAndExclusions() {
+        AgentSession s = new AgentSession("s1", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("mid", 128000, true, 2, 4),
+                model("no-key", 128000, false, 1, 1),
+                model("no-price", 128000, true, null, null),
+                model("tiny", 8000, true, 10, 30)));
+
+        assertThat(router.candidates(s, 1000, Set.of())).extracting(ModelRouter.Candidate::name)
+                .containsExactly("cheap", "mid", "tiny");
+        /* 窗口需容得下当前占用 ×1.2：10000×1.2=12000，8000 窗口的 tiny 出局 */
+        assertThat(router.candidates(s, 10000, Set.of())).extracting(ModelRouter.Candidate::name)
+                .containsExactly("cheap", "mid");
+        assertThat(router.candidates(s, 1000, Set.of("cheap"))).extracting(ModelRouter.Candidate::name)
+                .containsExactly("mid", "tiny");
+        assertThat(router.candidates(s, 1000, Set.of()).get(0).nominalPerCall())
+                .isEqualTo(3 * 8000 / 1_000_000d);
+    }
+
+    @Test
+    void measuredCostReordersNominalRanking() {
+        AgentSession s = new AgentSession("s2", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("mid", 128000, true, 2, 4)));
+        /* cheap 名义更便宜，但实测每次都在缓存未命中上吃亏 → 实测优先于挂牌价 */
+        for (int i = 0; i < 3; i++) {
+            cost.record(s, "cheap", new Usage(60000, 4000, 0, 60000, true), "turn");
+            cost.record(s, "mid", new Usage(20000, 1000, 18000, 2000, true), "turn");
+        }
+
+        List<ModelRouter.Candidate> pool = router.candidates(s, 1000, Set.of());
+
+        assertThat(pool.get(0).name()).isEqualTo("mid");
+        assertThat(pool.get(0).measuredPerCall()).isNotNull();
+        assertThat(ModelRouter.decide(pool, "strong", true, 0, 5).reason()).contains("实测均次");
+        assertThat(router.auxModel(s, 1000, "strong", Set.of())).isEqualTo("mid");
+    }
+
+    @Test
+    void auxModelFallsBackWhenNoCandidate() {
+        AgentSession s = new AgentSession("s3", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(model("no-price", 128000, true, null, null)));
+
+        assertThat(router.auxModel(s, 1000, "strong", Set.of())).isEqualTo("strong");
+    }
+
+    @Test
+    void measuredCostPerCallNeedsThreeTurnSamplesOfSameModel() {
+        AgentSession s = new AgentSession("s4", temp, ModelCatalog.AUTO);
+
+        assertThat(cost.measuredCostPerCall(s, "cheap")).isNull();
+        cost.record(s, "cheap", new Usage(1000, 100, 0, 1000, true), "turn");
+        cost.record(s, "cheap", new Usage(1000, 100, 0, 1000, true), "turn");
+        assertThat(cost.measuredCostPerCall(s, "cheap")).isNull();
+        cost.record(s, "cheap", new Usage(1000, 100, 0, 1000, true), "turn");
+        cost.record(s, "mid", new Usage(9000, 900, 0, 9000, true), "turn");
+
+        double perCall = cost.record(s, "cheap", new Usage(1000, 100, 0, 1000, true), "turn").delta();
+        assertThat(cost.measuredCostPerCall(s, "cheap")).isCloseTo(perCall, org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(cost.measuredCostPerCall(s, "unknown")).isNull();
+
+        /* 压缩调用不反映主循环成本，不参与均次 */
+        cost.record(s, "cheap", new Usage(90000, 500, 0, 90000, true), "compact");
+        assertThat(cost.measuredCostPerCall(s, "cheap")).isCloseTo(perCall, org.assertj.core.data.Offset.offset(1e-9));
+    }
+
+    private static Map<String, Object> model(String name, int window, boolean key, Integer input, Integer output) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("name", name);
+        m.put("context_window", window);
+        m.put("key_configured", key);
+        if (input != null) {
+            m.put("input_price", input);
+            m.put("output_price", output);
+            m.put("price_currency", "CNY");
+        }
+        return m;
+    }
+}

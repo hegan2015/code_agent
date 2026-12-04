@@ -1772,6 +1772,17 @@ function handle(name, p) {
         if (S.timeline) scrollStick();
       }
       break;
+    case 'model_switch': {
+      const to = String(p.to || p.next || '');
+      const failed = p.failed ? String(p.failed) : '';
+      const from = failed || (p.from && p.from !== 'null' ? String(p.from) : '');
+      const why = String(p.note || p.reason || '');
+      compactLine(failed ? 'warn' : 'info', failed ? '⚠' : '⇄',
+        (failed ? failed + ' 调用失败 → ' : (from ? from + ' → ' : '本轮起用 ')) + to
+        + (why ? '：' + why : ''));
+      if (S.pendingModel === 'auto' && to) $('modelLabel').textContent = 'auto · ' + to;
+      break;
+    }
     case 'budget': paintBudget(p); break;
     case 'compacting': {
       clearCompacting();

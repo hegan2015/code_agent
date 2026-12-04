@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** 13 个内置控制命令（详细设计 §7.4）。全部由宿主执行，零模型请求。 */
 @Component
@@ -48,6 +49,7 @@ public class BuiltinCommands {
     private final SessionStore store;
     private final ToolRegistry registry;
     private final ModelCatalog models;
+    private final com.codeagent.llm.ModelRouter router;
     private final ApprovalHost approvals;
     private final ObjectProvider<com.codeagent.mcp.McpManager> mcp;
     private final ObjectProvider<com.codeagent.subagent.WorktreeManager> worktrees;
@@ -55,7 +57,8 @@ public class BuiltinCommands {
 
     public BuiltinCommands(AppProps props, SessionManager sessions, ContextManager context, CostAccountant cost,
                            ResourceGuard guard, PricingTable pricing, SkillsLoader skills, MemoryService memory,
-                           SessionStore store, ToolRegistry registry, ModelCatalog models, ApprovalHost approvals,
+                           SessionStore store, ToolRegistry registry, ModelCatalog models,
+                           com.codeagent.llm.ModelRouter router, ApprovalHost approvals,
                            ObjectProvider<com.codeagent.mcp.McpManager> mcp,
                            ObjectProvider<com.codeagent.subagent.WorktreeManager> worktrees) {
         this.props = props;
@@ -69,6 +72,7 @@ public class BuiltinCommands {
         this.store = store;
         this.registry = registry;
         this.models = models;
+        this.router = router;
         this.approvals = approvals;
         this.mcp = mcp;
         this.worktrees = worktrees;
@@ -196,9 +200,13 @@ public class BuiltinCommands {
 
     private Command.Result compact(AgentSession s, String args, boolean confirmed) {
         ToolContext ctx = sessions.context(s);
-        ChatModel model = models.get(s.modelName);
         String system = SystemPrompts.main(s, ctx, skills.l1(s), memory.inject(s));
         List<Map<String, Object>> schemas = registry.schemas(ctx);
+        /* auto 会话以前直接 models.get("auto") 抛「虚拟模型」，/compact 必然失败；压缩改用便宜候选 */
+        int occupancy = context.budget(s, system, schemas, skills.l1(s), memory.inject(s)).total();
+        ChatModel model = models.get(ModelCatalog.AUTO.equals(s.modelName)
+                ? router.auxModel(s, occupancy, models.strongDefault(), Set.of())
+                : s.modelName);
         ContextManager.CompressResult r = context.compressNow(s, ctx, model, system, schemas,
                 skills.l1(s), memory.inject(s), args);
         BudgetBreakdown b = context.budget(s, system, schemas, skills.l1(s), memory.inject(s));
@@ -223,17 +231,26 @@ public class BuiltinCommands {
             String cur = s.modelName
                     + (s.lastModelUsed != null && !s.lastModelUsed.equals(s.modelName)
                     ? "（本轮实际 " + s.lastModelUsed + "）" : "");
-            return Command.Result.ok("当前模型：" + cur + "\n可选：\n也可 /model auto：只读/计划与 explore/plan 子代理走最便宜可用模型，其余走 "
-                    + models.strongDefault() + "\n" + Json.write(models.describe()),
-                    Map.of("models", models.describe()));
+            String auto = "\nauto 路由：候选先过「已配 Key + 有单价 + 窗口 ≥ 当前占用×1.2」，再按成本排序"
+                    + "（该模型本会话有 ≥3 次实测样本时用实测均次成本，否则用挂牌单价估算）；"
+                    + "只读/计划与 explore/plan 子代理取最便宜可用，其余取 " + models.strongDefault()
+                    + "；累计金额达 " + props.getAutoDowngradeCost() + " 后降到窗口够用的最便宜可用"
+                    + "（0=不降档）；模型调用失败一次即剔出本轮候选换下一个。";
+            Object reasonRaw = s.extra.get("auto_reason");
+            String reason = reasonRaw == null ? null : String.valueOf(reasonRaw);
+            return Command.Result.ok("当前模型：" + cur
+                    + (reason == null ? "" : "\n上一轮决策：" + reason)
+                    + auto + "\n可选：\n" + Json.write(models.describe()),
+                    Map.of("models", models.describe(), "auto_reason", reason == null ? "" : reason));
         }
         String name = args.trim();
         if (ModelCatalog.AUTO.equals(name)) {
             s.modelName = name;
             s.lastModelUsed = null;
-            return Command.Result.ok("已切换为 auto 路由：只读/计划与 explore/plan 子代理用最便宜可用模型（当前 "
-                    + (models.cheapestConfigured() == null ? "无可用，回退" : models.cheapestConfigured())
-                    + "），其余用 " + models.strongDefault() + "。下一轮生效，当前轮流式不中断。",
+            s.extra.remove("auto_excluded");
+            return Command.Result.ok("已切换为 auto 路由：窗口达标的候选里，只读/计划与 explore/plan 子代理用最便宜可用，"
+                    + "其余用 " + models.strongDefault() + "；累计金额达 " + props.getAutoDowngradeCost()
+                    + " 自动降档。下一轮生效，当前轮流式不中断。",
                     Map.of("model", name));
         }
         ChatModel target = models.get(name);

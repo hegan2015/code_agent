@@ -28,6 +28,8 @@ public class AppProps {
     private int maxSubagents = 5;
     private int maxSubagentDepth = 2;
     private double sessionHardCost = -1;
+    /** auto 路由的降档线：会话累计金额达到该值后改用最便宜可用模型；0 = 不降档。 */
+    private double autoDowngradeCost = 0;
     private boolean headless = false;
     private String defaultMode = "ASK";
     private String pricingFile = "";
@@ -214,6 +216,14 @@ public class AppProps {
 
     public void setSessionHardCost(double v) {
         this.sessionHardCost = v;
+    }
+
+    public double getAutoDowngradeCost() {
+        return autoDowngradeCost;
+    }
+
+    public void setAutoDowngradeCost(double v) {
+        this.autoDowngradeCost = v;
     }
 
     public boolean isHeadless() {

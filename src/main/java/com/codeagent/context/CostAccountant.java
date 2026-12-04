@@ -102,6 +102,34 @@ public class CostAccountant {
         return s.totalCost();
     }
 
+    /** 某模型在本会话的实测均次成本（只统计主循环调用）；取最近 3 次样本，不足则返回 null。
+     *  用近样本而非全量均值：上下文越滚越大，早期便宜调用的均价会低估后续成本。 */
+    public Double measuredCostPerCall(AgentSession s, String model) {
+        Object raw = s.extra.get("cost_ledger");
+        if (!(raw instanceof List<?> ledger) || ledger.isEmpty()) {
+            return null;
+        }
+        List<Double> recent = new ArrayList<>();
+        synchronized (ledger) {
+            for (Object o : ledger) {
+                if (!(o instanceof Map<?, ?> e) || !"turn".equals(e.get("kind")) || !model.equals(e.get("model"))) {
+                    continue;
+                }
+                if (e.get("cost") instanceof Number c) {
+                    recent.add(c.doubleValue());
+                    if (recent.size() > 3) {
+                        recent.remove(0);
+                    }
+                }
+            }
+        }
+        if (recent.size() < 3) {
+            return null;
+        }
+        double sum = recent.stream().mapToDouble(Double::doubleValue).sum();
+        return Math.round(sum / recent.size() * 1_000_000d) / 1_000_000d;
+    }
+
     /** 缓存命中率 = cache_hit_tokens / prompt_tokens，保留四位小数；prompt 为 0 时记 0。 */
     private static double cacheHitRate(long hitTokens, long promptTokens) {
         return promptTokens <= 0 ? 0d : Math.round(hitTokens * 10000d / promptTokens) / 10000d;
