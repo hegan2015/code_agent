@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -153,10 +154,32 @@ public class SseHub {
         Path f = store.file(sessionId);
         emitter.send(SseEmitter.event().name("replay_notice").data(Json.write(Map.of(
                 "source", "session_file",
-                "note", "从轨迹文件补发整段历史；token/thinking 增量不落盘，故按整条 message 补发"))));
-        for (String line : Files.readAllLines(f)) {
+                "note", "从轨迹文件补发整段历史；token/thinking 增量不落盘，子代理进度每条任务只补最后一条"))));
+        List<String> lines = Files.readAllLines(f);
+        // subagent_progress 能占到历史总量的九成（一次回放 21 万里 18.6 万条），
+        // 但前端每张子代理卡只认最新状态：补发时只保留每个 task_id 的最后一条，
+        // 首开耗时从十几秒降到几秒（卡片位置由 subagent_start 决定，不受影响）。
+        Map<String, Integer> lastProgress = new HashMap<>();
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            if (!line.contains("\"subagent_progress\"")) {
+                continue;
+            }
+            String tid = taskId(line);
+            if (tid != null) {
+                lastProgress.put(tid, i);
+            }
+        }
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
             if (line.isBlank()) {
                 continue;
+            }
+            if (line.contains("\"subagent_progress\"")) {
+                String tid = taskId(line);
+                if (tid != null && !Integer.valueOf(i).equals(lastProgress.get(tid))) {
+                    continue;
+                }
             }
             Map<String, Object> rec = Json.readMap(line);
             long seq = rec.get("seq") instanceof Number n ? n.longValue() : 0;
@@ -165,5 +188,19 @@ public class SseHub {
             rec.put("replayed", true);
             emitter.send(SseEmitter.event().id("f" + seq).name(event).data(Json.write(rec)));
         }
+    }
+
+    private static String taskId(String line) {
+        int i = line.indexOf("\"task_id\"");
+        if (i < 0) {
+            return null;
+        }
+        int colon = line.indexOf(':', i + 9);
+        int q1 = colon < 0 ? -1 : line.indexOf('"', colon + 1);
+        if (q1 < 0) {
+            return null;
+        }
+        int q2 = line.indexOf('"', q1 + 1);
+        return q2 > q1 ? line.substring(q1 + 1, q2) : null;
     }
 }

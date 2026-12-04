@@ -29,6 +29,10 @@ public class SessionStore {
     private final AppProps props;
     private final Map<String, AtomicLong> seqs = new ConcurrentHashMap<>();
     private final Map<String, StringBuilder> tokenBuffers = new ConcurrentHashMap<>();
+    // 思考增量同样不逐条落盘，但聚合成整段随 assistant message 落盘：
+    // 否则回放/重开会话后历史里一条「已思考」都没有
+    private final Map<String, StringBuilder> thinkingBuffers = new ConcurrentHashMap<>();
+    private final Map<String, Long> thinkingStarts = new ConcurrentHashMap<>();
     private final Map<String, Object> writeLocks = new ConcurrentHashMap<>();
     private final Map<String, Path> locations = new ConcurrentHashMap<>();
 
@@ -296,10 +300,15 @@ public class SessionStore {
             return;
         }
         if ("token".equals(event) || "thinking".equals(event)) {
+            String mid = String.valueOf(payload.getOrDefault("message_id", "m"));
+            String key = session.id + ":" + mid;
             if ("token".equals(event)) {
-                String mid = String.valueOf(payload.getOrDefault("message_id", "m"));
-                tokenBuffers.computeIfAbsent(session.id + ":" + mid, k -> new StringBuilder())
+                tokenBuffers.computeIfAbsent(key, k -> new StringBuilder())
                         .append(String.valueOf(payload.getOrDefault("delta", "")));
+            } else {
+                thinkingBuffers.computeIfAbsent(key, k -> new StringBuilder())
+                        .append(String.valueOf(payload.getOrDefault("delta", "")));
+                thinkingStarts.putIfAbsent(key, System.currentTimeMillis());
             }
             return;
         }
@@ -319,6 +328,17 @@ public class SessionStore {
         payload.put("message_id", messageId);
         if (buf != null && "assistant".equals(message.role) && (message.content == null || message.content.isEmpty())) {
             payload.put("content", buf.toString());
+        }
+        if ("assistant".equals(message.role)) {
+            String key = session.id + ":" + messageId;
+            StringBuilder think = thinkingBuffers.remove(key);
+            Long started = thinkingStarts.remove(key);
+            if (think != null && !think.isEmpty()) {
+                payload.put("thinking", think.toString());
+                if (started != null) {
+                    payload.put("thinking_ms", Math.max(0, System.currentTimeMillis() - started));
+                }
+            }
         }
         append(session, "message", payload);
     }

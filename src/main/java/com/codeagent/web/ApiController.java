@@ -115,6 +115,7 @@ public class ApiController {
             m.put("session_id", s.id);
             m.put("title", s.title);
             m.put("created_at", s.createdAt);
+            m.put("updated_at", lastActivity(s));
             m.put("parent_id", s.parentId);
             m.put("state", s.state.name());
             m.put("waiting_workspace_lock", s.waitingWorkspaceLock);
@@ -143,9 +144,36 @@ public class ApiController {
         List<Map<String, Object>> persisted = store.list().stream()
                 .filter(row -> !liveIds.contains(String.valueOf(row.get("session_id"))))
                 .filter(ApiController::visibleSessionRow)
+                .map(ApiController::withUpdatedAt)
                 .toList();
         return Map.of("live", live, "persisted", persisted,
                 "archived", store.listArchived().stream().filter(ApiController::visibleSessionRow).toList());
+    }
+
+    /** 最近活动时间：轨迹文件 mtime 与创建时间取大者（token/thinking 增量不落盘，不影响结算后的 mtime）。 */
+    private long lastActivity(AgentSession s) {
+        try {
+            Path f = store.file(s.id);
+            if (Files.exists(f)) {
+                return Math.max(s.createdAt, Files.getLastModifiedTime(f).toMillis());
+            }
+        } catch (Exception ignored) {
+            // 读不到元信息就退回创建时间
+        }
+        return s.createdAt;
+    }
+
+    private static Map<String, Object> withUpdatedAt(Map<String, Object> row) {
+        Map<String, Object> m = new LinkedHashMap<>(row);
+        Object modified = row.get("modified");
+        if (modified != null) {
+            try {
+                m.put("updated_at", java.time.Instant.parse(String.valueOf(modified)).toEpochMilli());
+            } catch (Exception ignored) {
+                // modified 非 ISO 时不下发 updated_at
+            }
+        }
+        return m;
     }
 
     private static boolean visibleSessionRow(Map<String, Object> row) {
