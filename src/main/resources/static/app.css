@@ -196,6 +196,13 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 .row.warn { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, transparent); }
 .row.warn .body { color: var(--warn); }
 
+/* 阶段结果汇总：从折叠的执行过程里抽出，保持展开可见 */
+.result-summary { display: flex; flex-direction: column; gap: 6px; }
+.result-summary-head {
+  font-size: 11px; color: var(--dim); letter-spacing: .8px; text-transform: uppercase;
+}
+.result-summary > .row { margin: 0; }
+
 /* ── 工具卡片 ─────────────────────────────────────── */
 .card {
   background: var(--panel);

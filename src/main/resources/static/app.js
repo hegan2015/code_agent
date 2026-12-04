@@ -61,6 +61,7 @@ const S = {
   compactingCard: null,
   compactAgg: null,
   errAgg: null,
+  lastAssistantRow: null,
   sessData: { live: [], persisted: [], archived: [] },
   workspace: null,
   monitorTimer: null,
@@ -1728,6 +1729,7 @@ function handle(name, p) {
       }
       const live = S.live[mid];
       live.raw += (p.delta || '');
+      S.lastAssistantRow = live.row;
       scheduleRender(live);
       break;
     }
@@ -1759,12 +1761,14 @@ function handle(name, p) {
         if (live.raf) cancelAnimationFrame(live.raf);
         live.raw = p.content || live.raw;
         mdBody(live.body, live.raw);
+        S.lastAssistantRow = live.row;
         delete S.live[p.message_id];
       } else if (p.role === 'assistant' && p.content) {
         hideWelcome();
         const b = row('assistant', 'agent', '', S.timeline ? S.timeline._body : null);
         b.classList.add('md');
         mdBody(b, p.content);
+        S.lastAssistantRow = b.parentElement;
         if (S.timeline) scrollStick();
       }
       break;
@@ -1895,6 +1899,16 @@ function handle(name, p) {
       const success = status === 'success';
       const partial = status === 'partial';
       finalizeTurnSteps(p.turn_rounds, success ? 'ok' : 'fail');
+      /* 阶段结束会折叠「执行完成」；把最终答复抽成独立结果汇总块，过程留在折叠区里。 */
+      const summaryRow = S.lastAssistantRow;
+      if (summaryRow && summaryRow.isConnected && summaryRow.closest('.run-timeline-body')
+          && S.pendingMode !== 'PLAN' && String(p.final_text || '').trim()) {
+        const box = el('section', 'result-summary');
+        box.appendChild(el('div', 'result-summary-head', '结果汇总'));
+        box.appendChild(summaryRow);
+        push(box);
+      }
+      S.lastAssistantRow = null;
       const statusText = ({ success: '成功', partial: '部分完成', failed: '失败', interrupted: '已中断', cancelled: '已取消' })[status] || p.status || '已结束';
       const ev = eventCard('result', success ? 'ok' : partial ? 'warn' : 'error', '本轮结束', success ? '✓' : partial ? '!' : '■', statusText);
       eventMeta(ev.head, 'stop=' + (p.stop_reason || 'unknown'));
@@ -2184,6 +2198,7 @@ function resetStream() {
   followBottom = true;
   S.compactAgg = null;
   S.errAgg = null;
+  S.lastAssistantRow = null;
   S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
   resetStepTracking();
   S.turnChanges = []; S.turnSeq = 0; S.turnSnapshotTaken = false;
