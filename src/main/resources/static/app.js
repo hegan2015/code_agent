@@ -60,6 +60,7 @@ const S = {
   models: [],
   compactingCard: null,
   compactAgg: null,
+  errAgg: null,
   sessData: { live: [], persisted: [], archived: [] },
   workspace: null,
   monitorTimer: null,
@@ -1850,6 +1851,19 @@ function handle(name, p) {
       clearCompacting();
       const loopWarning = p.code === 'E_LOOP_WARN' || p.code === 'E_LOOP_MAX_ROUNDS';
       const title = ({ E_LOOP_WARN: '轮次预警', E_LOOP_MAX_ROUNDS: '轮次已达上限' })[p.code] || '运行错误';
+      /* 同一错误连续重试会逐条冒出，合并成一张卡并累计次数，避免把消息流刷屏。
+       * 回放时卡片挂在本轮时间线容器下，因此判断同容器末位而不是 stream 直接子节点；
+       * 网关每次返回的 request_id 不同，签名前先归一化 UUID，否则同一错误永远合并不上。 */
+      const sig = (p.code || 'ERROR') + '\u0001'
+        + (p.message || '').replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>');
+      const prev = S.errAgg;
+      const atTail = prev && prev.card.isConnected && prev.card.parentElement
+        && prev.card.parentElement.lastElementChild === prev.card;
+      if (!loopWarning && atTail && prev.sig === sig) {
+        prev.count += 1;
+        prev.badge.textContent = (p.code || 'ERROR') + ' ×' + prev.count;
+        break;
+      }
       const ev = eventCard('loop', loopWarning ? 'warn' : 'error', title, loopWarning ? '!' : '×', p.code || 'ERROR');
       ev.body.appendChild(el('div', 'event-message', (p.message || '')
         + (p.code === 'E_LOOP_MAX_ROUNDS' ? ''
@@ -1862,6 +1876,7 @@ function handle(name, p) {
         S.continueBtn = go;
         ev.body.appendChild(go);
       }
+      S.errAgg = loopWarning ? null : { sig, card: ev.card, badge: ev.badge, count: 1 };
       break;
     }
     case 'result': {
@@ -2158,6 +2173,7 @@ function resetStream() {
   bottomObserver.disconnect();
   followBottom = true;
   S.compactAgg = null;
+  S.errAgg = null;
   S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
   resetStepTracking();
   S.turnChanges = []; S.turnSeq = 0; S.turnSnapshotTaken = false;

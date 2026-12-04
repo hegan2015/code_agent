@@ -5,6 +5,7 @@ public enum ErrorCode {
     E_MODEL_TIMEOUT(true),
     E_MODEL_RATE_LIMIT(true),
     E_MODEL_AUTH(false),
+    E_MODEL_REJECTED(false),
     E_MODEL_CONTEXT_OVERFLOW(true),
     E_TOOL_UNKNOWN(true),
     E_TOOL_ARGS(true),

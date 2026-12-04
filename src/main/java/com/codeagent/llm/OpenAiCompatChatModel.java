@@ -89,8 +89,19 @@ public class OpenAiCompatChatModel implements ChatModel {
         }
         if (resp.statusCode() >= 400) {
             String err = resp.body().reduce("", (a, b) -> a + b);
+            /* 4xx 除 408 外均为确定性拒绝（欠费、模型名错、参数不合法），重试只会刷同一张错误卡。 */
+            if (resp.statusCode() == 408) {
+                throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
+                        "模型请求超时（HTTP 408）：" + cap(err));
+            }
+            if (resp.statusCode() < 500) {
+                String hint = err.contains("Arrearage") || err.contains("overdue-payment")
+                        ? "账户欠费或处于欠费冻结状态，请先结清后重试" : "请检查模型名、参数与账户状态";
+                throw new ModelException(ErrorCode.E_MODEL_REJECTED,
+                        "模型拒绝请求（HTTP " + resp.statusCode() + "）——" + hint + "：" + cap(err));
+            }
             throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
-                    "模型返回 HTTP " + resp.statusCode() + "：" + cap(err));
+                    "模型服务异常（HTTP " + resp.statusCode() + "）：" + cap(err));
         }
         ChatResponse out = new ChatResponse();
         Map<Integer, ToolCall> partial = new TreeMap<>();
