@@ -35,8 +35,8 @@ codeagent:
   max-worktrees: 5
   max-subagents: 5
   max-subagent-depth: 2
-  session-soft-cost: -1
-  session-hard-cost: -1
+  session-soft-cost: 2
+  session-hard-cost: 10
   headless: false
   pricing-file: ${user.home}/.config/code-agent/pricing.json
 

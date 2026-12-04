@@ -81,7 +81,7 @@ public class SubAgentRunner {
     }
 
     public Dispatch dispatch(AgentSession parent, String description, String prompt, String type,
-                             String isolation, boolean background) {
+                             String isolation, boolean background, String requestedModel) {
         String kind = type == null || type.isBlank() ? "general-purpose" : type;
         Map<String, AgentTypeLoader.AgentType> custom = types.scan(parent);
         if (!ToolRegistry.SUBAGENT_TOOLSETS.containsKey(kind) && !custom.containsKey(kind)) {
@@ -119,8 +119,24 @@ public class SubAgentRunner {
             return new Dispatch(null, "isolation 只能 default / worktree，收到 " + isolation, null);
         }
 
+        String childModel;
+        if (requestedModel != null && !requestedModel.isBlank()) {
+            if (ModelCatalog.AUTO.equals(requestedModel)) {
+                return new Dispatch(null, "子 Agent 的 model 不接受 auto（虚拟模型）：显式给模型名，或不传由父层路由决定", null);
+            }
+            if (!models.known(requestedModel)) {
+                return new Dispatch(null, "未知模型：" + requestedModel + "。可用：" + models.names(), null);
+            }
+            childModel = requestedModel;
+        } else if ("explore".equals(kind) || "plan".equals(kind)) {
+            String cheapest = models.cheapestConfigured();
+            childModel = cheapest != null ? cheapest : effectiveModel(parent);
+        } else {
+            childModel = effectiveModel(parent);
+        }
+
         String taskId = "task_" + UUID.randomUUID().toString().substring(0, 8);
-        AgentSession child = new AgentSession(taskId, wt == null ? parent.root() : wt.path(), parent.modelName);
+        AgentSession child = new AgentSession(taskId, wt == null ? parent.root() : wt.path(), childModel);
         child.parentId = parent.id;
         child.ownerSession = parent.ownerSession();
         child.depth = parent.depth + 1;
@@ -319,8 +335,15 @@ public class SubAgentRunner {
         return out;
     }
 
-    private int intValue(Object value, int fallback) {
-        return value instanceof Number n ? n.intValue() : fallback;
+    /** auto 不是真实模型：取父层本轮实际模型，未跑过则回退默认强模型。 */
+    private String effectiveModel(AgentSession s) {
+        if (ModelCatalog.AUTO.equals(s.modelName)) {
+            return s.lastModelUsed != null ? s.lastModelUsed : models.strongDefault();
+        }
+        return s.modelName;
+    }
+
+    private int intValue(Object value, int fallback) {        return value instanceof Number n ? n.intValue() : fallback;
     }
 
     private long longValue(Object value, long fallback) {
@@ -339,7 +362,7 @@ public class SubAgentRunner {
         List<Object> evidence = new ArrayList<>();
         List<Object> open = new ArrayList<>();
         try {
-            ChatModel model = models.get(child.modelName);
+            ChatModel model = models.get(effectiveModel(child));
             ChatResponse resp = model.complete(SystemPrompts.summaryInstruction(2000),
                     conclusion == null ? "" : conclusion, 700);
             cost.record(child, model.name(), resp.usage, "subagent_summary");

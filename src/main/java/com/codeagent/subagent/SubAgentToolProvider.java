@@ -48,6 +48,7 @@ public class SubAgentToolProvider implements ToolProvider {
                             "prompt", Schemas.prop("string", "完整自包含任务说明"),
                             "subagent_type", Schemas.prop("string", "explore | plan | general-purpose | 自定义类型名"),
                             "isolation", Schemas.prop("string", "default | worktree"),
+                            "model", Schemas.prop("string", "可选。指定子 Agent 模型名；不传时 explore/plan 用最便宜可用模型，其余跟随父层（父为 auto 时用默认强模型）"),
                             "run_in_background", Schemas.prop("boolean", "默认 true；仅当下一步完全依赖该结果才用 false")),
                     List.of("description", "prompt"));
         }
@@ -70,7 +71,8 @@ public class SubAgentToolProvider implements ToolProvider {
                     String.valueOf(args.get("description")), String.valueOf(args.get("prompt")),
                     args.get("subagent_type") == null ? null : String.valueOf(args.get("subagent_type")),
                     args.get("isolation") == null ? "default" : String.valueOf(args.get("isolation")),
-                    background);
+                    background,
+                    args.get("model") == null ? null : String.valueOf(args.get("model")));
             if (d.error() != null) {
                 return ToolResult.fail(d.error());
             }

@@ -220,16 +220,30 @@ public class BuiltinCommands {
 
     private Command.Result model(AgentSession s, String args, boolean confirmed) {
         if (args == null || args.isBlank()) {
-            return Command.Result.ok("当前模型：" + s.modelName + "\n可选：\n"
-                    + Json.write(models.describe()), Map.of("models", models.describe()));
+            String cur = s.modelName
+                    + (s.lastModelUsed != null && !s.lastModelUsed.equals(s.modelName)
+                    ? "（本轮实际 " + s.lastModelUsed + "）" : "");
+            return Command.Result.ok("当前模型：" + cur + "\n可选：\n也可 /model auto：只读/计划与 explore/plan 子代理走最便宜可用模型，其余走 "
+                    + models.strongDefault() + "\n" + Json.write(models.describe()),
+                    Map.of("models", models.describe()));
         }
         String name = args.trim();
+        if (ModelCatalog.AUTO.equals(name)) {
+            s.modelName = name;
+            s.lastModelUsed = null;
+            return Command.Result.ok("已切换为 auto 路由：只读/计划与 explore/plan 子代理用最便宜可用模型（当前 "
+                    + (models.cheapestConfigured() == null ? "无可用，回退" : models.cheapestConfigured())
+                    + "），其余用 " + models.strongDefault() + "。下一轮生效，当前轮流式不中断。",
+                    Map.of("model", name));
+        }
         ChatModel target = models.get(name);
         ToolContext ctx = sessions.context(s);
         BudgetBreakdown b = context.budget(s, SystemPrompts.main(s, ctx, "", ""), registry.schemas(ctx), "", "");
         double newRatio = target.contextWindow() <= 0 ? 0 : (double) b.total() / target.contextWindow();
         if (newRatio >= 0.85) {
-            ContextManager.CompressResult r = context.compressNow(s, ctx, models.get(s.modelName),
+            String cur = ModelCatalog.AUTO.equals(s.modelName) || s.modelName == null
+                    ? models.strongDefault() : s.modelName;
+            ContextManager.CompressResult r = context.compressNow(s, ctx, models.get(cur),
                     SystemPrompts.main(s, ctx, "", ""), registry.schemas(ctx), "", "", null);
             double after = target.contextWindow() <= 0 ? 0 : (double) r.after() / target.contextWindow();
             if (after >= 0.85) {
@@ -380,6 +394,14 @@ public class BuiltinCommands {
         return Command.Result.ok(sb.toString(), r);
     }
 
+    /** 查单价用具体模型：auto 尚未跑过时按默认强模型口径（与下一轮实际解析一致）。 */
+    private String lookupModel(AgentSession s) {
+        if (s.lastModelUsed != null) {
+            return s.lastModelUsed;
+        }
+        return ModelCatalog.AUTO.equals(s.modelName) ? models.strongDefault() : s.modelName;
+    }
+
     @SuppressWarnings("unchecked")
     private Command.Result costCmd(AgentSession s, String args, boolean confirmed) {
         ToolContext ctx = sessions.context(s);
@@ -405,7 +427,7 @@ public class BuiltinCommands {
                 }
             }
         }
-        PricingTable.Lookup l = pricing.lookup(s.modelName);
+        PricingTable.Lookup l = pricing.lookup(lookupModel(s));
         Map<String, Object> breakdown = new LinkedHashMap<>();
         breakdown.put("turn_calls", turnCost);
         breakdown.put("compaction_calls_cost", compactionCost);
@@ -415,14 +437,14 @@ public class BuiltinCommands {
         breakdown.put("display_cost_total", m.get("display_cost_total"));
         breakdown.put("display_converted", m.get("display_converted"));
         m.put("cost_breakdown", breakdown);
-        m.put("cost_basis", pricing.describe(s.modelName));
+        m.put("cost_basis", pricing.describe(lookupModel(s)));
         m.put("subagent_tokens", s.extra.getOrDefault("subagent_tokens", "无子会话"));
         Map<String, Object> gate = new LinkedHashMap<>();
         gate.put("soft", s.softCost);
         gate.put("hard", s.hardCost);
         gate.put("effective", l.price() != null && s.hardCost > 0);
         gate.put("reason", l.price() == null ? "无单价，金额闸未生效" : s.hardCost <= 0 ? "未配置硬闸阈值" : "生效");
-        gate.put("headroom", s.hardCost > 0 ? s.hardCost - s.totalCost() : null);
+        gate.put("headroom", s.hardCost > 0 ? s.hardCost - cost.gateAmount(s) : null);
         m.put("cost_gate", gate);
         m.put("active_time", guard.timeReport(s));
         m.put("elapsed_time_ms", s.elapsedMillis());

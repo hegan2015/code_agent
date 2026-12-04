@@ -56,6 +56,10 @@ public class SessionApprovalHost implements ApprovalHost {
         session.extra.put("last_approval_id", req.requestId);
         owner.extra.put("last_approval_id", req.requestId);
 
+        /* 命令触发的审批（如 /mode 升权）不在 AgentLoop 轮次内，批准后不能一律置 RUNNING，
+         * 否则会话永远显示运行中。记下原状态，结束后还原。 */
+        SessionState before = session.state;
+
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("request_id", req.requestId);
         payload.put("session_id", owner.id);
@@ -83,8 +87,7 @@ public class SessionApprovalHost implements ApprovalHost {
         try {
             long wait = Math.max(1, req.expiresAt - System.currentTimeMillis());
             boolean allowed = req.future.get(wait, TimeUnit.MILLISECONDS);
-            session.enterRunning();
-            bus.emit(session.id, "phase", Map.of("state", SessionState.RUNNING.name()));
+            restore(session, before);
             return new Outcome(allowed ? "allow" : "deny",
                     req.by == null ? "user" : req.by,
                     req.scope == null ? "once" : req.scope,
@@ -93,13 +96,22 @@ public class SessionApprovalHost implements ApprovalHost {
             req.status = "timeout";
             req.decision = "deny";
             req.by = "timeout";
-            session.enterRunning();
-            bus.emit(session.id, "phase", Map.of("state", SessionState.RUNNING.name()));
+            restore(session, before);
             return new Outcome("deny", "timeout", "once", "审批超时（" + timeoutMs + "ms）转拒绝");
         } catch (Exception e) {
             req.status = "error";
-            session.enterRunning();
+            restore(session, before);
             return new Outcome("deny", "headless", "once", "审批通道异常，按拒绝处理：" + e.getMessage());
         }
+    }
+
+    /** 回到审批前状态：轮次内审批继续 RUNNING；命令审批回到 IDLE（或原状态）。 */
+    private void restore(AgentSession session, SessionState before) {
+        if (before == SessionState.RUNNING) {
+            session.enterRunning();
+        } else {
+            session.leaveRunning(before);
+        }
+        bus.emit(session.id, "phase", Map.of("state", session.state.name()));
     }
 }

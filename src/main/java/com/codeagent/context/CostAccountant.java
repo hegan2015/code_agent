@@ -91,13 +91,29 @@ public class CostAccountant {
         }
     }
 
+    /** 金额闸比较口径：能折算为 CNY 时用折算值，避免历史 USD 金额与 CNY 阈值直接比较。 */
+    public double gateAmount(AgentSession s) {
+        Map<String, Object> m = summary(s);
+        Object cur = m.get("display_currency");
+        Object total = m.get("display_cost_total");
+        if ("CNY".equals(cur) && total instanceof Number n) {
+            return n.doubleValue();
+        }
+        return s.totalCost();
+    }
+
     /** 缓存命中率 = cache_hit_tokens / prompt_tokens，保留四位小数；prompt 为 0 时记 0。 */
     private static double cacheHitRate(long hitTokens, long promptTokens) {
         return promptTokens <= 0 ? 0d : Math.round(hitTokens * 10000d / promptTokens) / 10000d;
     }
 
     public Map<String, Object> summary(AgentSession s) {
-        PricingTable.Lookup l = pricing.lookup(s.modelName);
+        String lookupModel = s.lastModelUsed != null ? s.lastModelUsed : s.modelName;
+        /* auto 是虚拟模型：首轮前没有具体模型可查价，不能据此报「无单价」吓人。 */
+        boolean autoPending = com.codeagent.llm.ModelCatalog.AUTO.equals(lookupModel);
+        PricingTable.Lookup l = autoPending
+                ? new PricingTable.Lookup(null, null, null, false)
+                : pricing.lookup(lookupModel);
         /* 历史金额按入账时的币种标注；旧轨迹没记币种的按单价表 legacy 口径，绝不按现值重标。 */
         String currency = s.costCurrency;
         if (currency == null && s.totalCost() > 0) {
@@ -108,6 +124,9 @@ public class CostAccountant {
         }
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("model", s.modelName);
+        if (s.lastModelUsed != null && !s.lastModelUsed.equals(s.modelName)) {
+            m.put("effective_model", s.lastModelUsed);
+        }
         m.put("prompt_tokens", s.promptTokens);
         m.put("completion_tokens", s.completionTokens);
         m.put("cache_hit_tokens", s.cacheHitTokens);
@@ -148,8 +167,10 @@ public class CostAccountant {
         m.put("display_cost_total", displayCurrency == null ? null : displayTotal);
         m.put("display_converted", converted);
         m.put("display_basis", displayBasis);
-        m.put("priced", l.price() != null);
-        m.put("cost_gate_effective", l.price() != null);
+        boolean priced = l.price() != null
+                || (autoPending && displayCurrency != null && s.totalCost() > 0);
+        m.put("priced", priced);
+        m.put("cost_gate_effective", priced);
         m.put("warning", l.warning());
         m.put("soft_gate", s.softCost);
         m.put("hard_gate", s.hardCost);

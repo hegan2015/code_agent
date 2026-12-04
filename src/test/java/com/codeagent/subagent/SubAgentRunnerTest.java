@@ -49,7 +49,7 @@ class SubAgentRunnerTest {
             return new AgentLoop.Turn(StopReason.completed, "child result", 1);
         });
 
-        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "explore", "default", false);
+        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "explore", "default", false, null);
 
         assertNull(dispatch.error());
         assertFalse(f.sessions.all().stream().anyMatch(s -> dispatch.taskId().equals(s.id)));
@@ -68,7 +68,7 @@ class SubAgentRunnerTest {
             return new AgentLoop.Turn(StopReason.completed, "done", 2);
         });
 
-        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "explore", "default", false);
+        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "explore", "default", false, null);
 
         Map<String, Object> progress = f.events.stream()
                 .filter(e -> "subagent_progress".equals(e.event()))
@@ -86,7 +86,7 @@ class SubAgentRunnerTest {
         Fixture f = new Fixture();
         when(f.loop.run(any(), anyString())).thenThrow(new IllegalStateException("boom"));
 
-        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "general-purpose", "default", false);
+        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "general-purpose", "default", false, null);
 
         assertNull(dispatch.error());
         assertNotNull(f.runner.summary(dispatch.taskId()));
@@ -113,7 +113,7 @@ class SubAgentRunnerTest {
             return new AgentLoop.Turn(StopReason.completed, "late result", 1);
         });
 
-        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "explore", "default", true);
+        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "explore", "default", true, null);
         assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
         AgentSession.SubAgentTask task = f.parent.subagentTasks.get(dispatch.taskId());
         assertTrue(f.sessions.cancel(f.parent.id));

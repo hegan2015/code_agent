@@ -11,6 +11,7 @@ import com.codeagent.hook.HookEvent;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.llm.ChatModel;
 import com.codeagent.llm.ChatResponse;
+import com.codeagent.llm.ModelCatalog;
 import com.codeagent.llm.ModelException;
 import com.codeagent.llm.ToolCall;
 import com.codeagent.memory.MemoryService;
@@ -91,6 +92,9 @@ public class AgentLoop {
         m.put("waiting_workspace_lock", s.waitingWorkspaceLock);
         m.put("mode", s.mode.name());
         m.put("model", s.modelName);
+        if (s.lastModelUsed != null && !s.lastModelUsed.equals(s.modelName)) {
+            m.put("effective_model", s.lastModelUsed);
+        }
         m.put("workspace", s.workspace.toString());
         if (s.worktreePath != null) {
             m.put("root", s.worktreePath.toString());
@@ -192,7 +196,7 @@ public class AgentLoop {
                     reason = StopReason.max_rounds;
                 }
 
-                ChatModel model = models.get(s.modelName);
+                ChatModel model = models.get(resolveModel(s));
                 String skillMeta = skillMeta(s);
                 String mem = memory.inject(s);
                 String system = SystemPrompts.main(s, ctx, skillMeta, mem);
@@ -462,14 +466,20 @@ public class AgentLoop {
         }
         double hard = s.hardCost > 0 ? s.hardCost : props.getSessionHardCost();
         double soft = s.softCost > 0 ? s.softCost : props.getSessionSoftCost();
-        if (soft > 0 && s.totalCost() >= soft && !s.softCostWarned) {
+        double spent = cost.gateAmount(s);
+        /* 能折算为 CNY 时口径即阈值口径；否则回退原始金额并如实标注币种，不硬贴「CNY」。 */
+        Map<String, Object> cm = cost.summary(s);
+        String spentLabel = "CNY".equals(cm.get("display_currency"))
+                ? "≈" + spent + " CNY"
+                : spent + (cm.get("currency") == null ? "" : " " + cm.get("currency"));
+        if (soft > 0 && spent >= soft && !s.softCostWarned) {
             s.softCostWarned = true;
             error(out, ErrorCode.E_COST_BUDGET_EXCEEDED,
-                    "已花 " + s.totalCost() + " 触软闸 " + soft + "，任务继续；触硬闸 " + hard + " 将强制收敛");
+                    "已花 " + spentLabel + " 触软闸 " + soft + "，任务继续；触硬闸 " + hard + " 将强制收敛");
         }
-        if (hard > 0 && s.totalCost() >= hard && !s.toolsWithdrawn) {
+        if (hard > 0 && spent >= hard && !s.toolsWithdrawn) {
             error(out, ErrorCode.E_COST_BUDGET_EXCEEDED,
-                    "累计金额 " + s.totalCost() + " 触硬闸 " + hard + "，已摘工具强制收敛。可调闸或新开会话。");
+                    "累计金额 " + spentLabel + " 触硬闸 " + hard + "，已摘工具强制收敛。可调闸或新开会话。");
             s.toolsWithdrawn = true;
             s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
             return StopReason.cost_exceeded;
@@ -527,6 +537,27 @@ public class AgentLoop {
             return false;
         }
         return cr.summary() != null || cr.after() < cr.before();
+    }
+
+    /** auto：只读/计划模式与 explore/plan 子代理走最便宜可用模型，其余走默认强模型。 */
+    private String resolveModel(AgentSession s) {
+        String name = s.modelName;
+        if (ModelCatalog.AUTO.equals(name)) {
+            boolean cheap = s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
+                    || s.mode == com.codeagent.permission.PermissionMode.PLAN
+                    || "explore".equals(s.subagentType) || "plan".equals(s.subagentType);
+            if (cheap) {
+                String c = models.cheapestConfigured();
+                if (c != null) {
+                    name = c;
+                }
+            }
+            if (ModelCatalog.AUTO.equals(name)) {
+                name = models.strongDefault();
+            }
+        }
+        s.lastModelUsed = name;
+        return name;
     }
 
     private String pct(int tokens, ChatModel model) {

@@ -18,6 +18,9 @@ import java.util.Map;
 @Component
 public class ModelCatalog {
 
+    /** 虚拟模型名：按轮解析为便宜或强模型，不落 settings。 */
+    public static final String AUTO = "auto";
+
     private final AppProps props;
     private final SettingsStore settings;
     private final com.codeagent.context.PricingTable pricing;
@@ -36,6 +39,9 @@ public class ModelCatalog {
     public ChatModel get(String name) {
         if (name == null || name.isBlank() || "local-stub".equals(name)) {
             return stub;
+        }
+        if (AUTO.equals(name)) {
+            throw new IllegalArgumentException("auto 是虚拟模型，需按轮解析（当前模式/子代理类型），不能直接取实例");
         }
         Map<String, Object> def = definition(name);
         if (def == null) {
@@ -77,6 +83,27 @@ public class ModelCatalog {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /** auto 路由的强模型：配置的默认模型；空则退回本地桩。 */
+    public String strongDefault() {
+        String m = props.getModel();
+        return m == null || m.isBlank() ? "local-stub" : m;
+    }
+
+    /** 最便宜且已配 Key 的远程模型（按设置面板同口径排序）；没有可用项返回 null。 */
+    public String cheapestConfigured() {
+        for (Map<String, Object> m : describe()) {
+            if (Boolean.TRUE.equals(m.get("key_configured")) && m.get("input_price") != null) {
+                return String.valueOf(m.get("name"));
+            }
+        }
+        return null;
+    }
+
+    /** 合法模型名（含 auto 虚拟模型）。 */
+    public boolean known(String name) {
+        return AUTO.equals(name) || names().contains(name);
     }
 
     public List<String> names() {

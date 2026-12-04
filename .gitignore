@@ -11,9 +11,9 @@ logs/
 target/
 *.log
 
-# 会话轨迹与记忆（用户数据，不入仓库）
+# 会话轨迹与记忆（用户数据，不入仓库；实际在 ~/.codeagent，工作区内的已由 workspace/ 覆盖）
 sessions/
-memory/
+.codeagent/memory/
 
 # 系统与编辑器
 .DS_Store

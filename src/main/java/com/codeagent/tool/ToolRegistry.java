@@ -27,6 +27,9 @@ public class ToolRegistry {
     private static final Set<String> META_TOOLS = Set.of(
             "LoadSkill", "ReadSkillResource", "ReloadSkills", "SearchSkills", "ApprovalQuery");
 
+    /** 只读/计划模式下不出现在 schema 里的写工具：省 token，且这些模式本就无法落盘。 */
+    private static final Set<String> WRITE_TOOLS = Set.of("WriteFile", "EditFile");
+
     private final org.springframework.beans.factory.ObjectProvider<ToolProvider> providerSource;
     private volatile List<ToolProvider> cached;
 
@@ -83,6 +86,10 @@ public class ToolRegistry {
             }
         }
         if (s != null) {
+            if (s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
+                    || s.mode == com.codeagent.permission.PermissionMode.PLAN) {
+                out.keySet().removeAll(WRITE_TOOLS);
+            }
             Set<String> narrow = narrowing(s);
             if (narrow != null) {
                 out.keySet().removeIf(n -> !narrow.contains(n) && !META_TOOLS.contains(n));

@@ -3226,6 +3226,11 @@ async function toggleModelMenu() {
     const r = await api('/models');
     S.models = r.models || [];
   } catch (e) { S.models = []; }
+  const autoItem = el('button', 'pick-item' + (S.pendingModel === 'auto' ? ' active' : ''));
+  autoItem.appendChild(el('span', 'pick-name', 'auto'));
+  autoItem.appendChild(el('span', 'pick-tag', '自动路由 · 只读/规划走最便宜'));
+  autoItem.onclick = () => { closeMenus(); runCommand('/model auto'); };
+  m.appendChild(autoItem);
   if (!S.models.length) m.appendChild(el('div', 'pick-empty', '尚未配置模型 · 请在 ⚙ 设置中添加'));
   S.models.forEach((mo) => {
     const it = el('button', 'pick-item' + (mo.name === S.pendingModel ? ' active' : ''));
