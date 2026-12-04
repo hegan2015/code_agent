@@ -172,7 +172,6 @@ public class CostAccountant {
         m.put("priced", priced);
         m.put("cost_gate_effective", priced);
         m.put("warning", l.warning());
-        m.put("soft_gate", s.softCost);
         m.put("hard_gate", s.hardCost);
         return m;
     }

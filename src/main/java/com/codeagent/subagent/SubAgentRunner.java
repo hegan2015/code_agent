@@ -148,7 +148,6 @@ public class SubAgentRunner {
         child.denyRules.addAll(parent.denyRules);
         child.askRules.addAll(parent.askRules);
         child.additionalDirectories.addAll(parent.additionalDirectories);
-        child.softCost = parent.softCost;
         child.hardCost = parent.hardCost;
         child.extra.put("max_rounds", 30);
         child.extra.put("readonly_memory", true);

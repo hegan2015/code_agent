@@ -374,7 +374,6 @@ public class ApiController {
         m.put("max_rounds", maxRounds instanceof Number n ? n.intValue() : props.getMaxRounds());
         m.put("max_rounds_default", props.getMaxRounds());
         m.put("max_rounds_overridden", maxRounds != null);
-        m.put("soft_cost", s.softCost);
         m.put("hard_cost", s.hardCost);
         m.put("allow_rules", new ArrayList<>(s.allowRules));
         m.put("ask_rules", new ArrayList<>(s.askRules));
@@ -409,9 +408,6 @@ public class ApiController {
                 }
                 s.extra.put("max_rounds", rounds);
             }
-        }
-        if (body.containsKey("soft_cost")) {
-            s.softCost = Double.parseDouble(String.valueOf(body.get("soft_cost")));
         }
         if (body.containsKey("hard_cost")) {
             s.hardCost = Double.parseDouble(String.valueOf(body.get("hard_cost")));

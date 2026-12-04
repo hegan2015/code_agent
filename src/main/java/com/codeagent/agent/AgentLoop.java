@@ -465,17 +465,21 @@ public class AgentLoop {
             return StopReason.cancelled;
         }
         double hard = s.hardCost > 0 ? s.hardCost : props.getSessionHardCost();
-        double soft = s.softCost > 0 ? s.softCost : props.getSessionSoftCost();
         double spent = cost.gateAmount(s);
         /* 能折算为 CNY 时口径即阈值口径；否则回退原始金额并如实标注币种，不硬贴「CNY」。 */
         Map<String, Object> cm = cost.summary(s);
         String spentLabel = "CNY".equals(cm.get("display_currency"))
                 ? "≈" + spent + " CNY"
                 : spent + (cm.get("currency") == null ? "" : " " + cm.get("currency"));
-        if (soft > 0 && spent >= soft && !s.softCostWarned) {
-            s.softCostWarned = true;
-            error(out, ErrorCode.E_COST_BUDGET_EXCEEDED,
-                    "已花 " + spentLabel + " 触软闸 " + soft + "，任务继续；触硬闸 " + hard + " 将强制收敛");
+        /* 金额不硬停：每跨过一个整元节点提醒一次，任务继续。 */
+        int yuan = remindYuan(spent, s.costRemindedYuan);
+        if (yuan > 0) {
+            s.costRemindedYuan = yuan;
+            Map<String, Object> notice = new LinkedHashMap<>();
+            notice.put("spent", spent);
+            notice.put("yuan", yuan);
+            notice.put("message", "累计已花 " + spentLabel + " · 整元提醒（不中断任务）");
+            out.onEvent("cost_notice", notice);
         }
         if (hard > 0 && spent >= hard && !s.toolsWithdrawn) {
             error(out, ErrorCode.E_COST_BUDGET_EXCEEDED,
@@ -563,6 +567,12 @@ public class AgentLoop {
     private String pct(int tokens, ChatModel model) {
         int w = model.contextWindow();
         return w <= 0 ? "未知" : String.format("%.1f%%", tokens * 100.0 / w);
+    }
+
+    /** 整元提醒节点：跨过新的整数元返回该整数，否则 -1。 */
+    static int remindYuan(double spent, int lastReminded) {
+        int yuan = (int) Math.floor(spent);
+        return yuan >= 1 && yuan > lastReminded ? yuan : -1;
     }
 
     private void error(AgentEventListener out, ErrorCode code, String message) {

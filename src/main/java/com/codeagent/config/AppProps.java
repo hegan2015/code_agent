@@ -27,7 +27,6 @@ public class AppProps {
     private int maxWorktrees = 5;
     private int maxSubagents = 5;
     private int maxSubagentDepth = 2;
-    private double sessionSoftCost = -1;
     private double sessionHardCost = -1;
     private boolean headless = false;
     private String defaultMode = "ASK";
@@ -207,14 +206,6 @@ public class AppProps {
 
     public void setMaxSubagentDepth(int v) {
         this.maxSubagentDepth = v;
-    }
-
-    public double getSessionSoftCost() {
-        return sessionSoftCost;
-    }
-
-    public void setSessionSoftCost(double v) {
-        this.sessionSoftCost = v;
     }
 
     public double getSessionHardCost() {

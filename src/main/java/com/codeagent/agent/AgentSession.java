@@ -100,11 +100,11 @@ public class AgentSession {
     public volatile String memberName;
     public final List<String> owns = Collections.synchronizedList(new ArrayList<>());
 
-    public volatile double softCost = -1;
     public volatile double hardCost = -1;
     public volatile long activeSoftMs = -1;
     public volatile long activeHardMs = -1;
-    public volatile boolean softCostWarned = false;
+    /** 最近一次整元提醒的整数金额（元），避免同一整数重复提醒。 */
+    public volatile int costRemindedYuan = 0;
     public volatile boolean softTimeWarned = false;
 
     public final Map<String, Object> extra = new ConcurrentHashMap<>();

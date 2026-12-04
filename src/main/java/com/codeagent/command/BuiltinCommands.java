@@ -440,10 +440,10 @@ public class BuiltinCommands {
         m.put("cost_basis", pricing.describe(lookupModel(s)));
         m.put("subagent_tokens", s.extra.getOrDefault("subagent_tokens", "无子会话"));
         Map<String, Object> gate = new LinkedHashMap<>();
-        gate.put("soft", s.softCost);
         gate.put("hard", s.hardCost);
+        gate.put("remind_yuan", s.costRemindedYuan);
         gate.put("effective", l.price() != null && s.hardCost > 0);
-        gate.put("reason", l.price() == null ? "无单价，金额闸未生效" : s.hardCost <= 0 ? "未配置硬闸阈值" : "生效");
+        gate.put("reason", l.price() == null ? "无单价，金额闸未生效" : s.hardCost <= 0 ? "未配置硬闸阈值（默认关闭，仅整元提醒）" : "生效");
         gate.put("headroom", s.hardCost > 0 ? s.hardCost - cost.gateAmount(s) : null);
         m.put("cost_gate", gate);
         m.put("active_time", guard.timeReport(s));

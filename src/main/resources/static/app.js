@@ -1861,6 +1861,7 @@ function handle(name, p) {
       refresh();
       break;
     }
+    case 'cost_notice': compactLine('warn', '¥', String(p.message || '')); break;
     case 'error': {
       clearCompacting();
       const loopWarning = p.code === 'E_LOOP_WARN' || p.code === 'E_LOOP_MAX_ROUNDS';
@@ -3711,22 +3712,21 @@ async function toggleGear() {
   const roundsActions = el('div', 'gear-row');
   roundsActions.append(saveRounds, resetRounds);
   secRounds.appendChild(roundsActions);
-  secRounds.appendChild(el('div', 'gear-mini', '默认 ' + cfg.max_rounds_default + ' 轮；达到 70% 提前预警，连续失败熔断与金额/时间硬闸不受影响。'));
+  secRounds.appendChild(el('div', 'gear-mini', '默认 ' + cfg.max_rounds_default + ' 轮；达到 70% 提前预警，连续失败熔断与金额提醒/时间硬闸不受影响。'));
   g.appendChild(secRounds);
 
-  // 预算闸
+  // 金额：整元提醒 + 可选硬闸
   const sec2 = el('div', 'gear-sec');
-  sec2.appendChild(el('div', 'gear-label', '金额闸（-1 = 无限制）'));
-  const soft = el('input', 'gear-input'); soft.type = 'number'; soft.step = '0.0001'; soft.value = cfg.soft_cost;
+  sec2.appendChild(el('div', 'gear-label', '金额（每满 ¥1 自动提醒，不中断；硬闸 0 = 关闭）'));
   const hard = el('input', 'gear-input'); hard.type = 'number'; hard.step = '0.0001'; hard.value = cfg.hard_cost;
   const row2 = el('div', 'gear-row');
-  row2.append(el('span', 'gear-mini', '软'), soft, el('span', 'gear-mini', '硬'), hard);
+  row2.append(el('span', 'gear-mini', '硬闸'), hard);
   sec2.appendChild(row2);
-  const saveCost = el('button', 'ghost mini', '保存金额闸');
+  const saveCost = el('button', 'ghost mini', '保存硬闸');
   saveCost.onclick = async () => {
     try {
-      await api('/sessions/' + S.id + '/settings', { method: 'POST', body: JSON.stringify({ soft_cost: Number(soft.value), hard_cost: Number(hard.value) }) });
-      row('system', '设置', '金额闸已更新'); refresh();
+      await api('/sessions/' + S.id + '/settings', { method: 'POST', body: JSON.stringify({ hard_cost: Number(hard.value) }) });
+      row('system', '设置', '金额硬闸已更新（0 = 关闭）'); refresh();
     } catch (e) { row('error', '设置失败', e.message); }
   };
   sec2.appendChild(saveCost);

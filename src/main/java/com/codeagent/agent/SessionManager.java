@@ -83,7 +83,6 @@ public class SessionManager {
         AgentSession s = new AgentSession(id, ws, model == null || model.isBlank() ? props.getModel() : model);
         s.mode = mode == null || mode.isBlank() ? PermissionMode.parse(props.getDefaultMode())
                 : PermissionMode.parse(mode);
-        s.softCost = props.getSessionSoftCost();
         s.hardCost = props.getSessionHardCost();
         s.activeSoftMs = props.getActiveSoftMs();
         s.activeHardMs = props.getActiveHardMs();
@@ -547,7 +546,6 @@ public class SessionManager {
         }
         AgentSession s = new AgentSession(id, ws, r.model() == null || r.model().isBlank() ? props.getModel() : r.model());
         s.mode = PermissionMode.parse(r.mode());
-        s.softCost = props.getSessionSoftCost();
         s.hardCost = props.getSessionHardCost();
         s.activeSoftMs = props.getActiveSoftMs();
         s.activeHardMs = props.getActiveHardMs();

@@ -35,8 +35,8 @@ codeagent:
   max-worktrees: 5
   max-subagents: 5
   max-subagent-depth: 2
-  session-soft-cost: 2
-  session-hard-cost: 10
+  # 金额不硬停；每跨一个整元只做提醒。hard-cost > 0 时才会摘工具强制收敛（0=关闭）
+  session-hard-cost: 0
   headless: false
   # 新建会话缺省权限模式：ASK=兜底询问 / AUTO=免兜底询问（deny 与高危仍生效）
   default-mode: ${CODEAGENT_DEFAULT_MODE:ASK}
