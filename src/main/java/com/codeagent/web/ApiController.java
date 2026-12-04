@@ -66,12 +66,14 @@ public class ApiController {
     private final com.codeagent.checkpoint.CheckpointService checkpoints;
     private final com.codeagent.git.GitService git;
     private final com.codeagent.subagent.WorktreeManager worktrees;
+    private final com.codeagent.context.CostAccountant accountant;
 
     public ApiController(SessionManager sessions, AgentLoop loop, SseHub hub, SessionEventBus bus,
                          CommandRegistry commands, SessionStore store, SkillsLoader skills, McpManager mcp,
                          ModelCatalog models, TeamRunner teams, AppProps props, FileIndex fileIndex,
                          SettingsStore settings, com.codeagent.checkpoint.CheckpointService checkpoints,
-                         com.codeagent.git.GitService git, com.codeagent.subagent.WorktreeManager worktrees) {
+                         com.codeagent.git.GitService git, com.codeagent.subagent.WorktreeManager worktrees,
+                         com.codeagent.context.CostAccountant accountant) {
         this.sessions = sessions;
         this.loop = loop;
         this.hub = hub;
@@ -88,6 +90,7 @@ public class ApiController {
         this.checkpoints = checkpoints;
         this.git = git;
         this.worktrees = worktrees;
+        this.accountant = accountant;
     }
 
     @PostMapping("/sessions")
@@ -125,6 +128,11 @@ public class ApiController {
             }
             m.put("rounds", s.rounds.get());
             m.put("cost", s.totalCost());
+            Map<String, Object> costView = accountant.summary(s);
+            m.put("cost_currency", costView.get("display_currency") != null
+                    ? costView.get("display_currency") : costView.get("currency"));
+            m.put("cost_display", costView.get("display_cost_total"));
+            m.put("cost_converted", costView.get("display_converted"));
             m.put("depth", s.depth);
             m.put("team_id", s.teamId);
             m.put("pending_approvals", s.approvals.values().stream()

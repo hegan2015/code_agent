@@ -1317,12 +1317,21 @@ function paintSnapshot(s) {
   if (s.model) { $('modelLabel').textContent = modelDisplay(s.model); S.pendingModel = s.model; }
   if (s.mode) { $('modeLabel').textContent = s.mode; S.pendingMode = s.mode; }
   if (s.cost) {
-    const cur = s.cost.currency || 'CNY';
-    const sym = cur === 'USD' ? '$' : '¥';
-    $('costText').textContent = sym + Number(s.cost.cost_total || 0).toFixed(4)
-      + (s.cost.priced === false ? '（未定价）' : '')
-      + (s.cost.cost_children ? '（含子 ' + Number(s.cost.cost_children).toFixed(4) + '）' : '');
-    $('costText').title = s.cost.usage_basis + (s.cost.warning ? ' · ' + s.cost.warning : '');
+    const cur = s.cost.display_currency || s.cost.currency || 'CNY';
+    const converted = s.cost.display_converted === true;
+    const total = s.cost.display_cost_total != null ? s.cost.display_cost_total : s.cost.cost_total;
+    if (cur === 'MIXED' || total == null) {
+      $('costText').textContent = '混合币种';
+    } else {
+      const sym = cur === 'USD' ? '$' : '¥';
+      $('costText').textContent = (converted ? '≈' : '') + sym + Number(total || 0).toFixed(4)
+        + (s.cost.priced === false ? '（未定价）' : '')
+        + (!converted && s.cost.cost_children
+          ? '（含子 ' + Number(s.cost.cost_children).toFixed(4) + '）' : '');
+    }
+    $('costText').title = s.cost.usage_basis
+      + (s.cost.display_basis ? ' · ' + s.cost.display_basis : '')
+      + (s.cost.warning ? ' · ' + s.cost.warning : '');
     const hit = s.cost.cache_hit_rate;
     $('cacheText').textContent = hit == null ? '' : '缓存 ' + (Number(hit) * 100).toFixed(1) + '%';
   }
@@ -1828,7 +1837,7 @@ function handle(name, p) {
       ev.body.appendChild(eventMetrics([
         ['本轮轮次', fmtEventNumber(p.turn_rounds)],
         ['Token', '+' + fmtEventNumber(p.prompt_tokens) + ' / ' + fmtEventNumber(p.completion_tokens)],
-        ['累计金额', Number(p.cost_total || 0).toFixed(4)],
+        ['累计金额', Number(p.cost_total || 0).toFixed(4) + (p.currency ? ' ' + p.currency : '')],
         ['活跃', Math.round((p.active_ms || 0) / 1000) + 's']
       ]));
       const changed = collectTurnChanges();
@@ -2612,7 +2621,12 @@ async function refreshMonitor() {
     head.appendChild(el('span', 'mon-title', s.title || s.session_id));
     head.appendChild(el('span', 'sess-state' + (running ? ' running' : ' live'), s.state));
     r.appendChild(head);
-    const bits = ['轮 ' + (s.rounds || 0), '¥' + Number(s.cost || 0).toFixed(4)];
+    const rowCur = s.cost_currency || 'CNY';
+    const rowCost = s.cost_display != null ? s.cost_display : s.cost;
+    const rowMoney = rowCur === 'MIXED' || rowCost == null
+      ? '混合币种'
+      : (s.cost_converted ? '≈' : '') + (rowCur === 'USD' ? '$' : '¥') + Number(rowCost || 0).toFixed(4);
+    const bits = ['轮 ' + (s.rounds || 0), rowMoney];
     if (s.team_id) bits.push('团队 ' + s.team_id);
     if (s.pending_approvals > 0) bits.push('待审批 ' + s.pending_approvals);
     const sub = el('div', 'mon-sub', bits.join(' · '));
@@ -3305,8 +3319,12 @@ async function modelSection(g) {
     if (!S.models.length) listBox.appendChild(el('div', 'gear-mini', '尚未配置模型'));
     S.models.forEach((mo) => {
       const r = el('div', 'gear-row model-row');
+      const sym = mo.price_currency === 'USD' ? '$' : '¥';
+      const priceBit = mo.input_price != null
+        ? ' · ' + sym + mo.input_price + ' / ' + sym + mo.output_price + '（每百万 token）'
+        : ' · 未定价';
       const info = el('span', 'model-info', mo.name + ' · ' + (mo.context_window || '?')
-        + (mo.vision ? ' · 视觉' : '') + (mo.key_configured === false ? ' · 未配Key' : ''));
+        + (mo.vision ? ' · 视觉' : '') + priceBit + (mo.key_configured === false ? ' · 未配Key' : ''));
       info.title = mo.base_url || '';
       r.appendChild(info);
       const ed = el('button', 'ghost mini', '编辑');

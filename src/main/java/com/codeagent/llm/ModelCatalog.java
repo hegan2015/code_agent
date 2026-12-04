@@ -20,11 +20,13 @@ public class ModelCatalog {
 
     private final AppProps props;
     private final SettingsStore settings;
+    private final com.codeagent.context.PricingTable pricing;
     private final StubChatModel stub = new StubChatModel();
 
-    public ModelCatalog(AppProps props, SettingsStore settings) {
+    public ModelCatalog(AppProps props, SettingsStore settings, com.codeagent.context.PricingTable pricing) {
         this.props = props;
         this.settings = settings;
+        this.pricing = pricing;
     }
 
     public Path keyDir() {
@@ -98,9 +100,20 @@ public class ModelCatalog {
             m.put("vision", Boolean.TRUE.equals(def.get("vision")));
             m.put("cache_style", def.getOrDefault("cache_style", "auto"));
             m.put("measured_usage", true);
+            com.codeagent.context.PricingTable.Lookup l = pricing.lookup(n);
+            if (l.price() != null) {
+                m.put("input_price", l.price().input());
+                m.put("output_price", l.price().output());
+                m.put("price_currency", l.currency());
+            }
             m.put("key_configured", readKey(n, def) != null);
             out.add(m);
         }
+        /* 设置面板与模型选择器统一按便宜到贵：输入+输出单价之和；无单价的排最后，同价保持声明顺序。 */
+        out.sort(java.util.Comparator.comparingDouble(m -> {
+            com.codeagent.context.PricingTable.Lookup l = pricing.lookup(String.valueOf(m.get("name")));
+            return l.price() == null ? Double.MAX_VALUE : l.price().input() + l.price().output();
+        }));
         return out;
     }
 

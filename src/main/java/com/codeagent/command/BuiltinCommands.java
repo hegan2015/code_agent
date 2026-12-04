@@ -368,6 +368,7 @@ public class BuiltinCommands {
         sb.append("消息 ").append(r.get("messages")).append(" 条，累计输入 ").append(r.get("prompt_tokens"))
                 .append(" / 输出 ").append(r.get("completion_tokens"))
                 .append(" tokens，累计金额 ").append(r.get("cost_total"))
+                .append(r.get("cost_currency") == null ? "" : " " + r.get("cost_currency"))
                 .append("，活跃时长 ").append(r.get("active_ms")).append("ms（额度已重建，重启不能绕过闸门）\n");
         for (Object w : (List<?>) r.get("warnings")) {
             sb.append("[告警] ").append(w).append('\n');
@@ -409,7 +410,10 @@ public class BuiltinCommands {
         breakdown.put("turn_calls", turnCost);
         breakdown.put("compaction_calls_cost", compactionCost);
         breakdown.put("children_rolled_up", s.childCost);
-        breakdown.put("currency", l.currency());
+        breakdown.put("currency", m.get("currency"));
+        breakdown.put("display_currency", m.get("display_currency"));
+        breakdown.put("display_cost_total", m.get("display_cost_total"));
+        breakdown.put("display_converted", m.get("display_converted"));
         m.put("cost_breakdown", breakdown);
         m.put("cost_basis", pricing.describe(s.modelName));
         m.put("subagent_tokens", s.extra.getOrDefault("subagent_tokens", "无子会话"));
@@ -439,8 +443,24 @@ public class BuiltinCommands {
         }
         sb.append("当前估算占用 ").append(b.total()).append(" tokens（").append(m.get("window_percent"))
                 .append("，").append(b.basis()).append("）——估算与实测并列，不混为一谈\n");
-        sb.append("金额：").append(l.price() == null ? "未配置单价，无法折算（不是 0）"
-                : s.totalCost() + " " + l.currency() + "（含子会话归集 " + s.childCost + "）").append('\n');
+        String cur = (String) m.get("currency");
+        String displayCur = (String) m.get("display_currency");
+        Object displayTotal = m.get("display_cost_total");
+        if (Boolean.TRUE.equals(m.get("display_converted")) && displayTotal instanceof Number dn) {
+            sb.append("金额：≈").append(dn.doubleValue()).append(' ').append(displayCur)
+                    .append("（含子会话归集 ").append(s.childCost).append("；")
+                    .append(m.get("display_basis")).append("）");
+        } else if (displayTotal == null && "MIXED".equals(cur)) {
+            sb.append("金额：混合币种，无法折算为单一金额（")
+                    .append(m.get("display_basis")).append("；原始累加 ")
+                    .append(s.totalCost()).append("）");
+        } else if (l.price() != null || s.totalCost() > 0) {
+            sb.append("金额：").append(s.totalCost()).append(cur == null ? "" : " " + cur)
+                    .append("（含子会话归集 ").append(s.childCost).append("）");
+        } else {
+            sb.append("金额：未配置单价，无法折算（不是 0）");
+        }
+        sb.append('\n');
         sb.append("活跃时长 ").append(s.activeMillis()).append("ms ／ 自然经过 ").append(s.elapsedMillis())
                 .append("ms（活跃不含审批等待与空闲）\n");
         if (l.warning() != null) {

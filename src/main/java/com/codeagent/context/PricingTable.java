@@ -86,6 +86,35 @@ public class PricingTable {
         return new Lookup(new Price(in, hit == null ? in : hit, out, hit != null), currency, warning, stale);
     }
 
+    /** 旧轨迹未记录币种时的兜底口径；单价表未声明则返回 null（不猜）。 */
+    public String legacyCurrency() {
+        Path f = file();
+        if (!Files.exists(f)) {
+            return null;
+        }
+        try {
+            Map<String, Object> root = Json.readMap(Files.readString(f));
+            Object v = root.get("legacy_currency");
+            return v instanceof String s && !s.isBlank() ? s : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 历史 USD 金额的展示折算汇率；未声明返回 0（不做折算，不猜汇率）。 */
+    public double fxUsdCny() {
+        Path f = file();
+        if (!Files.exists(f)) {
+            return 0;
+        }
+        try {
+            Double v = num(Json.readMap(Files.readString(f)).get("fx_usd_cny"));
+            return v != null && v > 0 ? v : 0;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
     private Double num(Object o) {
         if (o instanceof Number n) {
             return n.doubleValue();

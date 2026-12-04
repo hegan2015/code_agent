@@ -4,9 +4,12 @@
     "unit 只支持 per_million_tokens；写别的量纲会被判非法并声明金额闸未生效。",
     "取不到单价时系统只报 token 并明确声明「无法折算金额、金额闸未生效」，绝不猜价。",
     "fetched_at 超过 30 天会标记过期；缺 source 会标记来源不可复核。",
+    "legacy_currency：旧轨迹未记币种时的标注兜底，仅标注不重算；fx_usd_cny：历史 USD 金额的展示折算汇率，只影响 display_* 字段，不回写轨迹、不参与金额闸；不需要可删掉。",
     "下面的数字是占位示例，不是任何厂商的真实报价，使用前请自行核对官方价目。"
   ],
   "currency": "CNY",
+  "legacy_currency": "USD",
+  "fx_usd_cny": 7.2,
   "unit": "per_million_tokens",
   "source": "https://example.com/pricing",
   "fetched_at": "2026-11-28",

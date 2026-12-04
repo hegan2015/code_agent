@@ -76,6 +76,11 @@ public class AgentSession {
     public volatile long compactionCalls = 0;
     public volatile double cost = 0;
     public volatile double childCost = 0;
+    /** 累计金额的计价币种；跨币种计费时记 MIXED。历史轨迹未记币种的按单价表 legacy 口径兜底。 */
+    public volatile String costCurrency = null;
+    /** 分币种自付金额，供 MIXED 会话折算展示；恢复历史会话时按轨迹币种回填。 */
+    public volatile double costUsd = 0;
+    public volatile double costCny = 0;
     public volatile boolean usageMeasured = false;
 
     public volatile long activeMs = 0;

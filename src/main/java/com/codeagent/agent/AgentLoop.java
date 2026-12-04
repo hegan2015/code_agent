@@ -354,6 +354,9 @@ public class AgentLoop {
             rp.put("cache_hit_tokens", s.cacheHitTokens - startHit);
             rp.put("cache_miss_tokens", s.cacheMissTokens - startMiss);
             rp.put("cost_total", s.totalCost());
+            if (s.costCurrency != null) {
+                rp.put("currency", s.costCurrency);
+            }
             rp.put("active_ms", s.activeMillis());
             rp.put("final_text", finalText);
             if (reason.status() == ResultStatus.partial) {

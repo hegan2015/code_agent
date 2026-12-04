@@ -355,7 +355,7 @@ public class SessionStore {
                            long cacheHit, long cacheMiss, double cost, long activeMs, int rounds,
                            List<String> loadedSkills, String mode, String model, String workspace,
                            String worktreePath, String worktreeBranch, String worktreeRepo, String worktreeBase,
-                           List<String> warnings, boolean incomplete) {
+                           List<String> warnings, boolean incomplete, String costCurrency) {
     }
 
     @SuppressWarnings("unchecked")
@@ -433,6 +433,7 @@ public class SessionStore {
         String worktreeRepo = null;
         String worktreeBase = null;
         List<String> skills = new ArrayList<>();
+        java.util.Set<String> costCurrencies = new java.util.LinkedHashSet<>();
         for (int i = 0; i < records.size(); i++) {
             Map<String, Object> r = records.get(i);
             String event = String.valueOf(r.get("event"));
@@ -453,6 +454,9 @@ public class SessionStore {
                     miss += longVal(r.get("cache_miss_tokens"));
                     if (r.get("cost_total") instanceof Number n) {
                         cost = n.doubleValue();
+                    }
+                    if (r.get("currency") instanceof String c && !c.isBlank()) {
+                        costCurrencies.add(c);
                     }
                     if (r.get("active_ms") instanceof Number n) {
                         active = n.longValue();
@@ -503,9 +507,16 @@ public class SessionStore {
         if (!skills.isEmpty()) {
             warnings.add("按轨迹重建技能注册：" + skills);
         }
+        String costCurrency = null;
+        if (costCurrencies.size() == 1) {
+            costCurrency = costCurrencies.iterator().next();
+        } else if (costCurrencies.size() > 1) {
+            costCurrency = "MIXED";
+            warnings.add("历史金额混用多种币种 " + costCurrencies + "，cost_total 为不同币种数值直接累加，不可当作金额总量");
+        }
         seqs.put(sessionId, new AtomicLong(expected - 1));
         return new Restored(history, prompt, completion, hit, miss, cost, active, rounds, skills, mode, model, workspace,
-                worktreePath, worktreeBranch, worktreeRepo, worktreeBase, warnings, incomplete);
+                worktreePath, worktreeBranch, worktreeRepo, worktreeBase, warnings, incomplete, costCurrency);
     }
 
     /** 孤立 tool_use_id 补合成结果。内容刻意不猜成败。 */

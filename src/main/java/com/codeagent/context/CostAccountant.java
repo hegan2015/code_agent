@@ -41,6 +41,16 @@ public class CostAccountant {
         double delta = (miss * l.price().input() + hit * l.price().inputCacheHit()
                 + usage.completionTokens * l.price().output()) / 1_000_000d;
         s.cost += delta;
+        if ("USD".equals(l.currency())) {
+            s.costUsd += delta;
+        } else if ("CNY".equals(l.currency())) {
+            s.costCny += delta;
+        }
+        if (s.costCurrency == null) {
+            s.costCurrency = l.currency();
+        } else if (l.currency() != null && !s.costCurrency.equals(l.currency())) {
+            s.costCurrency = "MIXED";
+        }
         @SuppressWarnings("unchecked")
         List<Map<String, Object>> ledger = (List<Map<String, Object>>) s.extra.computeIfAbsent(
                 "cost_ledger", k -> new ArrayList<Map<String, Object>>());
@@ -65,7 +75,20 @@ public class CostAccountant {
         if (parent == null) {
             return;
         }
-        parent.childCost += child.totalCost();
+        double c = child.totalCost();
+        parent.childCost += c;
+        if (c > 0) {
+            if ("USD".equals(child.costCurrency)) {
+                parent.costUsd += c;
+            } else if ("CNY".equals(child.costCurrency)) {
+                parent.costCny += c;
+            }
+            if (parent.costCurrency == null) {
+                parent.costCurrency = child.costCurrency;
+            } else if (child.costCurrency != null && !parent.costCurrency.equals(child.costCurrency)) {
+                parent.costCurrency = "MIXED";
+            }
+        }
     }
 
     /** 缓存命中率 = cache_hit_tokens / prompt_tokens，保留四位小数；prompt 为 0 时记 0。 */
@@ -75,6 +98,14 @@ public class CostAccountant {
 
     public Map<String, Object> summary(AgentSession s) {
         PricingTable.Lookup l = pricing.lookup(s.modelName);
+        /* 历史金额按入账时的币种标注；旧轨迹没记币种的按单价表 legacy 口径，绝不按现值重标。 */
+        String currency = s.costCurrency;
+        if (currency == null && s.totalCost() > 0) {
+            currency = pricing.legacyCurrency();
+        }
+        if (currency == null) {
+            currency = l.currency();
+        }
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("model", s.modelName);
         m.put("prompt_tokens", s.promptTokens);
@@ -87,7 +118,36 @@ public class CostAccountant {
         m.put("cost_total", s.totalCost());
         m.put("cost_self", s.cost);
         m.put("cost_children", s.childCost);
-        m.put("currency", l.currency());
+        m.put("currency", currency);
+        /* 展示口径：历史 USD 金额按 fx_usd_cny 折算为 ≈CNY；底层金额与轨迹不回写。 */
+        double fx = pricing.fxUsdCny();
+        String displayCurrency = currency;
+        double displayTotal = s.totalCost();
+        boolean converted = false;
+        String displayBasis = null;
+        if ("USD".equals(currency) && fx > 0) {
+            displayCurrency = "CNY";
+            displayTotal = s.totalCost() * fx;
+            converted = true;
+            displayBasis = "按 1 USD≈" + fx + " CNY 折算展示；原金额 " + s.totalCost() + " USD";
+        } else if ("MIXED".equals(currency)) {
+            boolean known = Math.abs(s.costUsd + s.costCny - s.totalCost()) < 1e-6
+                    && (s.costUsd > 0 || s.costCny > 0);
+            if (known && fx > 0) {
+                displayCurrency = "CNY";
+                displayTotal = s.costCny + s.costUsd * fx;
+                converted = true;
+                displayBasis = "混合币种折算：CNY " + s.costCny
+                        + " + USD " + s.costUsd + "×" + fx;
+            } else {
+                displayCurrency = null;
+                displayBasis = "混合币种历史金额缺少分币种明细，无法折算为单一金额";
+            }
+        }
+        m.put("display_currency", displayCurrency);
+        m.put("display_cost_total", displayCurrency == null ? null : displayTotal);
+        m.put("display_converted", converted);
+        m.put("display_basis", displayBasis);
         m.put("priced", l.price() != null);
         m.put("cost_gate_effective", l.price() != null);
         m.put("warning", l.warning());

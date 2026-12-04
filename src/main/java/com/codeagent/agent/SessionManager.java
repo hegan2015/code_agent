@@ -490,6 +490,9 @@ public class SessionManager {
         target.cacheHitTokens = r.cacheHit();
         target.cacheMissTokens = r.cacheMiss();
         target.cost = r.cost();
+        target.costCurrency = r.costCurrency();
+        target.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : 0;
+        target.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : 0;
         target.activeMs = r.activeMs();
         target.rounds.set(r.rounds());
         target.turnStartRound = r.rounds();
@@ -511,6 +514,7 @@ public class SessionManager {
         out.put("prompt_tokens", r.promptTokens());
         out.put("completion_tokens", r.completionTokens());
         out.put("cost_total", r.cost());
+        out.put("cost_currency", r.costCurrency());
         out.put("active_ms", r.activeMs());
         out.put("rounds", r.rounds());
         out.put("incomplete", r.incomplete());
@@ -555,6 +559,9 @@ public class SessionManager {
         s.cacheHitTokens = r.cacheHit();
         s.cacheMissTokens = r.cacheMiss();
         s.cost = r.cost();
+        s.costCurrency = r.costCurrency();
+        s.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : 0;
+        s.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : 0;
         s.activeMs = r.activeMs();
         s.rounds.set(r.rounds());
         /* 恢复的历史会话没有「本轮」：历史台账不当作本轮任务展示。 */
