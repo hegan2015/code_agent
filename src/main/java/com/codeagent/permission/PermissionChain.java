@@ -30,7 +30,7 @@ public class PermissionChain {
             "ls", "cat", "head", "tail", "grep", "rg", "find", "pwd", "wc", "sort", "uniq", "cut",
             "tr", "diff", "stat", "file", "du", "df", "tree", "which", "type", "basename", "dirname",
             "realpath", "readlink", "md5sum", "shasum", "sha256sum", "jq", "column", "echo", "printf",
-            "date", "true", "false", "test");
+            "date", "true", "false", "test", "[");
     /** 仅作用于工作区内文件的常规写命令。 */
     private static final Set<String> SAFE_WRITE = Set.of(
             "mkdir", "touch", "rm", "rmdir", "cp", "mv", "ln", "sed", "tee", "cd");
@@ -43,6 +43,12 @@ public class PermissionChain {
     private static final Set<String> SAFE_GIT = Set.of(
             "status", "diff", "log", "show", "rev-parse", "blame", "ls-files", "describe",
             "shortlog", "remote", "config", "add", "commit", "fetch");
+    /** 只处理值、不触达文件系统的命令：可以接受 $() 的动态返回值，其余命令拿到动态值一律询问。 */
+    private static final Set<String> VALUE_ONLY = Set.of("echo", "printf", "test", "[", "true", "false");
+    /** 带值开关：`git -C repo status` 的子命令是 status，不是 -C。 */
+    private static final Set<String> GIT_VALUE_FLAGS = Set.of("-C", "-c", "--git-dir", "--work-tree", "--namespace");
+    /** 丢弃/接收标准输出的设备文件，不算越出工作区。 */
+    private static final Set<String> SAFE_DEVICES = Set.of("/dev/null", "/dev/stdout", "/dev/stderr");
     /** 构建工具里会对外发布或改全局环境的动作，不自动放行。 */
     private static final Set<String> BUILD_EXTERNAL = Set.of(
             "publish", "unpublish", "deploy", "dist-tag", "login", "logout", "adduser");
@@ -194,17 +200,21 @@ public class PermissionChain {
         // 40 CommandRule
         boolean workspaceSafeCommand = false;
         if ("Bash".equals(tool.name())) {
+            String command = String.valueOf(args.get("command"));
+            BashTokenizer.Parsed parsed = BashTokenizer.parse(command);
+            /* 结构展开优先：把 for/$()/子壳拆成可逐条校验的具体命令；展不出东西才退回原切分 */
+            List<String> expanded = BashTokenizer.atoms(command);
+            List<String> units = expanded.isEmpty() ? parsed.commands() : expanded;
             /* 工作区内低风险命令视同 allow 规则：只免除第 50 层兜底询问，显式 ask/deny 与高危识别照旧 */
-            if (!ruleAllowed) {
-                BashTokenizer.Parsed parsed = BashTokenizer.parse(String.valueOf(args.get("command")));
-                boolean safe = !parsed.unparseable() && !parsed.dangerous() && !parsed.commands().isEmpty();
-                for (String sub : parsed.commands()) {
-                    safe &= workspaceSafe(sub, ctx);
+            if (!ruleAllowed && !parsed.dangerous() && !units.isEmpty()) {
+                boolean safe = true;
+                for (String sub : units) {
+                    safe &= !BashTokenizer.opaque(sub) && !BashTokenizer.dangerous(sub) && workspaceSafe(sub, ctx);
                 }
                 ruleAllowed = safe;
                 workspaceSafeCommand = safe;
             }
-            PermissionDecision cmd = commandRule(args, s, ruleAllowed, ctx);
+            PermissionDecision cmd = commandRule(args, s, ruleAllowed, ctx, parsed, units);
             if (cmd.verdict != PermissionDecision.Verdict.ALLOW) {
                 return cmd;
             }
@@ -238,20 +248,24 @@ public class PermissionChain {
     }
 
     private PermissionDecision commandRule(Map<String, Object> args, AgentSession s, boolean ruleAllowed,
-                                           ToolContext ctx) {
+                                           ToolContext ctx, BashTokenizer.Parsed parsed, List<String> units) {
         if (s.sessionAllows.containsKey(signature("Bash", args))) {
             return PermissionDecision.allow(40, "本会话已允许相同命令");
-        }
-        String command = String.valueOf(args.get("command"));
-        BashTokenizer.Parsed parsed = BashTokenizer.parse(command);
-        if (parsed.unparseable()) {
-            return PermissionDecision.ask(40, "Bash 结构无法确定性解析（" + parsed.unparseableReason() + "），按询问处理");
         }
         if (parsed.dangerous()) {
             return PermissionDecision.ask(40, "高危命令形态：" + parsed.dangerousReason());
         }
+        if (parsed.unparseable() && units.isEmpty()) {
+            return PermissionDecision.ask(40, "Bash 结构无法确定性解析（" + parsed.unparseableReason() + "），按询问处理");
+        }
         List<PermissionDecision.Verdict> verdicts = new ArrayList<>();
-        for (String sub : parsed.commands()) {
+        for (String sub : units) {
+            if (BashTokenizer.opaque(sub)) {
+                return PermissionDecision.ask(40, "Bash 结构无法确定性解析（展开后的子命令仍含不可解析形态），按询问处理");
+            }
+            if (BashTokenizer.dangerous(sub)) {
+                return PermissionDecision.ask(40, "高危命令形态：" + sub);
+            }
             String head = BashTokenizer.head(sub);
             for (String rule : s.denyRules) {
                 if (matchesBash(rule, head, sub)) {
@@ -292,8 +306,9 @@ public class PermissionChain {
         }
         String head = BashTokenizer.head(sub);
         String cmd = head.split(" ", 2)[0];
+        boolean dynamic = sub.indexOf(BashTokenizer.DYN) >= 0;
         if ("git".equals(cmd)) {
-            String gitSub = head.contains(" ") ? head.substring(head.indexOf(' ') + 1) : "";
+            String gitSub = gitSubcommand(tokens);
             if (!SAFE_GIT.contains(gitSub) || touchesGlobal(tokens)) {
                 return false;
             }
@@ -306,10 +321,34 @@ public class PermissionChain {
                     return false;
                 }
             }
+        } else if (VALUE_ONLY.contains(cmd)) {
+            /* echo/printf/test 只处理值不碰路径：拿到 $() 的返回值也无副作用，但重定向目标仍要落在工作区 */
+            return argsInsideWorkspace(tokens, ctx, true);
         } else if (!SAFE_READ.contains(cmd) && !SAFE_WRITE.contains(cmd)) {
             return false;
         }
-        return argsInsideWorkspace(tokens, ctx);
+        /* 动态值进不了路径位：展开后仍带占位符说明取值判不了，交上层询问 */
+        return argsInsideWorkspace(tokens, ctx, !dynamic);
+    }
+
+    /** 取 git 子命令：跳过 `-C <path>`、`-c k=v` 这类带值开关，否则 `git -C repo status` 会被认成 `-C`。 */
+    private static String gitSubcommand(List<String> tokens) {
+        int start = tokens.indexOf("git");
+        if (start < 0) {
+            return "";
+        }
+        for (int i = start + 1; i < tokens.size(); i++) {
+            String t = tokens.get(i);
+            if (GIT_VALUE_FLAGS.contains(t)) {
+                i++;
+                continue;
+            }
+            if (t.startsWith("-")) {
+                continue;
+            }
+            return t;
+        }
+        return "";
     }
 
     /** --global/-g/--system 会写到工作区外（全局安装、全局 git 配置）。 */
@@ -322,7 +361,8 @@ public class PermissionChain {
         return false;
     }
 
-    private boolean argsInsideWorkspace(List<String> tokens, ToolContext ctx) {
+    /** allowDynamic=false 时，带占位符的 token 不能进路径位（$() 的返回值不是可核验的路径）。 */
+    private boolean argsInsideWorkspace(List<String> tokens, ToolContext ctx, boolean allowDynamic) {
         for (String raw : tokens) {
             String t = stripRedirect(raw);
             if (t.isEmpty()) {
@@ -336,7 +376,7 @@ public class PermissionChain {
                 t = t.substring(eq + 1);
             }
             // 裸文件名也可能是敏感文件（.env/id_rsa），所有非开关 token 都按工作区相对路径判定
-            if (!contained(t, ctx)) {
+            if (!contained(t, ctx, allowDynamic)) {
                 return false;
             }
         }
@@ -355,9 +395,16 @@ public class PermissionChain {
         return i == 0 ? t : t.substring(i);
     }
 
-    private boolean contained(String raw, ToolContext ctx) {
+    private boolean contained(String raw, ToolContext ctx, boolean allowDynamic) {
+        if (!allowDynamic && raw.indexOf(BashTokenizer.DYN) >= 0) {
+            return false;
+        }
         if (raw.startsWith("~") || raw.contains("$")) {
             return false;
+        }
+        /* 重定向到空设备/标准输出不算越界 */
+        if (SAFE_DEVICES.contains(raw)) {
+            return true;
         }
         Path p;
         try {
