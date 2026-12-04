@@ -284,6 +284,10 @@ final class AppState {
     var archived: [SessionInfo] = []
     var selectedID: String?
     var snapshot: J?
+    /// 最近一条 budget 事件（B/S paintBudget 同款）：轮次过程中即时刷头部上下文条与轮次，不等快照
+    var liveBudget: J?
+    /// budget 事件带来的实时累计轮次（服务端在下发后才自增，payload.rounds 是即将执行的轮次）
+    var liveCumRounds: Int?
     var timeline: [TimelineItem] = []
     /// 待办步骤（B/S S.todos，events:todos）
     var turnSteps: [TurnStep] = []
@@ -324,6 +328,8 @@ final class AppState {
     private var subIdx: [String: Int] = [:]
     /// queue_changed/result 触发的快照刷新去抖：回放期间不逐条打后端
     private var refreshDebounce: Task<Void, Never>?
+    /// 后端重启后把已选会话拉回内存的去重标记，避免轮询并发重复 /reload
+    private var revivingSelected = false
 
     /// 手写 Binding：@Observable 的属性直接读写即可触发视图更新。
     func binding<T>(_ kp: ReferenceWritableKeyPath<AppState, T>) -> Binding<T> {
@@ -367,15 +373,19 @@ final class AppState {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard let self, !Task.isCancelled else { return }
-                await self.refreshSessions()
-                if let id = self.selectedID { await self.refreshApprovals(id) }
+                await self.refreshSessions(quiet: true)
+                if let id = self.selectedID {
+                    await self.refreshApprovals(id, quiet: true)
+                    // B/S 每 5s refresh：活跃时长/费用/上下文走快照，轮次进行中也要跟着走
+                    await self.loadSnapshot(id, quiet: true)
+                }
             }
         }
     }
 
     // MARK: 列表
 
-    func refreshSessions() async {
+    func refreshSessions(quiet: Bool = false) async {
         do {
             let j = try await backend.sessions()
             live = pinnedFirst(j["live"].array.map(SessionInfo.from))
@@ -389,9 +399,16 @@ final class AppState {
                     // 历史会话不在内存里：先 POST /reload 拉回再选中（对应 B/S 端 openPersisted）
                     await openPersistedDefault(pick.id)
                 }
+            } else if let id = selectedID, !live.contains(where: { $0.id == id }),
+                      persisted.contains(where: { $0.id == id }), !revivingSelected {
+                // 后端重启后已选会话退回历史：静默 /reload 拉回内存，SSE 会自动重连
+                revivingSelected = true
+                defer { revivingSelected = false }
+                _ = try? await backend.reload(id)
+                await refreshSessions(quiet: true)
             }
         } catch {
-            failure = error.localizedDescription
+            if !quiet { failure = error.localizedDescription }
         }
     }
 
@@ -406,13 +423,15 @@ final class AppState {
         if let running = live.filter({ activeStates.contains($0.state) }).max(by: byActivity) {
             return (running.id, true)
         }
-        if let recentLive = live.max(by: byActivity) {
-            return (recentLive.id, true)
+        // 活会话与历史会话按最近活动时间一起比：内存里可能残留早先的 IDLE 会话
+        let recentLive = live.max(by: byActivity)
+        let recentPersisted = persisted.max(by: byActivity)
+        switch (recentLive, recentPersisted) {
+        case let (l?, p?): return byActivity(l, p) ? (l.id, true) : (p.id, false)
+        case let (l?, nil): return (l.id, true)
+        case let (nil, p?): return (p.id, false)
+        default: return nil
         }
-        if let recent = persisted.max(by: byActivity) {
-            return (recent.id, false)
-        }
-        return nil
     }
 
     private func openPersistedDefault(_ id: String) async {
@@ -455,6 +474,8 @@ final class AppState {
             timeline = []
             subIdx = [:]
             approvals = []
+            liveBudget = nil
+            liveCumRounds = nil
             return
         }
         guard id != selectedID else { return }
@@ -464,6 +485,8 @@ final class AppState {
         subIdx = [:]
         approvals = []
         checkpoints = []
+        liveBudget = nil
+        liveCumRounds = nil
         tree = nil
         turnSteps = []
         turnTasks = []
@@ -532,7 +555,7 @@ final class AppState {
         }
     }
 
-    func loadSnapshot(_ id: String) async {
+    func loadSnapshot(_ id: String, quiet: Bool = false) async {
         do {
             let s = try await backend.session(id)
             guard id == selectedID else { return }
@@ -546,17 +569,17 @@ final class AppState {
                     .filter { !$0.text.isEmpty }
                 turnTasks = scopedTasks
             }
-        } catch { failure = error.localizedDescription }
+        } catch { if !quiet { failure = error.localizedDescription } }
     }
 
-    func refreshApprovals(_ id: String) async {
+    func refreshApprovals(_ id: String, quiet: Bool = false) async {
         do {
             let rows = try await backend.approvals(id)
             let pending = rows.filter { $0["status"].text == "pending" }
             pendingApprovalIDs = Set(pending.map { $0["request_id"].text })
             approvals = pending.map(Approval.from)
         } catch {
-            failure = error.localizedDescription
+            if !quiet { failure = error.localizedDescription }
         }
     }
 
@@ -696,6 +719,13 @@ final class AppState {
             scheduleRefresh(id)
         case "queue_changed":
             scheduleRefresh(id)
+        case "budget":
+            // 每轮开始下发：头部上下文条/轮次/累计即时更新，和 B/S paintBudget 一致
+            liveBudget = p
+            if let r = p["rounds"].int { liveCumRounds = r }
+            if Self.debugEvents {
+                print("[hdr] budget turn=\(p["turn_rounds"].intOr(0))/\(p["max_rounds"].intOr(0)) rounds=\(p["rounds"].int ?? -1)")
+            }
         case "plan_approved":
             ui.planText = ""
         case "compressed", "compacting", "checkpoint_reverted", "worktree":

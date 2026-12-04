@@ -896,15 +896,22 @@ struct SessionDetailView: View {
         let c = s?["cost"]
         let hit = (c?["cache_hit_rate"].doubleOr(0)) ?? 0
         let activeS = (s?["active_ms"].intOr(0) ?? 0) / 1000
-        let rounds = s?["rounds"].intOr(0) ?? 0
+        let live = state.liveBudget
+        let rounds = state.liveCumRounds ?? (s?["rounds"].intOr(0) ?? 0)
         let turnStart = s?["turn_start_round"].intOr(rounds) ?? rounds
-        let maxRounds = s?["last_max_rounds"].intOr(0) ?? 0
+        let liveRounds = live?["turn_rounds"].int
+        let liveMax = live?["max_rounds"].intOr(0) ?? 0
+        let maxRounds = liveMax > 0 ? liveMax : (s?["last_max_rounds"].intOr(0) ?? 0)
         return HStack(spacing: 0) {
             costSpan("会话 \(costText(s))", DS.dim)
             if hit > 0 { costSpan(String(format: "缓存 %.1f%%", hit * 100), DS.dim) }
             if activeS > 0 { costSpan("活跃 \(activeS)s", DS.dim) }
-            costSpan(maxRounds > 0 ? "轮 \(max(0, rounds - turnStart))/\(maxRounds)（累计 \(rounds)）"
-                                   : "轮次 \(rounds)", DS.dim)
+            if let lr = liveRounds, lr > 0, maxRounds > 0 {
+                costSpan("轮 \(lr)/\(maxRounds)（累计 \(rounds)）", DS.dim)
+            } else {
+                costSpan(maxRounds > 0 ? "轮 \(max(0, rounds - turnStart))/\(maxRounds)（累计 \(rounds)）"
+                                       : "轮次 \(rounds)", DS.dim)
+            }
             costSpan("排队 \(s?["queued_messages"].array.count ?? 0)",
                      (s?["queued_messages"].array.count ?? 0) > 0 ? DS.warn : DS.dim)
         }
@@ -979,14 +986,14 @@ struct SessionDetailView: View {
 
     private func contextText(_ s: J?) -> String {
         guard let s else { return "—" }
-        let b = s["breakdown"]
+        let b = state.liveBudget ?? s["breakdown"]
         let pct = b["percent"].doubleOr(contextPct(s) * 100)
         return String(format: "%.1f%% · %.1fk / %dk", pct, Double(b["total"].intOr()) / 1000, b["window"].intOr() / 1000)
     }
 
     private func contextPct(_ s: J?) -> Double {
         guard let s else { return 0 }
-        let b = s["breakdown"]
+        let b = state.liveBudget ?? s["breakdown"]
         let w = b["window"].intOr()
         guard w > 0 else { return 0 }
         return Double(b["total"].intOr()) / Double(w)

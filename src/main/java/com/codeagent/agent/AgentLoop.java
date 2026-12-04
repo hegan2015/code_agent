@@ -234,6 +234,8 @@ public class AgentLoop {
                 Map<String, Object> budgetPayload = breakdownMap(b);
                 budgetPayload.put("turn_rounds", turnRounds);
                 budgetPayload.put("max_rounds", maxRounds);
+                // 即将执行的这一轮计入累计（下面才自增）：前端不用等快照就能刷「累计 N」
+                budgetPayload.put("rounds", s.rounds.get() + 1);
                 budgetPayload.put("round_warning", roundWarnAt > 0 && turnRounds >= roundWarnAt);
                 bus.emit(s.id, "budget", budgetPayload);
 
