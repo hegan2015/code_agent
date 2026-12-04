@@ -100,10 +100,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 Task { @MainActor in await self.state.send() }
                 return nil
             }
-            // 审批 y/n（B/S 同款）：焦点在文本输入里时让给编辑器，不抢正常打字
+            // 审批 y/n（B/S 同款）：输入框有焦点也生效；只有正在写字时让给编辑器——
+            // 有 IME 拼音组合，或输入框里有草稿
             let noMods = ev.modifierFlags.intersection([.command, .option, .control]).isEmpty
-            if noMods, let a = self.state.approvals.first,
-               !(NSApp.keyWindow?.firstResponder is NSText) {
+            let editor = NSApp.keyWindow?.firstResponder as? NSTextView
+            let typing = editor != nil && (editor!.hasMarkedText() || !self.state.input.isEmpty)
+            if noMods, let a = self.state.approvals.first, !typing {
                 if ev.charactersIgnoringModifiers == "y" {
                     if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] shortcut approve y") }
                     let scope = self.state.ui.trayScopes[a.id] ?? "once"

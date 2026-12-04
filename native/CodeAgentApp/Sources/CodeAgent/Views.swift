@@ -1161,7 +1161,7 @@ struct SessionDetailView: View {
                     Spacer(minLength: 0)
                 }
                 ForEach(q.indices, id: \.self) { i in
-                    let qid = q[i]["queue_id"].text
+                    let qid = q[i]["id"].text
                     if state.ui.editingQueueID == qid {
                         HStack(spacing: 6) {
                             TextField("编辑待发送消息", text: state.binding(\.ui.queueDraft))
