@@ -20,7 +20,7 @@ final class EventStream {
     private var lastEventID: String?
     private var attempt = 0
 
-    var onEvent: ((String, J) -> Void)?
+    var onEvents: (([(String, J)]) -> Void)?
     var onState: ((State) -> Void)?
 
     init(backend: Backend, sessionID: String) {
@@ -47,6 +47,15 @@ final class EventStream {
     }
 
     deinit { task?.cancel() }
+
+    /// 从原始 JSON 里抠 task_id（只服务 subagent_progress 的批内合并，避免为丢弃的事件付解析成本）
+    static func taskID(inRawJSON s: String) -> String? {
+        guard let r = s.range(of: "\"task_id\":\"") else { return nil }
+        let rest = s[r.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return nil }
+        let tid = rest[..<end]
+        return tid.isEmpty ? nil : String(tid)
+    }
 
     private func loop() async {
         while !Task.isCancelled {
@@ -83,44 +92,141 @@ final class EventStream {
             }
             attempt = 0
             onState?(.open)
-            var eventName = "message"
-            var data: [String] = []
-            /* URLSession 的 lines 会把空行吃掉，SSE 的事件分隔符（空行）靠不住；
-               改成「读到下一个 event: 就把上一条冲出去」，流结束时再冲一次。 */
-            func flush() {
-                guard !data.isEmpty else { return }
-                let payload = J.parse(Data(data.joined(separator: "\n").utf8))
-                if Self.verbose { print("[sse-event] \(eventName) keys=\(payload.keys.joined(separator: ","))") }
-                onEvent?(eventName, payload)
-                data = []
+            // 读线程按行喂解析器，1s 心跳定时把解析完的事件与批缓冲冲给主线程。
+            // 不能只在「下一条事件到达」时冲：一轮的最后一批（往往正好含 result）
+            // 后面可能长时间没有新事件，会一直卡在缓冲里，表现为「web 已出结果、原生还在执行中」。
+            let box = SSEBatchBuffer { [weak self] events in self?.onEvents?(events) }
+            let parser = SSEEventParser(box: box)
+            let flusher = DispatchSource.makeTimerSource(
+                queue: DispatchQueue(label: "code-agent.sse.flush"))
+            flusher.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+            flusher.setEventHandler {
+                parser.flushPending()
+                box.flush()
+            }
+            flusher.resume()
+            defer {
+                flusher.cancel()
+                parser.flushPending()
+                box.flush()
             }
             for try await line in bytes.lines {
                 if Task.isCancelled { return }
                 if Self.verbose { print("[sse-line] \(line.prefix(90))") }
-                if line.isEmpty {
-                    flush()
-                    eventName = "message"
-                    continue
-                }
-                if line.hasPrefix(":") { continue }
-                if line.hasPrefix("event:") {
-                    flush()
-                    eventName = Notifier.trimField(line, prefix: "event:")
-                    continue
-                }
                 if line.hasPrefix("id:") {
                     lastEventID = Notifier.trimField(line, prefix: "id:")
                     continue
                 }
-                if line.hasPrefix("data:") {
-                    data.append(Notifier.trimField(line, prefix: "data:"))
-                }
+                parser.feed(line)
             }
-            flush()
+            parser.flushPending()
+            box.flush()
             onState?(.closed("事件流结束"))
         } catch {
             if Task.isCancelled { return }
             onState?(.closed((error as NSError).localizedDescription))
         }
+    }
+}
+
+/// SSE 行解析：URLSession 的 lines 会吞掉空行（事件分隔符），
+/// 因此以 `event:` 行作为上一条事件的边界；真·最后一条没有后继边界，
+/// 由心跳定时器调用 flushPending() 兜底，否则 result 会永远等不到落地的时机。
+private final class SSEEventParser {
+    private let lock = NSLock()
+    private var eventName = "message"
+    private var data: [String] = []
+    private let box: SSEBatchBuffer
+
+    init(box: SSEBatchBuffer) { self.box = box }
+
+    func feed(_ line: String) {
+        if line.isEmpty {
+            flushPending()
+            return
+        }
+        if line.hasPrefix(":") { return }
+        if line.hasPrefix("event:") {
+            flushPending()
+            lock.lock()
+            eventName = Notifier.trimField(line, prefix: "event:")
+            lock.unlock()
+            return
+        }
+        if line.hasPrefix("data:") {
+            lock.lock()
+            data.append(Notifier.trimField(line, prefix: "data:"))
+            lock.unlock()
+        }
+    }
+
+    func flushPending() {
+        lock.lock()
+        guard !data.isEmpty else {
+            lock.unlock()
+            return
+        }
+        let raw = data.joined(separator: "\n")
+        let name = eventName
+        data = []
+        eventName = "message"
+        lock.unlock()
+        if name == "subagent_progress" {
+            box.addProgress(raw)
+            return
+        }
+        let payload = J.parse(Data(raw.utf8))
+        if EventStream.verbose {
+            print("[sse-event] \(name) keys=\(payload.keys.joined(separator: ","))")
+        }
+        box.add(name, payload)
+    }
+}
+
+/// SSE 读线程 → 主线程的批缓冲：读线程写、心跳定时器冲，锁保证并发安全。
+/// 批内 subagent_progress 只保留每个 task_id 的最后一条，先记原始文本、冲批时才解析。
+private final class SSEBatchBuffer {
+    private let lock = NSLock()
+    private var events: [(String, J)] = []
+    private var progress: [String: (raw: String, pos: Int)] = [:]
+    private let sink: ([(String, J)]) -> Void
+
+    init(sink: @escaping ([(String, J)]) -> Void) { self.sink = sink }
+
+    func addProgress(_ raw: String) {
+        guard let tid = EventStream.taskID(inRawJSON: raw) else {
+            add("subagent_progress", J.parse(Data(raw.utf8)))
+            return
+        }
+        lock.lock()
+        progress[tid] = (raw, events.count)
+        let full = events.count >= 500
+        lock.unlock()
+        if full { flush() }
+    }
+
+    func add(_ name: String, _ payload: J) {
+        lock.lock()
+        events.append((name, payload))
+        let full = events.count >= 500
+        lock.unlock()
+        if full { flush() }
+    }
+
+    /// 冲批与投递都在锁内完成，保证两个冲批线程不会把相邻批次倒序交给主线程
+    func flush() {
+        lock.lock()
+        defer { lock.unlock() }
+        if !progress.isEmpty {
+            // 位置按「遇到时的批内下标」记，倒序插回，保证卡状态更新顺序不乱
+            for e in progress.values.sorted(by: { $0.pos > $1.pos }) {
+                events.insert(("subagent_progress", J.parse(Data(e.raw.utf8))),
+                              at: min(e.pos, events.count))
+            }
+            progress.removeAll(keepingCapacity: true)
+        }
+        guard !events.isEmpty else { return }
+        sink(events)
+        events.removeAll(keepingCapacity: true)
     }
 }

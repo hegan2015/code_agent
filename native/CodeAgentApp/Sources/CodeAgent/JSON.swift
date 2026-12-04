@@ -12,7 +12,22 @@ struct J {
               let o = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
             return J(nil)
         }
-        return J(o)
+        return J(native(o))
+    }
+
+    /// JSONSerialization 返回的是 NSDictionary/NSArray。若原样持有，每次下标 `as? [String: Any]`
+    /// 都要整层桥接一次——一条事件几十次取值就是几十次 O(字段数) 拷贝（回放 2.6 万条时主线程 6 秒）。
+    /// 解析时一次性转成 Swift 原生容器，之后所有下标和 `.array` 都是零桥接。
+    private static func native(_ v: Any) -> Any {
+        if let d = v as? [String: Any] {
+            var out = [String: Any](minimumCapacity: d.count)
+            for (k, x) in d { out[k] = native(x) }
+            return out
+        }
+        if let a = v as? [Any] {
+            return a.map(native)
+        }
+        return v
     }
 
     var exists: Bool { raw != nil }

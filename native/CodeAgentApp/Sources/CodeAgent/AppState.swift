@@ -17,13 +17,45 @@ struct SessionInfo: Identifiable, Equatable {
     var pending: Int
     var queued: Int
     var isolated: Bool
+    var pinned: Bool
+    var unread: Bool
+    var group: String
     var createdAt: Int64
+    /// 最近活动时间（毫秒）：运行中取轨迹 mtime，历史取 modified；旧服务端未下发时退回 createdAt
+    var updatedAt: Int64
 
     static func == (lhs: SessionInfo, rhs: SessionInfo) -> Bool {
         lhs.id == rhs.id && lhs.state == rhs.state && lhs.rounds == rhs.rounds
             && lhs.pending == rhs.pending && lhs.queued == rhs.queued && lhs.title == rhs.title
             && lhs.mode == rhs.mode && lhs.model == rhs.model && lhs.cost == rhs.cost
+            && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.group == rhs.group
     }
+}
+
+struct TurnStep: Identifiable, Equatable {
+    let id = UUID()
+    var status: String
+    var text: String
+    /// 台账条目最后被更新的轮次：「本轮概览」按 turn_start_round 用它过滤跨轮台账
+    var updatedRound: Int = 0
+}
+
+struct TurnFile: Identifiable, Equatable {
+    let id = UUID()
+    var path: String
+    var add: Int
+    var del: Int
+    var before: String?
+    var after: String?
+}
+
+/// 一轮结束时的变更快照：改动面板按轮次切换 diff 范围（对应 B/S 端 turnChanges）
+struct TurnChangeSet: Identifiable {
+    let id = UUID()
+    var time: String
+    var rounds: Int
+    var endRound: Int = 0   // 本轮结束时的会话绝对轮次（checkpoint 按绝对轮次索引）
+    var files: [TurnFile]
 }
 
 struct Approval: Identifiable, Equatable {
@@ -36,13 +68,7 @@ struct Approval: Identifiable, Equatable {
     var status: String
     var expiresAt: Int64
 
-    var isBash: Bool { tool == "Bash" }
     var command: String { args["command"] ?? "" }
-    /// 高危形态、deny 命中、越界这类必须留意的审批。
-    var isDangerous: Bool {
-        reason.contains("高危") || reason.contains("deny") || reason.contains("越界")
-            || reason.contains("敏感") || detail.contains("40")
-    }
 }
 
 struct ModelInfo: Identifiable, Equatable {
@@ -50,6 +76,15 @@ struct ModelInfo: Identifiable, Equatable {
     var contextWindow: Int
     var vision: Bool
     var keyConfigured: Bool
+}
+
+/// 斜杠命令目录（GET /api/commands?session_id=），用于输入区补全
+struct CommandInfo: Identifiable, Equatable {
+    var id: String { name }
+    var name: String
+    var description: String
+    var hint: String
+    var kind: String
 }
 
 struct TimelineItem: Identifiable {
@@ -64,6 +99,32 @@ struct TimelineItem: Identifiable {
     var before: String?
     var after: String?
     var collapsed: Bool
+    var resulted: Bool = false
+    var subID: String? = nil
+    var turnFilesSnap: [TurnFile] = []
+    // web 同款事件流行需要的结构化字段
+    var toolName: String? = nil
+    var toolUseID: String? = nil
+    var roundNo: Int = 0
+    var okFlag: Bool? = nil
+    var durationMs: Int? = nil
+    /// 工具结果到达时刻（回放取事件 ts）：步卡时长按首末事件时间还原
+    var resultAt: Date? = nil
+    var resultText: String? = nil
+    var truncatedFlag = false
+    var addLines = 0
+    var delLines = 0
+    // tool_result.change.path（工作区相对路径），变更行按 B/S 显示相对路径
+    var changePath: String? = nil
+    // 助手/思考正文的不截断副本（detail 会被 clip，卡片要展示全文）
+    var fullText: String = ""
+    // 思考行结束时刻：算「已思考 · N秒」
+    var endedAt: Date? = nil
+    // 连续同签名错误合并计数（对应 B/S errAgg ×N）
+    var mergeCount: Int = 1
+    // 连续 compressed 合并：累计节省与压缩类型集合（对应 B/S compactAgg）
+    var aggSaved: Int = 0
+    var aggKinds: [String] = []
 
     enum Level { case info, ok, warn, error, tool, think }
 }
@@ -78,12 +139,18 @@ extension SessionInfo {
             model: j["effective_model"].text.isEmpty ? j["model"].text : j["effective_model"].text,
             workspace: j["workspace"].text,
             rounds: j["rounds"].intOr(),
-            cost: j["cost"]["total"].doubleOr(j["cost"].doubleOr()),
-            currency: j["cost"]["display_currency"].text.isEmpty ? "CNY" : j["cost"]["display_currency"].text,
+            cost: j["cost"].doubleOr(j["cost"]["total"].doubleOr()),
+            currency: j["cost_currency"].text.isEmpty
+                ? (j["cost"]["display_currency"].text.isEmpty ? "CNY" : j["cost"]["display_currency"].text)
+                : j["cost_currency"].text,
             pending: j["pending_approvals"].array.count,
             queued: j["queued"].intOr(),
             isolated: j["isolated"].boolOr(),
-            createdAt: Int64(j["created_at"].doubleOr(0))
+            pinned: j["meta"]["pinned"].boolOr(),
+            unread: j["meta"]["unread"].boolOr(),
+            group: j["meta"]["group"].text,
+            createdAt: Int64(j["created_at"].doubleOr(0)),
+            updatedAt: Int64(j["updated_at"].doubleOr(j["created_at"].doubleOr(0)))
         )
     }
 }
@@ -113,9 +180,15 @@ extension Approval {
 /// 视图里的临时状态统一挂到这里，通过手写 Binding 读写。
 struct UIState {
     var sidebarFilter = ""
+    var sidebarCollapsed = false
     var onlyImportant = false
     var tab = 0
     var expanded = Set<UUID>()
+    // 事件流「执行完成」卡 / 「轮次 N 文件变更」步卡的折叠覆盖（默认：运行中展开、结束后收起）
+    var turnOverride: [UUID: Bool] = [:]
+    var stepOverride: [UUID: Bool] = [:]
+    // 复制按钮 1.2 秒「已复制」态
+    var copiedPills = Set<Int>()
     var showNew = false
     var showSettings = false
     var settingsTab = 0
@@ -132,6 +205,15 @@ struct UIState {
     var keychainAccounts: [String] = []
     var diffMode: DiffMode = .unified
     var previewPath = ""
+    var previewNote = ""
+    var mdRender = true
+    var diffScopeAll = true
+    var treeCollapsed = false
+    var previewBig = false
+    var pendingImages: [(name: String, dataURL: String)] = []
+    var planText = ""
+    var fileQuery = ""
+    var fileResults: [J] = []
     var previewData: Data?
     var changes: [J] = []
     var changesMeta: J?
@@ -145,6 +227,52 @@ struct UIState {
     var shots: [J] = []
     var shotName: String?
     var shotImage: NSImage?
+    // 改动范围：-1=本轮（工作区 vs HEAD），>=0 指向 turnHistory 下标
+    var chgScope = -1
+    // 本轮概览浮层开关；allDetail 全局覆盖步骤卡展开态（展开/收起全部明细）
+    var turnSummaryOpen = false
+    var allDetail: Bool?
+    /// 概览浮层实测高度（向上弹出时偏移用）
+    var turnSummaryPopH: CGFloat = 0
+    var trayScopes: [String: String] = [:]
+    var editingQueueID: String?
+    var queueDraft = ""
+    // composer 勾选（与 Web 同款「隔离/插话」）：插话→priority=HIGH；隔离→新会话用 worktree
+    var steer = false
+    var iso = false
+    // 斜杠命令补全：选中项与 Esc 关闭标记（输入变化时复位）
+    var sugIdx = 0
+    var sugDismissed = false
+    // 事件流贴底跟随：上翻解除，发送/切换会话重新吸底
+    var tlFollow = true
+    var tlViewH: CGFloat = 0
+    // 上次贴底检测时的事件数：区分「内容增长」与「用户滚动」，回放洪峰期间不误摘跟随
+    var tlSeenCount = 0
+    var monitorTasks: [J] = []
+    var monitorTeams: [J] = []
+    var monitorNote = ""
+    // 设置管理
+    var mgModels: [J] = []
+    var mgKeyDir = ""
+    var mgMCP: [J] = []
+    var mgMCPMeta = ""
+    var mgSkills: [J] = []
+    var mgResident = ""
+    var modelFormOpen = false
+    var modelEditing: String?
+    var mDraftName = ""
+    var mDraftURL = ""
+    var mDraftWin = ""
+    var mDraftEnv = ""
+    var mDraftVis = false
+    var mcpFormOpen = false
+    var mcpEditing: String?
+    var pDraftName = ""
+    var pDraftCmd = ""
+    var pDraftArgs = ""
+    var pDraftURL = ""
+    var pDraftEnv = ""
+    var pDraftDis = false
 }
 
 @MainActor
@@ -157,7 +285,21 @@ final class AppState {
     var selectedID: String?
     var snapshot: J?
     var timeline: [TimelineItem] = []
+    /// 待办步骤（B/S S.todos，events:todos）
+    var turnSteps: [TurnStep] = []
+    /// 任务台账（B/S S.tasks，全量、跨轮持久化；events:tasks/快照）
+    var tasks: [TurnStep] = []
+    /// 本轮起始轮次（B/S S.turnStartRound）：概览只展示 updated_round 大于它的台账条目
+    var turnStartRound: Int? = nil
+    /// 「本轮概览」用的任务子集（B/S turnScopedTasks）
+    var turnTasks: [TurnStep] = []
+    static let debugEvents = ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1"
+    var turnFiles: [TurnFile] = []
+    var turnHistory: [TurnChangeSet] = []
     var approvals: [Approval] = []
+    /// 后端快照/轮询确认仍在待审批的 request_id：回放的历史 permission_ask 只按此集合恢复
+    private var pendingApprovalIDs: Set<String> = []
+    var commands: [CommandInfo] = []
     var models: [ModelInfo] = []
     var checkpoints: [J] = []
     var tree: J?
@@ -174,8 +316,14 @@ final class AppState {
 
     private var stream: EventStream?
     private var pollTask: Task<Void, Never>?
+    private var keyMonitor: Any?
+    private var sugApplied = false
     private let maxDetail = 4000
     private var lastThinkingID: String?
+    /// 子代理卡 id → 时间线下标：回放时 subagent_progress 高达十几万条，避免每条线性扫描
+    private var subIdx: [String: Int] = [:]
+    /// queue_changed/result 触发的快照刷新去抖：回放期间不逐条打后端
+    private var refreshDebounce: Task<Void, Never>?
 
     /// 手写 Binding：@Observable 的属性直接读写即可触发视图更新。
     func binding<T>(_ kp: ReferenceWritableKeyPath<AppState, T>) -> Binding<T> {
@@ -194,6 +342,11 @@ final class AppState {
         Notifier.shared.onOpenSession = { [weak self] sid in
             Task { @MainActor in self?.select(sid) }
         }
+        // 输入区补全的键盘接管（↑↓ 选择 / Tab·↵ 应用 / Esc 关闭）；仅在补全层可见时吞键
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            guard let self, self.suggestOpen, self.handleSuggestKey(ev) else { return ev }
+            return nil
+        }
         Task {
             await Notifier.shared.setup()
             await refreshModels()
@@ -205,6 +358,7 @@ final class AppState {
     func shutdown() {
         pollTask?.cancel()
         stream?.stop()
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
     }
 
     private func startPolling() {
@@ -224,11 +378,48 @@ final class AppState {
     func refreshSessions() async {
         do {
             let j = try await backend.sessions()
-            live = j["live"].array.map(SessionInfo.from)
-            persisted = j["persisted"].array.map(SessionInfo.from)
-            archived = j["archived"].array.map(SessionInfo.from)
+            live = pinnedFirst(j["live"].array.map(SessionInfo.from))
+            persisted = pinnedFirst(j["persisted"].array.map(SessionInfo.from))
+            archived = pinnedFirst(j["archived"].array.map(SessionInfo.from))
             // 必须走 select()：直接赋值 selectedID 不会启动 SSE，时间线会一直是空的
-            if selectedID == nil, let first = live.first?.id { select(first) }
+            if selectedID == nil, let pick = defaultSessionPick() {
+                if pick.isLive {
+                    select(pick.id)
+                } else {
+                    // 历史会话不在内存里：先 POST /reload 拉回再选中（对应 B/S 端 openPersisted）
+                    await openPersistedDefault(pick.id)
+                }
+            }
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
+
+    /// 启动默认会话：优先最近活动且仍在跑（RUNNING / 等待审批）的会话，其次最近活动的活会话，
+    /// 最后退回最近活动的历史会话——对应「打开 app 默认加载最近一次运行中的会话」。
+    private func defaultSessionPick() -> (id: String, isLive: Bool)? {
+        let activeStates: Set<String> = ["RUNNING", "AWAITING_APPROVAL"]
+        let byActivity: (SessionInfo, SessionInfo) -> Bool = {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.createdAt > $1.createdAt
+        }
+        if let running = live.filter({ activeStates.contains($0.state) }).max(by: byActivity) {
+            return (running.id, true)
+        }
+        if let recentLive = live.max(by: byActivity) {
+            return (recentLive.id, true)
+        }
+        if let recent = persisted.max(by: byActivity) {
+            return (recent.id, false)
+        }
+        return nil
+    }
+
+    private func openPersistedDefault(_ id: String) async {
+        do {
+            _ = try await backend.reload(id)
+            select(id)
+            await refreshSessions()
         } catch {
             failure = error.localizedDescription
         }
@@ -251,47 +442,196 @@ final class AppState {
 
     // MARK: 选中会话
 
+    func clearTimeline() {
+        timeline = []
+        subIdx = [:]
+    }
+
     func select(_ id: String?) {
         guard let id else {
             selectedID = nil
             stream?.stop()
             stream = nil
             timeline = []
+            subIdx = [:]
             approvals = []
             return
         }
         guard id != selectedID else { return }
         selectedID = id
+        ui.tlFollow = true
         timeline = []
+        subIdx = [:]
         approvals = []
         checkpoints = []
         tree = nil
+        turnSteps = []
+        turnTasks = []
+        tasks = []
+        turnStartRound = nil
+        turnFiles = []
+        turnHistory = []
+        ui.turnSummaryOpen = false
+        ui.allDetail = nil
+        ui.chgScope = -1
+        ui.editingQueueID = nil
+        ui.sugIdx = 0
+        ui.sugDismissed = false
+        commands = []
+        pendingApprovalIDs = []
         stream?.stop()
         let s = EventStream(backend: backend, sessionID: id)
         s.onState = { [weak self] st in
             Task { @MainActor in self?.streamState = st }
         }
-        s.onEvent = { [weak self] name, payload in
-            Task { @MainActor in self?.handle(event: name, payload: payload, sessionID: id) }
+        s.onEvents = { [weak self] batch in
+            Task { @MainActor in
+                guard let self, id == self.selectedID else { return }
+                let t0 = ProcessInfo.processInfo.systemUptime
+                // 回放里 18 万条 subagent_progress 只有最后一条对渲染有意义：
+                // 批内按 task_id 反向去重（subagent_start/done 必留），省掉逐条重建卡片文本
+                var skip = [Bool](repeating: false, count: batch.count)
+                var seenTid = Set<String>()
+                for i in batch.indices.reversed() {
+                    let (name, payload) = batch[i]
+                    guard name.hasPrefix("subagent_") else { continue }
+                    let tid = payload["task_id"].text
+                    guard !tid.isEmpty else { continue }
+                    if seenTid.contains(tid) {
+                        if name == "subagent_progress" { skip[i] = true }
+                    } else {
+                        seenTid.insert(tid)
+                    }
+                }
+                for (i, ev) in batch.enumerated() where !skip[i] {
+                    self.handle(event: ev.0, payload: ev.1, sessionID: id)
+                }
+                if Self.debugEvents {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    print("[sse] at=\(String(format: "%.2f", now)) n=\(batch.count) apply=\(Int((now - t0) * 1000))ms")
+                }
+            }
         }
         stream = s
         s.start()
         Task {
             await loadSnapshot(id)
             await refreshApprovals(id)
+            await loadCommands(id)
+        }
+    }
+
+    /// queue_changed/result 触发的刷新去抖：回放期间上百条事件只打一次后端
+    private func scheduleRefresh(_ id: String) {
+        refreshDebounce?.cancel()
+        refreshDebounce = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled, let self, self.selectedID == id else { return }
+            await self.loadSnapshot(id)
+            await self.refreshSessions()
         }
     }
 
     func loadSnapshot(_ id: String) async {
-        do { snapshot = try await backend.session(id) } catch { failure = error.localizedDescription }
+        do {
+            let s = try await backend.session(id)
+            guard id == selectedID else { return }
+            snapshot = s
+            // B/S syncSnapshot：台账快照是跨轮全量，按 turn_start_round 过滤后再给本轮概览
+            if let tr = s["turn_start_round"].int { turnStartRound = tr }
+            let rows = s["tasks"].array
+            if !rows.isEmpty {
+                tasks = rows.map { TurnStep(status: $0["status"].text, text: $0["content"].text,
+                                            updatedRound: $0["updated_round"].intOr(0)) }
+                    .filter { !$0.text.isEmpty }
+                turnTasks = scopedTasks
+            }
+        } catch { failure = error.localizedDescription }
     }
 
     func refreshApprovals(_ id: String) async {
         do {
             let rows = try await backend.approvals(id)
-            approvals = rows.filter { $0["status"].text == "pending" }.map(Approval.from)
+            let pending = rows.filter { $0["status"].text == "pending" }
+            pendingApprovalIDs = Set(pending.map { $0["request_id"].text })
+            approvals = pending.map(Approval.from)
         } catch {
             failure = error.localizedDescription
+        }
+    }
+
+    func loadCommands(_ id: String) async {
+        do {
+            commands = try await backend.commands(id).compactMap { row in
+                let name = row["name"].text
+                guard !name.isEmpty else { return nil }
+                return CommandInfo(name: name,
+                                   description: row["description"].text,
+                                   hint: row["argument_hint"].text,
+                                   kind: row["kind"].text)
+            }
+        } catch {
+            commands = []
+        }
+    }
+
+    /// B/S turnScopedTasks：本轮概览只展示本轮创建或更新过的任务
+    var scopedTasks: [TurnStep] {
+        guard let start = turnStartRound else { return tasks }
+        return tasks.filter { $0.updatedRound > start }
+    }
+
+    // MARK: 斜杠命令补全（B/S triggerSuggest 同构）
+
+    var slashQuery: String? {
+        guard input.hasPrefix("/"), !input.contains(" ") else { return nil }
+        return String(input.dropFirst())
+    }
+
+    var suggestItems: [CommandInfo] {
+        guard let q = slashQuery else { return [] }
+        return commands.filter { $0.name.hasPrefix(q) }
+    }
+
+    var suggestOpen: Bool { !suggestItems.isEmpty && !ui.sugDismissed }
+
+    func applySuggest(at index: Int? = nil) {
+        let items = suggestItems
+        guard !items.isEmpty else { return }
+        let i = min(max(0, index ?? ui.sugIdx), items.count - 1)
+        let it = items[i]
+        sugApplied = true
+        ui.sugDismissed = true
+        input = "/" + it.name + (it.hint.isEmpty ? "" : " ")
+        ui.sugIdx = 0
+    }
+
+    /// 输入变化：程序写入（应用补全）不重开补全层，用户键入则复位选中并恢复弹层
+    func inputChanged() {
+        if sugApplied { sugApplied = false } else { ui.sugDismissed = false }
+        ui.sugIdx = 0
+    }
+
+    /// 补全可见时的方向键/回车/Esc 接管；返回 true 表示已消费该按键
+    private func handleSuggestKey(_ ev: NSEvent) -> Bool {
+        let items = suggestItems
+        guard !items.isEmpty, !ev.modifierFlags.contains(.command) else { return false }
+        switch ev.keyCode {
+        case 125:
+            ui.sugIdx = (min(ui.sugIdx, items.count - 1) + 1) % items.count
+            return true
+        case 126:
+            ui.sugIdx = (min(ui.sugIdx, items.count - 1) - 1 + items.count) % items.count
+            return true
+        case 48:
+            applySuggest(); return true
+        case 36:
+            if ev.modifierFlags.contains(.shift) { return false }
+            applySuggest(); return true
+        case 53:
+            ui.sugDismissed = true; return true
+        default:
+            return false
         }
     }
 
@@ -303,8 +643,12 @@ final class AppState {
         switch name {
         case "permission_ask":
             let a = Approval.from(p)
+            // 回放的历史 permission_ask 不代表仍在待审批：只认快照/轮询给出的 pending 集合（B/S 同款）
+            let replayed = p["replayed"].boolOr()
+            if replayed, !pendingApprovalIDs.contains(a.id) { break }
+            pendingApprovalIDs.insert(a.id)
             if !approvals.contains(where: { $0.id == a.id }) { approvals.append(a) }
-            if notifyOnApproval {
+            if !replayed, notifyOnApproval {
                 Notifier.shared.approval(
                     sessionID: id, requestID: a.id,
                     title: "待审批 · \(a.tool)",
@@ -313,6 +657,7 @@ final class AppState {
         case "permission_result":
             let rid = p["request_id"].text
             approvals.removeAll { $0.id == rid }
+            pendingApprovalIDs.remove(rid)
             Notifier.shared.clearApproval(sessionID: id, requestID: rid)
         case "cost_notice":
             if notifyOnCost {
@@ -329,44 +674,214 @@ final class AppState {
                 Notifier.shared.failure(sessionID: id, title: "本轮未完成（\(status)）",
                                         body: p["stop_reason"].text)
             }
-            Task { await loadSnapshot(id); await refreshSessions() }
-        case "compressed", "compacting", "checkpoint_reverted", "worktree", "tasks", "todos":
+            if snapshot?["mode"].text == "PLAN", status != "failed",
+               !p["final_text"].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ui.planText = p["final_text"].text
+            }
+            // 轮末把本轮变更固化成历史范围，供改动面板切换（对应 B/S turnChanges）
+            // result 事件的 rounds=会话绝对轮次、turn_rounds=本轮轮数，回放与直播同源
+            if !turnFiles.isEmpty {
+                let df = DateFormatter()
+                df.dateFormat = "HH:mm"
+                turnHistory.insert(TurnChangeSet(time: df.string(from: Date()),
+                                                 rounds: p["turn_rounds"].intOr(0),
+                                                 endRound: p["rounds"].intOr(snapshot?["rounds"].intOr(0) ?? 0),
+                                                 files: turnFiles), at: 0)
+                if turnHistory.count > 30 { turnHistory.removeLast() }
+            }
+            if !(ui.chgScope == -2 && ui.changesMeta?["is_repo"].boolOr() == false) { ui.chgScope = -1 }
+            scheduleRefresh(id)
+        case "queue_changed":
+            scheduleRefresh(id)
+        case "plan_approved":
+            ui.planText = ""
+        case "compressed", "compacting", "checkpoint_reverted", "worktree":
             break
+        case "todos":
+            let arr = p["todos"].array.isEmpty ? p.array : p["todos"].array
+            if Self.debugEvents, let f = arr.first {
+                print("[dbg] todos rows=\(arr.count) pkeys=\(p.keys.joined(separator: ",")) firstKeys=\(f.keys.joined(separator: ",")) c0=[\(f["content"].text.prefix(24))]")
+            }
+            turnSteps = Self.steps(from: arr)
+        case "tasks":
+            // 台账字段是 content/status；dropped 保留在清单里（⊘ 划线），计数时排除
+            let all = p["tasks"].array
+            if Self.debugEvents, let f = all.first {
+                print("[dbg] tasks rows=\(all.count) empties=\(all.filter { $0["content"].text.isEmpty }.count) pkeys=\(p.keys.joined(separator: ",")) firstKeys=\(f.keys.joined(separator: ",")) c0=[\(f["content"].text.prefix(24))]")
+            }
+            if let tr = p["turn_start_round"].int { turnStartRound = tr }
+            tasks = all.map { TurnStep(status: $0["status"].text, text: $0["content"].text,
+                                       updatedRound: $0["updated_round"].intOr(0)) }
+                .filter { !$0.text.isEmpty }
+            turnTasks = scopedTasks
+        case "tool_result":
+            // change（before/after）挂在 tool_result 上，不在 tool_call
+            let ch = p["change"]
+            if ch.exists, !ch["path"].text.isEmpty {
+                let path = ch["path"].text
+                let (add, del) = TimelineItem.lineChangeStat(ch["before"].string ?? "", ch["after"].string ?? "")
+                if let i = turnFiles.firstIndex(where: { $0.path == path }) {
+                    turnFiles[i].add = add
+                    turnFiles[i].del = del
+                    turnFiles[i].before = ch["before"].string
+                    turnFiles[i].after = ch["after"].string
+                } else {
+                    turnFiles.append(TurnFile(path: path, add: add, del: del,
+                                              before: ch["before"].string, after: ch["after"].string))
+                }
+            }
+        case "user_message":
+            // B/S：queued 消息只进队列，不重置轮次统计
+            guard !p["queued"].boolOr() else { break }
+            turnSteps = []
+            turnTasks = []
+            turnStartRound = nil
+            turnFiles = []
+            ui.turnSummaryOpen = false
+            ui.allDetail = nil
         default:
             break
         }
     }
 
+    private static func steps(from rows: [J]) -> [TurnStep] {
+        rows.map { TurnStep(status: $0["status"].text,
+                            text: $0["content"].text.isEmpty ? $0["title"].text : $0["content"].text) }
+    }
+
     private func appendTimeline(_ name: String, _ p: J) {
+        // 历史回放：服务端把整段思考随 assistant message 落盘（thinking/thinking_ms），
+        // 先补一条已结束的「已思考」行，顺序与实时流一致（思考在工具调用之前）
+        if name == "message", p["role"].text == "assistant",
+           let t = TimelineItem.replayThinking(fromMessage: p, maxDetail: maxDetail) {
+            timeline.append(t)
+        }
         guard var item = TimelineItem.from(event: name, payload: p, maxDetail: maxDetail) else { return }
+        if name == "result" { item.turnFilesSnap = turnFiles }
         // 思考是逐字推的：同一条消息的 delta 合并成一行，否则时间线全是碎片
-        if name == "thinking", let mid = p["message_id"].string, lastThinkingID == mid, var last = timeline.last {
-            last.detail = TimelineItem.clip(last.detail + item.detail, maxDetail)
+        if name == "thinking", let mid = p["message_id"].text.isEmpty ? nil : p["message_id"].string,
+           lastThinkingID == mid, var last = timeline.last {
+            last.detail = TimelineItem.clip(last.detail + item.detail, 600)
+            last.fullText += item.payload["delta"].text.isEmpty ? item.payload["content"].text : item.payload["delta"].text
+            // 流式期间不置 endedAt：下一个非思考事件到达时才收口（对应 B/S closeThinking），
+            // 否则思考刚开始就被标成「已思考」，永远看不到「思考中…」
+            timeline[timeline.count - 1] = last
+            return
+        }
+        // 与 B/S errAgg 同款：同签名错误连续到达合并进最后一张错误卡并累计 ×N，避免刷屏
+        if name == "error", var last = timeline.last, last.event == "error",
+           last.endedAt == nil, TimelineItem.errorSig(last.payload) == TimelineItem.errorSig(item.payload) {
+            last.mergeCount += 1
+            last.payload = item.payload
+            last.detail = item.detail
+            last.fullText = item.fullText
+            last.level = item.level
+            last.ts = Date()
             timeline[timeline.count - 1] = last
             return
         }
         lastThinkingID = name == "thinking" ? p["message_id"].string : nil
+        if let last = timeline.last, last.endedAt == nil,
+           last.event == "thinking" || last.event == "error" {
+            timeline[timeline.count - 1].endedAt = Date()
+        }
+        // 与 B/S compactAgg 同款：连续 compressed 合并成一行 ×N，累计节省与压缩类型
+        // （compacting 按用户要求不入列，无需清理占位行）
+        if name == "compressed" {
+            if var last = timeline.last, last.event == "compressed", !last.aggKinds.isEmpty {
+                let cb = item.payload["before_tokens"].intOr(0)
+                let ca = item.payload["after_tokens"].intOr(0)
+                last.mergeCount += 1
+                last.aggSaved += max(0, cb - ca)
+                let k = TimelineItem.kindLabel(item.payload["kind"].text)
+                if !k.isEmpty && !last.aggKinds.contains(k) { last.aggKinds.append(k) }
+                last.payload = item.payload
+                last.title = TimelineItem.compactOutcomeText(count: last.mergeCount, saved: last.aggSaved,
+                                                             kinds: last.aggKinds, p: item.payload)
+                last.detail = item.detail
+                last.fullText = item.fullText
+                last.level = item.level
+                last.ts = Date()
+                timeline[timeline.count - 1] = last
+                return
+            }
+            let cb = item.payload["before_tokens"].intOr(0)
+            let ca = item.payload["after_tokens"].intOr(0)
+            item.aggSaved = max(0, cb - ca)
+            let k0 = item.payload["kind"].text
+            item.aggKinds = k0.isEmpty ? [] : [TimelineItem.kindLabel(k0)]
+        }
+        // 与 B/S 一致：tool_result 不单独成卡，回写进对应的 tool_call 卡（按 tool_use_id 配对）
+        if name == "tool_result" {
+            let tuid = p["tool_use_id"].text
+            let idx = timeline.lastIndex(where: { $0.event == "tool_call" && !$0.resulted
+                && (tuid.isEmpty || $0.toolUseID == nil || $0.toolUseID == tuid) })
+                ?? timeline.lastIndex(where: { $0.event == "tool_call" && !$0.resulted })
+            if let i = idx {
+                var it = timeline[i]
+                TimelineItem.applyResult(&it, p)
+                timeline[i] = it
+                return
+            }
+        }
+        // 子代理心跳按 task_id 聚合成一张可更新卡（对应 B/S paintSubAgent）
+        if name.hasPrefix("subagent_"), !p["task_id"].text.isEmpty {
+            let tid = p["task_id"].text
+            var idx = subIdx[tid].flatMap { i in
+                i < timeline.count && timeline[i].subID == tid ? i : nil
+            }
+            if idx == nil { idx = timeline.lastIndex(where: { $0.subID == tid }) }
+            if let i = idx {
+                subIdx[tid] = i
+                var it = timeline[i]
+                it.level = item.level
+                it.icon = item.icon
+                it.title = item.title
+                it.detail = item.detail
+                it.payload = item.payload
+                it.resulted = name == "subagent_done"
+                timeline[i] = it
+                return
+            }
+        }
         item.detail = TimelineItem.clip(item.detail, maxDetail)
         timeline.append(item)
-        if timeline.count > maxTimeline {
-            timeline.removeFirst(timeline.count - maxTimeline)
+        if let sid = item.subID { subIdx[sid] = timeline.count - 1 }
+        // 超限按批裁剪：逐条 removeFirst 会把回放拖成 O(n²)
+        if timeline.count > maxTimeline + 300 {
+            let drop = timeline.count - maxTimeline
+            timeline.removeFirst(drop)
+            subIdx = subIdx.compactMapValues { $0 >= drop ? $0 - drop : nil }
         }
     }
 
     // MARK: 交互
 
     func send() async {
-        guard let id = selectedID else { failure = "先选一个会话"; return }
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let images = ui.pendingImages.map(\.dataURL)
+        guard !raw.isEmpty || !images.isEmpty else { return }
+        let text = raw.isEmpty ? "（见附图）" : raw
+        // 与 Web 同款：无会话时直接发送即新建会话，「隔离」勾选决定是否用独立 worktree
+        if selectedID == nil {
+            var ws = ui.newWorkspace
+            if ws.isEmpty { ws = live.first?.workspace ?? "" }
+            guard !ws.isEmpty else { failure = "先选一个工作区"; return }
+            await createSession(workspace: ws, mode: ui.newMode, model: ui.newModel,
+                                isolation: ui.iso ? "worktree" : nil)
+        }
+        guard let id = selectedID else { return }
         input = ""
+        ui.pendingImages = []
+        ui.tlFollow = true
         sending = true
         defer { sending = false }
         do {
             if text.hasPrefix("/") {
                 _ = try await backend.slash(id, input: text)
             } else {
-                _ = try await backend.message(id, text: text)
+                _ = try await backend.message(id, text: text,
+                                              priority: ui.steer ? "HIGH" : "NORMAL", images: images)
             }
             await loadSnapshot(id)
         } catch {
@@ -379,25 +894,89 @@ final class AppState {
         do { _ = try await backend.interrupt(id) } catch { failure = error.localizedDescription }
     }
 
-    func decide(requestID: String, decision: String, scope: String) async {
-        guard let id = selectedID else { return }
-        await decide(sessionID: id, requestID: requestID, decision: decision, scope: scope)
+    func renameSession(_ id: String, _ title: String) async {
+        do { _ = try await backend.setTitle(id, title: title); await refreshSessions() }
+        catch { failure = error.localizedDescription }
     }
 
-    func decide(sessionID id: String, requestID: String, decision: String, scope: String) async {
-        let a = approvals.first { $0.id == requestID }
-        // 宽授权（整会话/本目录/永久）与危险命令走 Touch ID，防止误点横幅按钮
-        let wide = scope != "once"
-        if touchIDEnabled && BiometricGate.biometricsAvailable && (wide || (a?.isDangerous ?? false)) {
-            let ok = await BiometricGate.request(reason: "允许 \(a?.tool ?? "工具") · \(scope)")
-            if !ok {
-                failure = "Touch ID 未通过，已取消授权"
-                return
-            }
-        }
+    func setMeta(_ id: String, _ body: [String: Any]) async {
+        do { _ = try await backend.meta(id, body: body); await refreshSessions() }
+        catch { failure = error.localizedDescription }
+    }
+
+    func promote(queueID: String) async {
+        guard let id = selectedID else { return }
+        do { _ = try await backend.promoteQueued(id, queueID: queueID); await loadSnapshot(id) }
+        catch { failure = error.localizedDescription }
+    }
+
+    func dropQueue(queueID: String) async {
+        guard let id = selectedID else { return }
+        do { _ = try await backend.dropQueued(id, queueID: queueID); await loadSnapshot(id) }
+        catch { failure = error.localizedDescription }
+    }
+
+    func approvePlan() async {
+        guard let id = selectedID else { return }
+        do {
+            _ = try await backend.planApprove(id, body: [:])
+            ui.planText = ""
+            await loadSnapshot(id)
+            await refreshSessions()
+        } catch { failure = error.localizedDescription }
+    }
+
+    func commit(message: String, push: Bool) async {
+        guard let id = selectedID else { return }
+        let files = ui.changes.compactMap { $0["path"].string }
+        do {
+            _ = try await backend.gitCommit(id, body: ["files": files, "message": message, "push": push])
+            await loadGitDiff()
+        } catch { failure = error.localizedDescription }
+    }
+
+    func mergeWorktree() async {
+        guard let id = selectedID else { return }
+        do { _ = try await backend.worktreeMerge(id); await loadGitDiff(); await loadSnapshot(id) }
+        catch { failure = error.localizedDescription }
+    }
+
+    func discardWorktree() async {
+        guard let id = selectedID else { return }
+        do {
+            _ = try await backend.worktreeDiscard(id, body: ["force": true])
+            await loadGitDiff(); await loadSnapshot(id)
+        } catch { failure = error.localizedDescription }
+    }
+
+    func searchFiles(_ q: String) async {
+        guard let id = selectedID, !q.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        do {
+            let j = try await backend.fileSearch(id, q: q)
+            ui.fileResults = j["results"].array.isEmpty ? j.array : j["results"].array
+        } catch { failure = error.localizedDescription }
+    }
+
+    func exportTrajectoryData(_ id: String) async throws -> Data {
+        let j = try await backend.exportTrajectory(id)
+        return try JSONSerialization.data(withJSONObject: j.raw ?? NSNull(),
+                                          options: [.prettyPrinted, .sortedKeys])
+    }
+
+    private func pinnedFirst(_ xs: [SessionInfo]) -> [SessionInfo] {
+        xs.filter(\.pinned) + xs.filter { !$0.pinned }
+    }
+
+    func decide(requestID: String, decision: String, scope: String, reason: String? = nil) async {
+        guard let id = selectedID else { return }
+        await decide(sessionID: id, requestID: requestID, decision: decision, scope: scope, reason: reason)
+    }
+
+    func decide(sessionID id: String, requestID: String, decision: String, scope: String, reason: String? = nil) async {
         do {
             _ = try await backend.decide(id, requestID: requestID, decision: decision, scope: scope)
             approvals.removeAll { $0.id == requestID }
+            pendingApprovalIDs.remove(requestID)
             Notifier.shared.clearApproval(sessionID: id, requestID: requestID)
             await loadSnapshot(id)
             await refreshSessions()
@@ -426,6 +1005,30 @@ final class AppState {
 
     func deleteSession(_ id: String) async {
         do { _ = try await backend.deleteSession(id) } catch { failure = error.localizedDescription }
+        if selectedID == id { select(nil) }
+        await refreshSessions()
+    }
+
+    /// 加载历史会话：POST /reload 让原 id 重新变 live，再选中续看时间线
+    func loadSession(_ id: String) async {
+        do {
+            _ = try await backend.reload(id)
+            await refreshSessions()
+            if selectedID == id { await loadSnapshot(id) } else { select(id) }
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
+
+    func archiveSession(_ id: String) async {
+        do { _ = try await backend.archive(id) } catch { failure = error.localizedDescription }
+        if selectedID == id { select(nil) }
+        await refreshSessions()
+    }
+
+    /// 永久删除归档，不可恢复
+    func deleteArchived(_ id: String) async {
+        do { _ = try await backend.deleteArchive(id) } catch { failure = error.localizedDescription }
         if selectedID == id { select(nil) }
         await refreshSessions()
     }
@@ -470,7 +1073,17 @@ final class AppState {
             let j = try await backend.gitDiff(id, path: path)
             ui.changesMeta = j
             ui.changes = j["files"].array
-            if ui.changePath == nil, let first = ui.changes.first { selectChange(first) }
+            // 非 git 工作区：vs HEAD 永远无结果，默认展示全部历史变更（事件快照）
+            if j["is_repo"].boolOr() == false, !turnHistory.isEmpty {
+                if ui.chgScope == -1 || ui.chgScope == -2 {
+                    ui.chgScope = -2
+                    if ui.changePath == nil, let first = allHistoryFiles.first {
+                        selectAllHistoryChange(first.file, setIndex: first.set)
+                    }
+                }
+            } else if ui.changePath == nil, let first = ui.changes.first {
+                selectChange(first)
+            }
         } catch { failure = error.localizedDescription }
     }
 
@@ -479,6 +1092,61 @@ final class AppState {
         ui.changeBefore = f["before"].string ?? ""
         ui.changeAfter = f["after"].string ?? ""
     }
+
+    /// 本轮概览点文件：切到改动面板（本轮范围）并选中该文件的完整 diff
+    /// 事件流「对比」：直接把该工具调用的写前/写后快照投喂改动面板（对应 B/S openFileDiff）
+    func showItemDiff(_ it: TimelineItem) {
+        let ch = it.payload["change"]
+        let path = it.changePath ?? (ch.exists ? ch["path"].text : (it.filePath ?? ""))
+        ui.chgScope = -1
+        ui.tab = 3
+        ui.changePath = path
+        var before = it.before ?? ""
+        var after = it.after ?? ""
+        // B/S openFileDiff 同款 record || S.changes[path]：tool_call 配对丢失或 change 缺失时，
+        // 按路径回退到本轮快照 / 历史 result 卡里的完整写前写后内容
+        if before.isEmpty && after.isEmpty, !path.isEmpty {
+            let rec = turnFiles.first(where: { $0.path == path })
+                ?? timeline.reversed().compactMap { $0.turnFilesSnap.first(where: { $0.path == path }) }.first
+            before = rec?.before ?? ""
+            after = rec?.after ?? ""
+        }
+        ui.changeBefore = before
+        ui.changeAfter = after
+    }
+
+    func openTurnFile(_ f: TurnFile) {
+        ui.chgScope = -1
+        ui.tab = 3
+        Task {
+            await loadGitDiff()
+            if let hit = ui.changes.first(where: { $0["path"].text == f.path }) {
+                selectChange(hit)
+            } else {
+                ui.changePath = f.path
+                ui.changeBefore = f.before ?? ""
+                ui.changeAfter = f.after ?? ""
+                // 不在 vs HEAD 列表（非 git 工作区/已提交）：落到事件快照范围并补全整份源码
+                if let agg = allHistoryFiles.first(where: { $0.file.path == f.path }) {
+                    ui.chgScope = -2
+                    selectAllHistoryChange(agg.file, setIndex: agg.set)
+                }
+            }
+        }
+    }
+
+    // MARK: 本轮概览（对应 B/S turnSummary 的状态口径）
+
+    /// 最后一条用户消息之后的事件 = 本轮
+    var turnItems: [TimelineItem] {
+        guard let i = timeline.lastIndex(where: { $0.event == "user_message" }) else { return timeline }
+        return Array(timeline[(i + 1)...])
+    }
+    var turnHasTools: Bool { turnItems.contains { $0.event == "tool_call" } }
+    var turnFinished: Bool { turnItems.contains { $0.event == "result" } }
+    var turnFailureCount: Int { turnItems.filter { $0.event == "tool_result" && $0.okFlag == false }.count }
+    /// B/S：!hasTools && !tasks.length 时整条隐藏
+    var turnSummaryVisible: Bool { turnHasTools || !turnTasks.isEmpty }
 
     /// 检查点里某个文件：写前快照 vs 当前磁盘内容
     func loadCheckpointDiff(round: Int, path: String) async {
@@ -494,13 +1162,46 @@ final class AppState {
         } catch { failure = error.localizedDescription }
     }
 
-    /// 打开文件预览：按扩展名分流到 图片 / PDF / Markdown / 高亮代码
+    /// 打开文件预览：按扩展名分流到 图片 / PDF / Markdown / 高亮代码。
+    /// 失败不弹模态（与 B/S 一致）：路径可能已被重命名，按文件名检索兜底定位。
     func openFile(path: String) async {
         guard let id = selectedID else { return }
         ui.previewPath = path
         ui.previewData = nil
-        do { ui.previewData = try await backend.rawFile(id, path: path) }
-        catch { failure = error.localizedDescription }
+        ui.previewNote = ""
+        let ext = (path as NSString).pathExtension.lowercased()
+        do {
+            if ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp", "pdf"].contains(ext) {
+                ui.previewData = try await backend.rawFile(id, path: path)
+            } else {
+                let j = try await backend.fileContent(id, path: path)
+                ui.previewData = j["content"].text.data(using: .utf8)
+                if j["truncated"].boolOr() {
+                    ui.previewNote = "已截断：仅前 1MB（共 \(j["bytes"].text) 字节）"
+                }
+            }
+        } catch {
+            guard ui.previewPath == path else { return }
+            let msg = error.localizedDescription
+            let name = (path as NSString).lastPathComponent
+            if msg.contains("不存在"), name.count > 3,
+               let hit = try? await backend.fileSearch(id, q: name),
+               hit["entries"].array.filter({ !$0["dir"].boolOr() && $0["path"].text.hasSuffix(name) })
+                   .count == 1,
+               let found = hit["entries"].array.first(where: {
+                   !$0["dir"].boolOr() && $0["path"].text.hasSuffix(name)
+               }) {
+                let rel = found["path"].text
+                if rel != path {
+                    await openFile(path: rel)
+                    if ui.previewPath == rel {
+                        ui.previewNote = "原路径 \(path) 已不存在，按文件名定位到 \(rel)"
+                    }
+                    return
+                }
+            }
+            ui.previewNote = "预览失败：" + msg
+        }
     }
 
     func loadScreenshots() async {
@@ -523,7 +1224,10 @@ final class AppState {
 
     func loadTree(path: String = "", refresh: Bool = false) async {
         guard let id = selectedID else { return }
-        do { tree = try await backend.fileTree(id, path: path, refresh: refresh) }
+        do {
+            tree = try await backend.fileTree(id, path: path, refresh: refresh)
+            ui.filePath = path
+        }
         catch { failure = error.localizedDescription }
     }
 
@@ -558,6 +1262,269 @@ final class AppState {
         await refreshModels()
         await refreshSessions()
         select(old)
+    }
+
+    // MARK: 监控面板
+
+    func refreshMonitor() async {
+        do {
+            if let id = selectedID { ui.monitorTasks = (try await backend.tasks(id)).array }
+            else { ui.monitorTasks = [] }
+            ui.monitorTeams = (try await backend.teams()).array
+            ui.monitorNote = ""
+        } catch { ui.monitorNote = error.localizedDescription }
+    }
+
+    func interruptSession(_ id: String) async {
+        do {
+            _ = try await backend.interrupt(id)
+            await refreshMonitor()
+            await refreshSessions()
+        } catch { failure = error.localizedDescription }
+    }
+
+    // MARK: 排队消息编辑
+
+    func saveQueueEdit(queueID: String, text: String) async {
+        guard let id = selectedID else { return }
+        do {
+            let j = try await backend.queuedMessages(id, queueID: queueID, text: text)
+            ui.editingQueueID = nil
+            ui.queueDraft = ""
+            if !j["updated"].boolOr(true) { notice = "该消息已开始执行或已被移除，编辑未生效" }
+            await loadSnapshot(id)
+        } catch { failure = error.localizedDescription }
+    }
+
+    // MARK: 设置管理（模型 / MCP / Skills）
+
+    func loadManagement() async {
+        do {
+            let j = try await backend.models()
+            ui.mgModels = j["models"].array
+            ui.mgKeyDir = j["key_dir"].text
+        } catch { failure = error.localizedDescription }
+        do {
+            let j = try await backend.mcp()
+            ui.mgMCP = j["servers"].array
+            ui.mgMCPMeta = "工具 \(j["tool_count"].text) · 懒加载 \(j["lazy"].boolOr() ? "开" : "关")"
+        } catch { ui.mgMCP = []; ui.mgMCPMeta = error.localizedDescription }
+        if let id = selectedID {
+            do {
+                let j = try await backend.skills(id)
+                ui.mgSkills = j["skills"].array
+                ui.mgResident = j["resident"].text
+            } catch { ui.mgSkills = []; ui.mgResident = error.localizedDescription }
+        } else {
+            ui.mgSkills = []
+            ui.mgResident = "进入会话后可查看 Skills 目录"
+        }
+    }
+
+    func saveModelDraft() async {
+        let body: [String: Any] = [
+            "name": ui.mDraftName.trimmingCharacters(in: .whitespaces),
+            "base_url": ui.mDraftURL.trimmingCharacters(in: .whitespaces),
+            "context_window": Int(ui.mDraftWin) ?? 128_000,
+            "api_key_env": ui.mDraftEnv.trimmingCharacters(in: .whitespaces).isEmpty
+                ? "CODEAGENT_API_KEY" : ui.mDraftEnv.trimmingCharacters(in: .whitespaces),
+            "vision": ui.mDraftVis,
+        ]
+        do {
+            let j = try await backend.upsertModel(body)
+            ui.mgModels = j["models"].array
+            ui.modelFormOpen = false
+            ui.modelEditing = nil
+            await refreshModels()
+        } catch { failure = error.localizedDescription }
+    }
+
+    func deleteModelRow(_ name: String) async {
+        do {
+            let j = try await backend.deleteModel(name)
+            ui.mgModels = j["models"].array
+            await refreshModels()
+        } catch { failure = error.localizedDescription }
+    }
+
+    func saveMCPCDraft() async {
+        let name = ui.pDraftName.trimmingCharacters(in: .whitespaces)
+        var config: [String: Any] = [:]
+        let cmd = ui.pDraftCmd.trimmingCharacters(in: .whitespaces)
+        if !cmd.isEmpty {
+            config["command"] = cmd
+            config["args"] = ui.pDraftArgs.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        } else if !ui.pDraftURL.trimmingCharacters(in: .whitespaces).isEmpty {
+            config["url"] = ui.pDraftURL.trimmingCharacters(in: .whitespaces)
+            config["transport"] = "streamable-http"
+        } else {
+            failure = "MCP 保存失败：command 与 url 必填其一"
+            return
+        }
+        let envText = ui.pDraftEnv.trimmingCharacters(in: .whitespaces)
+        if !envText.isEmpty {
+            guard let d = envText.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+                failure = "MCP 保存失败：env 不是合法 JSON"
+                return
+            }
+            config["env"] = obj
+        }
+        if ui.pDraftDis { config["disabled"] = true }
+        do {
+            _ = try await backend.upsertMCP(name: name, config: config)
+            let j = try await backend.mcp()
+            ui.mgMCP = j["servers"].array
+            ui.mcpFormOpen = false
+            ui.mcpEditing = nil
+        } catch { failure = error.localizedDescription }
+    }
+
+    func deleteMCPRow(_ name: String) async {
+        do {
+            _ = try await backend.deleteMCP(name)
+            let j = try await backend.mcp()
+            ui.mgMCP = j["servers"].array
+        } catch { failure = error.localizedDescription }
+    }
+
+    func reconnectMCPRow(_ name: String) async {
+        do {
+            _ = try await backend.reconnectMCP(name)
+            let j = try await backend.mcp()
+            ui.mgMCP = j["servers"].array
+        } catch { failure = error.localizedDescription }
+    }
+
+    // MARK: 改动范围
+
+    /// 历史轮次的文件：先展示事件里的变更片段，再异步用写前快照拼出整份源文件对比
+    func selectHistoryChange(_ f: TurnFile) {
+        ui.changePath = f.path
+        ui.changeBefore = f.before ?? ""
+        ui.changeAfter = f.after ?? ""
+        Task { await historyFullSource(f.path) }
+    }
+
+    /// 全部历史变更（事件快照）：按最近轮次优先去重合并，供非 git 工作区展示
+    var allHistoryFiles: [(file: TurnFile, set: Int)] {
+        var seen = Set<String>()
+        var out: [(TurnFile, Int)] = []
+        for (i, t) in turnHistory.enumerated() {
+            for f in t.files where !seen.contains(f.path) {
+                seen.insert(f.path)
+                out.append((f, i))
+            }
+        }
+        return out
+    }
+
+    /// 聚合视图里选中文件：默认留在「全部变更」范围，快照补全用所属轮次
+    func selectAllHistoryChange(_ f: TurnFile, setIndex: Int) {
+        ui.changePath = f.path
+        ui.changeBefore = f.before ?? ""
+        ui.changeAfter = f.after ?? ""
+        Task { await historyFullSource(f.path, scope: setIndex) }
+    }
+
+    /// 事件快照只存变更 hunk，不含整份原文；这里按轮次区间取写前快照补全源文件
+    private func historyFullSource(_ path: String, scope: Int? = nil) async {
+        let idx = scope ?? ui.chgScope
+        guard let id = selectedID, idx >= 0, idx < turnHistory.count else { return }
+        let endRound = turnHistory[idx].endRound
+        let startRound = idx + 1 < turnHistory.count ? turnHistory[idx + 1].endRound : 0
+        guard endRound > 0 else { return }
+        let cps = ((try? await backend.checkpoints(id))?["checkpoints"].array ?? checkpoints)
+            .filter { cp in cp["files"].array.contains { $0["path"].text == path } }
+            .map { $0["round"].intOr(0) }
+            .sorted()
+        guard !cps.isEmpty else { return }
+        // 快照正文可能是占位（写入正文被移出上下文）或缺失（新建文件写前不存在），占位视为不可用
+        func realContent(_ round: Int) async -> String? {
+            guard let snap = try? await backend.checkpointContent(id, round: round, path: path),
+                  let c = snap["content"].string, !c.isEmpty,
+                  !c.contains("已省略：写入正文不在上下文") else { return nil }
+            return c
+        }
+        let inTurn = cps.filter { $0 > startRound && $0 <= endRound }
+        guard let firstWrite = inTurn.first, let lastWrite = inTurn.last else { return }
+        // before = 本轮首次写入的写前快照；新建文件写前不存在，空即正确值
+        var before: String? = await realContent(firstWrite)
+        if before == nil {
+            if let snap = try? await backend.checkpointContent(id, round: firstWrite, path: path),
+               snap["existed"].boolOr() == false {
+                before = ""
+            } else if let prev = cps.last(where: { $0 < firstWrite }) {
+                before = await realContent(prev)
+            }
+        }
+        // after = 本轮最后一次写入之后的第一份快照（= 下次写入前的内容）；无则取当前文件（已删除→空）
+        var after: String?
+        if let nxt = cps.first(where: { $0 > lastWrite }) {
+            after = await realContent(nxt)
+        }
+        if after == nil {
+            after = (try? await backend.fileContent(id, path: path))?["content"].string
+        }
+        guard ui.changePath == path else { return }
+        if let b = before, let a = after, b != a {
+            ui.changeBefore = b
+            ui.changeAfter = a
+            notice = "已加载整份源文件对比（第 \(firstWrite) 轮写前快照 → 第 \(lastWrite) 轮写后）"
+        } else {
+            notice = "该文件写前快照正文已被省略或文件已删除，保留事件级差异"
+        }
+    }
+
+    func closePreview() {
+        ui.previewPath = ""
+        ui.previewData = nil
+        ui.previewNote = ""
+        ui.previewBig = false
+    }
+
+    /// 智能对比：HEAD 里有基线就用 git；未入库/无基线回退最近一次写前快照
+    func diffFileSmart(path: String) async {
+        guard let id = selectedID else { return }
+        do {
+            let j = try await backend.gitDiff(id, path: path)
+            let files = j["files"].array
+            if let first = files.first, first["before"].exists, first["before"].raw is String {
+                ui.changesMeta = j
+                ui.changes = files
+                ui.chgScope = -1
+                selectChange(first)
+                ui.tab = 3
+                return
+            }
+            let cps = (try? await backend.checkpoints(id))?["checkpoints"].array ?? checkpoints
+            for cp in cps.reversed() {
+                let round = cp["round"].intOr(0)
+                guard round >= 1 else { continue }
+                if let snap = try? await backend.checkpointContent(id, round: round, path: path),
+                   snap["content"].exists {
+                    var current = ""
+                    if let j = try? await backend.fileContent(id, path: path) { current = j["content"].string ?? "" }
+                    ui.changePath = path
+                    ui.changeBefore = snap["content"].string ?? ""
+                    ui.changeAfter = current
+                    ui.changesMeta = nil
+                    ui.changes = []
+                    ui.tab = 3
+                    notice = "该文件未入库，已用第 \(round) 轮写前快照对比"
+                    return
+                }
+            }
+            if let first = files.first {
+                ui.changesMeta = j
+                ui.changes = files
+                ui.chgScope = -1
+                selectChange(first)
+            } else {
+                notice = "该文件相对 HEAD 无差异，也没有写前快照"
+            }
+            ui.tab = 3
+        } catch { failure = error.localizedDescription }
     }
 
     var pendingCount: Int { live.reduce(0) { $0 + $1.pending } }

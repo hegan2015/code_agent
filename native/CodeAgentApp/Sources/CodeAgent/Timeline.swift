@@ -4,13 +4,15 @@ extension TimelineItem {
     /// 把后端 31 类事件映射成时间线一行。噪音大的（token/budget/phase）不入列，交给头部状态显示。
     static func from(event: String, payload p: J, maxDetail: Int) -> TimelineItem? {
         // 逐字增量与每轮预算/阶段变化不入列：一次补发历史上万条，会把真正的事件挤出上限
-        if event == "token" || event == "budget" || event == "phase" { return nil }
+        // todos/tasks 与 B/S 一致不进事件流：只驱动「本轮概览」，过程行由 TodoWrite 工具卡呈现
+        // compacting 按用户要求不入列：只保留 compressed 结果行
+        if event == "token" || event == "budget" || event == "phase"
+            || event == "todos" || event == "tasks" || event == "compacting" { return nil }
         var level: Level = .info
         var icon = "•"
         var title = event
         var detail = ""
-        var before: String?
-        var after: String?
+        var full = ""
 
         switch event {
         case "session_start":
@@ -23,45 +25,47 @@ extension TimelineItem {
             icon = "↺"; title = "补发历史事件"
             detail = p["note"].text.isEmpty ? p["source"].text : p["note"].text
         case "user_message":
+            // B/S：排队中的用户消息只进队列面板，不成行、不切段
+            if p["queued"].boolOr() { return nil }
             icon = "🧑"; title = "你"; level = .info
             detail = clip(p["text"].text.isEmpty ? p["content"].text : p["text"].text, maxDetail)
         case "message":
             let role = p["role"].text
-            if role == "assistant" {
-                icon = "🤖"; title = "助手"; level = .info
-                detail = clip(p["content"].text, maxDetail)
-            } else if role == "tool" {
-                icon = "📄"; title = "工具输出"; level = .tool
-                detail = clip(p["content"].text, maxDetail)
-            } else {
-                icon = "💬"; title = role.isEmpty ? "消息" : role
-                detail = clip(p["content"].text, maxDetail)
+            let content = p["content"].text
+            // B/S 同款：只渲染有正文的 assistant 消息。空内容=纯工具调用消息，tool 回包也不单独成行
+            if role != "assistant" || content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return nil
             }
+            icon = "🤖"; title = "助手"; level = .info
+            detail = clip(content, maxDetail)
+            full = content
         case "thinking":
             icon = "💭"; title = "思考"; level = .think
             // 后端按 delta 逐字推，这里取 delta，连续几条由 appendTimeline 合并成一行
-            detail = clip(p["delta"].text.isEmpty ? p["content"].text : p["delta"].text, maxDetail)
+            let d = p["delta"].text.isEmpty ? p["content"].text : p["delta"].text
+            detail = clip(d, maxDetail)
+            full = d
         case "tool_call":
             let tool = p["name"].text.isEmpty ? p["tool"].text : p["name"].text
             icon = "🔧"; title = "第 \(p["round"].text) 轮 · \(tool)"; level = .tool
             detail = clip(argsSummary(p["args"]), maxDetail)
-            let ch = p["change"]
-            if ch.exists {
-                before = ch["before"].string
-                after = ch["after"].string
-            }
         case "tool_result":
             let ok = p["ok"].boolOr(true)
             icon = ok ? "✅" : "❌"; title = ok ? "工具完成" : "工具失败"; level = ok ? .ok : .error
             detail = clip(p["text"].text, maxDetail)
             if let ms = p["duration_ms"].int { detail += "\n耗时 \(ms) ms" }
         case "permission_ask":
-            icon = "⏸"; title = "待审批 · \(p["tool"].text)"; level = .warn
-            detail = "\(p["reason"].text)\n\(p["detail"].text)\n\(argsSummary(p["args"]))"
+            // B/S 同款：permission_ask 不进事件流，审批卡只出现在 #approvals 固定区（原生 ApprovalTray）
+            return nil
         case "permission_result":
             let d = p["decision"].text
-            icon = d == "allow" ? "👍" : "🚫"; title = "审批结果 · \(d)"; level = d == "allow" ? .ok : .warn
-            detail = "\(p["scope"].text) · \(p["by"].text)"
+            icon = d == "allow" ? "👍" : "🚫"; title = "权限判定"; level = d == "allow" ? .ok : .warn
+            var meta: [String] = []
+            if !p["by"].text.isEmpty { meta.append(p["by"].text) }
+            if !p["scope"].text.isEmpty { meta.append(p["scope"].text) }
+            if !p["layer"].text.isEmpty { meta.append("层 " + p["layer"].text) }
+            detail = [p["tool"].text, meta.joined(separator: " · "), p["reason"].text]
+                .filter { !$0.isEmpty }.joined(separator: "\n")
         case "cost_notice":
             icon = "¥"; title = "成本提醒"; level = .warn
             detail = p["message"].text.isEmpty ? p["note"].text : p["message"].text
@@ -70,39 +74,46 @@ extension TimelineItem {
             let from = p["from"].text
             let to = p["to"].text.isEmpty ? p["next"].text : p["to"].text
             detail = "\(from.isEmpty ? "" : from + " → ")\(to)\n\(p["reason"].text)\(p["note"].text)"
-        case "compacting":
-            icon = "♻️"; title = "压缩上下文"; level = .warn
-            detail = "占用 \(p["total"].text) tokens"
         case "compressed":
-            icon = "🗜"; title = "已压缩"; level = .warn
-            detail = "\(p["before"].text) → \(p["after"].text) tokens"
+            icon = "↓"
+            let cb = p["before_tokens"].intOr(0)
+            let ca = p["after_tokens"].intOr(0)
+            title = Self.compactOutcomeText(count: 1, saved: max(0, cb - ca),
+                                            kinds: p["kind"].text.isEmpty ? [] : [Self.kindLabel(p["kind"].text)],
+                                            p: p)
+            level = p["kind"].text.isEmpty || ca > cb ? .warn : .info
+            var lines: [String] = []
+            let smry = p["summary"].text
+            if !smry.isEmpty { lines.append(smry) }
+            let warn = p["warnings"].array.map { $0.text }.filter { !$0.isEmpty }
+            if !warn.isEmpty { lines.append("告警：" + warn.joined(separator: "；")) }
+            detail = lines.joined(separator: "\n")
+            full = detail
         case "error":
-            icon = "⚠️"; title = "错误"; level = .error
-            detail = clip(p["message"].text.isEmpty ? p["error"].text : p["message"].text, maxDetail)
+            icon = "⚠️"; title = "运行错误 · \(p["code"].text)"; level = .error
+            let msg = p["message"].text.isEmpty ? p["error"].text : p["message"].text
+            detail = msg + (p["recoverable"].boolOr(false) ? "（可恢复）" : "")
         case "result":
-            let status = p["status"].text
-            icon = status == "success" ? "🏁" : "⛔"
-            title = "本轮结束 · \(status)"; level = status == "success" ? .ok : .error
-            detail = """
-            \(p["stop_reason"].text) · \(p["turn_rounds"].text) 轮 · \
-            in \(p["prompt_tokens"].text) / out \(p["completion_tokens"].text) / cache \(p["cache_hit_tokens"].text)
-            \(clip(p["final_text"].text, 1200))
-            """
+            let status = p["status"].text.lowercased()
+            icon = status == "success" ? "🏁" : status == "partial" ? "⚠️" : "⛔"
+            title = "本轮结束"
+            level = status == "success" ? .ok : status == "partial" ? .warn : .error
+            // 与 B/S 一致：最终答复抽进「结果汇总」块，本卡只留 stop 与指标
+            detail = "stop=\(p["stop_reason"].text.isEmpty ? "unknown" : p["stop_reason"].text)"
         case "todos":
             icon = "☑️"; title = "TODO 更新"
             detail = todosText(p)
         case "tasks":
             icon = "🗂"; title = "任务台账"
             detail = tasksText(p)
-        case "subagent_start":
-            icon = "🤖"; title = "子代理启动 · \(p["type"].text)"; level = .info
-            detail = clip(p["prompt"].text, 600)
-        case "subagent_progress":
-            icon = "🤖"; title = "子代理进展"; level = .tool
-            detail = clip(p["text"].text, 800)
-        case "subagent_done":
-            icon = "🤖"; title = "子代理完成"; level = .ok
-            detail = clip(p["result"].text.isEmpty ? p["text"].text : p["result"].text, 1200)
+        case "subagent_start", "subagent_progress", "subagent_done":
+            icon = "🤖"
+            let desc = p["description"].text.isEmpty ? p["task_id"].text : p["description"].text
+            let status = subStatus(p)
+            title = "子代理 · \(desc) · \(Self.subLabel(status))"
+            level = ["completed": Level.ok, "failed": Level.error, "timeout": Level.error,
+                     "cancelled": Level.warn][status] ?? .tool
+            detail = Self.subagentText(p, status: status)
         case "worktree":
             icon = "🌿"; title = "worktree"; level = .info
             detail = "\(p["path"].text) \(p["branch"].text)"
@@ -117,7 +128,7 @@ extension TimelineItem {
             detail = clip(p["plan"].text, 1500)
         case "queue_changed":
             icon = "⏳"; title = "消息队列变化"
-            detail = "\(p["queue"].array.count) 条排队"
+            detail = "\(p["queued_messages"].array.count) 条排队"
         case "command_result":
             icon = "⌘"; title = "斜杠命令"
             detail = clip(p["output"].text.isEmpty ? p["text"].text : p["output"].text, maxDetail)
@@ -126,14 +137,263 @@ extension TimelineItem {
             detail = clip(String(describing: p.dict), 400)
         }
 
-        return TimelineItem(id: UUID(), ts: Date(), event: event, level: level, icon: icon,
-                            title: title, detail: detail, payload: p,
-                            before: before, after: after, collapsed: detail.count > 400)
+        return item(event: event, p: p, level: level, icon: icon, title: title, detail: detail,
+                    maxDetail: maxDetail, full: full)
+    }
+
+    private static func item(event: String, p: J, level: Level, icon: String, title: String,
+                             detail: String, maxDetail: Int, full: String = "") -> TimelineItem {
+        // 回放事件带落盘 ts：按事件时间还原耗时（B/S replayClock 同口径），实时事件用墙钟
+        var it = TimelineItem(id: UUID(), ts: eventTime(p) ?? Date(), event: event, level: level, icon: icon,
+                              title: title, detail: detail, payload: p,
+                              before: nil, after: nil, collapsed: detail.count > 400)
+        it.fullText = full
+        if event == "tool_call" {
+            it.toolName = p["name"].text.isEmpty ? p["tool"].text : p["name"].text
+            it.toolUseID = p["tool_use_id"].text.isEmpty ? nil : p["tool_use_id"].text
+            it.roundNo = p["round"].intOr(0)
+        }
+        if event.hasPrefix("subagent_"), !p["task_id"].text.isEmpty { it.subID = p["task_id"].text }
+        return it
+    }
+
+    /// 回放时从 assistant message 的 thinking/thinking_ms 重建「已思考」行
+    /// （服务端不逐条落 thinking 增量，只把整段思考挂在消息上）
+    static func replayThinking(fromMessage p: J, maxDetail: Int) -> TimelineItem? {
+        let text = p["thinking"].text
+        guard !text.isEmpty else { return nil }
+        guard var t = from(event: "thinking",
+                           payload: J(["delta": text, "message_id": p["message_id"].text]),
+                           maxDetail: maxDetail) else { return nil }
+        let end = eventTime(p) ?? Date()
+        t.ts = end.addingTimeInterval(-Double(p["thinking_ms"].intOr(0)) / 1000)
+        t.endedAt = end
+        return t
+    }
+
+    /// tool_result 回写进配对的 tool_call 行（对应 B/S S.cards[tool_use_id] 更新）
+    static func applyResult(_ it: inout TimelineItem, _ p: J) {
+        let ok = p["ok"].boolOr(true)
+        it.resulted = true
+        it.okFlag = ok
+        it.level = ok ? .ok : .error
+        it.durationMs = p["duration_ms"].int
+        it.resultAt = eventTime(p) ?? Date()
+        it.resultText = p["text"].string
+        it.truncatedFlag = p["truncated"].boolOr(false)
+        let dur = it.durationMs.map { " · \($0)ms" } ?? ""
+        let out = clip(p["text"].text, 300)
+        it.detail = it.detail + "\n" + (ok ? "✓" : "✗") + dur + (out.isEmpty ? "" : "\n" + out)
+        let ch = p["change"]
+        if ch.exists {
+            it.changePath = ch["path"].string
+            it.before = ch["before"].string
+            it.after = ch["after"].string
+            // 只为卡头 +/- 徽标计数：回放时对整份文件做 LCS（O(行数²) DP）会把主线程拖垮，
+            // 与 Web 一致按公共前后缀统计；精细对齐留给展开后 DiffViewer 现算
+            let (add, del) = Self.lineChangeStat(ch["before"].string ?? "", ch["after"].string ?? "")
+            it.addLines = add
+            it.delLines = del
+        }
+    }
+
+    /// 公共前后缀行匹配后的增删行数（B/S diffLineArrays 同口径），O(行数)
+    static func lineChangeStat(_ a: String, _ b: String) -> (add: Int, del: Int) {
+        let xs = a.isEmpty ? [] : a.components(separatedBy: "\n")
+        let ys = b.isEmpty ? [] : b.components(separatedBy: "\n")
+        let m = min(xs.count, ys.count)
+        var p = 0
+        while p < m, xs[p] == ys[p] { p += 1 }
+        var s = 0
+        while s < m - p, xs[xs.count - 1 - s] == ys[ys.count - 1 - s] { s += 1 }
+        return (ys.count - p - s, xs.count - p - s)
+    }
+
+    /// B/S TOOL_LABELS 同款中文工具名
+    static func toolLabel(_ name: String) -> String {
+        switch name {
+        case "WriteFile", "Write": return "写入文件"
+        case "EditFile", "Edit": return "编辑文件"
+        case "ReadFile", "Read": return "读取文件"
+        case "Bash", "Shell": return "终端命令"
+        case "Glob": return "搜索文件"
+        case "Grep": return "搜索内容"
+        case "WebFetch": return "抓取网页"
+        case "WebSearch": return "联网搜索"
+        case "Task": return "子任务"
+        case "Browser": return "浏览器"
+        case "TodoWrite", "TodoList": return "更新待办"
+        default: return name
+        }
+    }
+
+    /// B/S argSummary 同款单行参数摘要
+    static func webArgSummary(name: String, _ args: J) -> String {
+        if !args["command"].isNull { return clip1(args["command"].text, 80) }
+        if !args["pattern"].isNull { return args["pattern"].text }
+        if !args["file_path"].isNull { return args["file_path"].text }
+        if !args["path"].isNull { return args["path"].text }
+        if !args["url"].isNull { return args["url"].text }
+        if !args["todos"].array.isEmpty { return "\(args["todos"].array.count) 项" }
+        if !args["operations"].array.isEmpty {
+            let first = args["operations"].array[0]
+            let hint = first["content"].text.isEmpty ? first.string ?? "" : first["content"].text
+            return "\(args["operations"].array.count) 项" + (hint.isEmpty ? "" : " · " + clip1(hint, 40))
+        }
+        if !args["action"].isNull { return args["action"].text }
+        let k = args.dict.keys.sorted()
+        guard let k0 = k.first else { return "" }
+        let v = args[k0]
+        let text: String
+        if !v.array.isEmpty { text = "\(v.array.count) 项" }
+        else if v.raw is [String: Any] { text = "\(v.keys.count) 个字段" }
+        else { text = v.text }
+        return k0 + "=" + clip1(text, 60)
+    }
+
+    static func clip1(_ s: String, _ max: Int) -> String {
+        s.count > max ? String(s.prefix(max)) : s
+    }
+
+    /// B/S thinkSnippet 同款：压平取前 72 字
+    static func thinkSnippet(_ s: String) -> String {
+        let flat = s.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+        return flat.count > 72 ? String(flat.prefix(72)) + "…" : flat
+    }
+
+    /// B/S errAgg 同款签名：code + 消息（网关 request_id 每次不同，UUID 先归一化再比较）
+    static func errorSig(_ p: J) -> String {
+        let code = p["code"].text.isEmpty ? "ERROR" : p["code"].text
+        let msg = p["message"].text.isEmpty ? p["error"].text : p["message"].text
+        guard let re = try? NSRegularExpression(
+            pattern: "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            options: [.caseInsensitive]) else { return code + "\u{1}" + msg }
+        let range = NSRange(msg.startIndex..., in: msg)
+        return code + "\u{1}" + re.stringByReplacingMatches(in: msg, range: range, withTemplate: "<id>")
+    }
+
+    /// 子代理状态：done 事件的终态在 summary.status 里
+    static func subStatus(_ p: J) -> String {
+        let s = p["summary"]["status"].text
+        return s.isEmpty ? p["status"].text : s
+    }
+
+    static func subLabel(_ status: String) -> String {
+        switch status {
+        case "queued": return "排队中"
+        case "running": return "运行中"
+        case "completed": return "已完成"
+        case "failed": return "失败"
+        case "timeout": return "超时"
+        case "cancelled": return "已取消"
+        default: return status.isEmpty ? "运行中" : status
+        }
+    }
+
+    /// 子代理卡正文：与 B/S paintSubAgent 同构（meta 行 + 动态 + 工具 + 变更文件 + 待解决问题）
+    static func subagentText(_ p: J, status: String) -> String {
+        let sum = p["summary"]
+        let round = sum["usage"]["rounds"].intOr(p["round"].intOr(0))
+        let maxR = p["max_rounds"].intOr(30)
+        let tokens = (sum["usage"]["prompt_tokens"].doubleOr() + sum["usage"]["completion_tokens"].doubleOr()
+                      + p["prompt_tokens"].doubleOr() + p["completion_tokens"].doubleOr()).rounded()
+        var lines: [String] = [
+            "\(p["task_id"].text) · \(p["type"].text.isEmpty ? "子任务" : p["type"].text)"
+                + " · 轮 \(round)/\(maxR)"
+                + " · 工具 \(p["completed_tools"].intOr(0))"
+                + (p["failed_tools"].intOr(0) > 0 ? "/\(p["failed_tools"].intOr(0)) 失败" : "")
+                + " · Token \(Int(tokens))"
+                + " · \(String(format: "%.1f", p["elapsed_ms"].doubleOr(0) / 1000))s"
+        ]
+        let activity = sum["conclusion"].text.isEmpty
+            ? (p["error"].text.isEmpty ? p["activity"].text : p["error"].text)
+            : sum["conclusion"].text
+        if !activity.isEmpty { lines.append(clip(activity, 600)) }
+        var bits: [String] = []
+        if !p["current_tool"].text.isEmpty { bits.append("当前工具：\(p["current_tool"].text)") }
+        if !p["last_tool"].text.isEmpty { bits.append("最近工具：\(p["last_tool"].text)") }
+        if !p["workspace"].text.isEmpty { bits.append("工作区：\(p["workspace"].text)") }
+        if !bits.isEmpty { lines.append(bits.joined(separator: " · ")) }
+        let changed = sum["changed_files"].array.isEmpty ? p["changed_files"].array : sum["changed_files"].array
+        if !changed.isEmpty {
+            let names = changed.map { J($0)["path"].text.isEmpty ? J($0).string ?? String(describing: $0) : J($0)["path"].text }
+            lines.append("修改文件 \(names.count)：\n" + clip(names.joined(separator: "\n"), 600))
+        }
+        let open = sum["open_questions"].array
+        if !open.isEmpty {
+            lines.append("待解决问题 \(open.count)：\n" + clip(open.map { $0.string ?? String(describing: $0) }.joined(separator: "\n"), 400))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    // 回放 20 万条事件时逐条 new 一个 ISO8601DateFormatter 会拖垮主线程，共享单例
+    private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    /// 事件落盘时间（replay 事件才有），解析失败返回 nil
+    static func eventTime(_ p: J) -> Date? {
+        let raw = p["ts"].text
+        guard !raw.isEmpty else { return nil }
+        return isoFrac.date(from: raw) ?? isoPlain.date(from: raw)
     }
 
     static func clip(_ s: String, _ max: Int) -> String {
-        guard s.count > max else { return s }
-        return String(s.prefix(max)) + "\n…（截断 \(s.count - max) 字符）"
+        // 字符数 ≥ 字节数/4，字节都不超必然不用截断：避开长串的 ICU 字素计数
+        if s.utf8.count <= max { return s }
+        var end = s.startIndex
+        var n = 0
+        while end < s.endIndex, n < max { end = s.index(after: end); n += 1 }
+        return String(s[..<end]) + "\n…（截断 \(s.count - max) 字符）"
+    }
+
+    static func fmtTok(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
+        return n >= 1000 ? String(format: "%.1fk", Double(n) / 1000) : "\(n)"
+    }
+
+    /// B/S kindLabel 同款：evict→降级、summary→摘要、manual→手动
+    static func kindLabel(_ raw: String) -> String {
+        switch raw {
+        case "evict": return "降级"
+        case "summary": return "摘要"
+        case "manual": return "手动"
+        default: return raw
+        }
+    }
+
+    /// B/S compactOutcomeLine 同款文案（单条 / ×N 合并 / 仅告警）
+    static func compactOutcomeText(count: Int, saved: Int, kinds: [String], p: J) -> String {
+        let cb = p["before_tokens"].intOr(0)
+        let ca = p["after_tokens"].intOr(0)
+        if kinds.isEmpty {
+            return "上下文压缩告警 · \(fmtTok(cb)) → \(fmtTok(ca)) tokens"
+        }
+        let merged = p["merged_previous_summary"].boolOr(false)
+        if count > 1 {
+            return "上下文压缩 ×\(count) · \(kinds.joined(separator: "/")) · 累计节省 \(fmtTok(max(0, saved))) tokens"
+                + " · 最新 \(fmtTok(cb)) → \(fmtTok(ca))"
+                + (merged ? " · 已合并历史摘要" : "")
+        }
+        return "上下文压缩 · \(kinds.joined(separator: "/")) · \(fmtTok(cb)) → \(fmtTok(ca)) tokens"
+            + "（\(ca > cb ? "增加" : "节省") \(fmtTok(abs(cb - ca)))）"
+            + (merged ? " · 已合并历史摘要" : "")
+    }
+
+    /// 事件附带的文件路径（tool_call 的 args.file_path / args.path），时间线里渲染成可点链接
+    var filePath: String? {
+        let args = payload["args"]
+        if !args["file_path"].text.isEmpty { return args["file_path"].text }
+        if event == "tool_call", !args["path"].text.isEmpty { return args["path"].text }
+        if event == "worktree", !payload["path"].text.isEmpty { return payload["path"].text }
+        return nil
     }
 
     /// 工具参数摘要：Bash 显示命令，文件类显示路径，其余按键值截断。

@@ -54,7 +54,7 @@ enum Highlight {
     static func attributed(_ raw: String, path: String) -> AttributedString {
         let text = raw.count > maxChars ? String(raw.prefix(maxChars)) + "\n…（过长，仅着色前 20 万字符）" : raw
         var out = AttributedString(text)
-        out.foregroundColor = DS.text
+        out.foregroundColor = DS.fg
         let ns = text as NSString
 
         func apply(_ pattern: String, _ color: Color, _ options: NSRegularExpression.Options = []) {
@@ -67,23 +67,23 @@ enum Highlight {
         }
 
         // 注释
-        apply("#[^\\n]*", DS.faint)
-        apply("//[^\\n]*", DS.faint)
-        apply("/\\*[\\s\\S]*?\\*/", DS.faint)
-        apply("\"\"\"[\\s\\S]*?\"\"\"", Color.orange.opacity(0.9))
+        apply("#[^\\n]*", DS.dim2)
+        apply("//[^\\n]*", DS.dim2)
+        apply("/\\*[\\s\\S]*?\\*/", DS.dim2)
+        apply("\"\"\"[\\s\\S]*?\"\"\"", DS.tokLiteral)
         // 字符串
-        apply("\"(?:[^\"\\\\\\n]|\\\\.)*\"", Color.orange.opacity(0.95))
-        apply("'(?:[^'\\\\\\n]|\\\\.)*'", Color.orange.opacity(0.95))
+        apply("\"(?:[^\"\\\\\\n]|\\\\.)*\"", DS.tokString)
+        apply("'(?:[^'\\\\\\n]|\\\\.)*'", DS.tokString)
         // 数字
-        apply("\\b\\d+(?:\\.\\d+)?\\b", Color(nsColor: .systemTeal))
+        apply("\\b\\d+(?:\\.\\d+)?\\b", DS.tokNumber)
         // 关键字
         let kws = keywordsFor(path)
         if !kws.isEmpty {
-            apply("\\b(" + kws.joined(separator: "|") + ")\\b", Color.accentColor)
+            apply("\\b(" + kws.joined(separator: "|") + ")\\b", DS.accent2)
         }
         // Markdown 标题
         if (path as NSString).pathExtension.lowercased() == "md" {
-            apply("(?m)^#{1,6}[^\\n]*", Color.accentColor)
+            apply("(?m)^#{1,6}[^\\n]*", DS.accent2)
         }
         return out
     }
@@ -94,33 +94,43 @@ struct CodeText: View {
     let path: String
     var numbered: Bool = true
 
+    /// 按行渲染并自动换行：此前横向 ScrollView 会把长行裁在窗口边缘，
+    /// 且行号列（固定 16pt/行）与正文行高错位，看起来像“只有一半”。
     var body: some View {
-        ScrollView([.horizontal, .vertical]) {
-            HStack(alignment: .top, spacing: 0) {
-                if numbered {
-                    VStack(alignment: .trailing, spacing: 0) {
-                        ForEach(1...max(1, lineCount), id: \.self) { n in
-                            Text("\(n)")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(DS.faint)
-                                .frame(height: 15)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(0..<min(lineCount, 50_000), id: \.self) { i in
+                    HStack(alignment: .top, spacing: 0) {
+                        if numbered {
+                            Text("\(i + 1)")
+                                .font(DS.mono(11))
+                                .foregroundStyle(DS.dim2)
+                                .frame(width: 46, alignment: .trailing)
+                                .padding(.trailing, 8)
+                                .background(DS.bg)
                         }
+                        Text(Highlight.attributed(String(lines[i]), path: path))
+                            .font(DS.mono(12))
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 10)
                     }
-                    .padding(.horizontal, 8).padding(.top, 10)
-                    .background(DS.line.opacity(0.12))
+                    .padding(.vertical, 1)
                 }
-                Text(Highlight.attributed(text, path: path))
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 10).padding(.vertical, 10)
             }
+            .padding(.vertical, 8)
         }
-        .background(DS.surface)
+        .background(DS.bg2)
+    }
+
+    private var lines: [Substring] {
+        text.split(separator: "\n", omittingEmptySubsequences: false)
     }
 
     private var lineCount: Int {
-        min(text.split(separator: "\n", omittingEmptySubsequences: false).count, 20_000)
+        min(lines.count, 20_000)
     }
 }
 
@@ -137,7 +147,7 @@ struct PDFKitView: NSViewRepresentable {
         let v = PDFView()
         v.autoScales = true
         v.displayMode = .singlePageContinuous
-        v.backgroundColor = NSColor(DS.sunken)
+        v.backgroundColor = NSColor(DS.bg)
         return v
     }
 
@@ -152,13 +162,19 @@ struct PDFKitView: NSViewRepresentable {
 struct FilePreview: View {
     let path: String
     let data: Data?
+    var note: String = ""
+    var mdRender = true
 
     private var ext: String { (path as NSString).pathExtension.lowercased() }
 
     var body: some View {
         Group {
             if data == nil {
-                placeholder("doc.questionmark", "选左侧文件查看内容", DS.faint)
+                VStack(spacing: DS.gapS) {
+                    placeholder(path.isEmpty || note.isEmpty ? "doc.questionmark" : "exclamationmark.triangle",
+                               note.isEmpty ? "选左侧文件查看内容" : note,
+                               note.isEmpty ? DS.faint : (note.hasPrefix("预览失败") ? DS.err : DS.warn))
+                }
             } else if ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp"].contains(ext),
                       let img = NSImage(data: data!) {
                 ScrollView([.horizontal, .vertical]) {
@@ -168,12 +184,26 @@ struct FilePreview: View {
                 .background(DS.sunken.opacity(0.4))
             } else if ext == "pdf" {
                 PDFKitView(data: data!)
+            } else if !mdRender {
+                plainSource
             } else if ext == "md" || ext == "markdown" {
                 markdown
             } else {
                 CodeText(text: decoded, path: path)
             }
         }
+    }
+
+    private var plainSource: some View {
+        ScrollView([.horizontal, .vertical]) {
+            Text(decoded)
+                .font(DS.mono(12))
+                .foregroundStyle(DS.fg)
+                .textSelection(.enabled)
+                .padding(DS.gapM)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(DS.sunken.opacity(0.3))
     }
 
     private var decoded: String {
@@ -188,20 +218,12 @@ struct FilePreview: View {
                     Text("渲染").font(.system(size: 10, weight: .semibold)).foregroundStyle(DS.faint)
                     Spacer()
                 }
-                Text(markdownText)
-                    .font(.system(.body))
-                    .foregroundStyle(DS.text)
-                    .textSelection(.enabled)
+                MDBlocksView(source: decoded)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(DS.gapL)
         }
         .background(DS.surface)
-    }
-
-    private var markdownText: AttributedString {
-        let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: decoded, options: opts)) ?? AttributedString(decoded)
     }
 
     private func placeholder(_ symbol: String, _ text: String, _ color: Color) -> some View {
@@ -214,7 +236,7 @@ struct FilePreview: View {
     }
 }
 
-// MARK: - Diff 视图（行内 / 并排）
+// MARK: - Diff 视图（行内 / 并排 × 全部 / 仅变更）
 
 enum DiffMode: String, CaseIterable, Identifiable {
     case unified = "行内"
@@ -235,36 +257,46 @@ struct DiffViewer: View {
     let before: String
     let after: String
     var mode: DiffMode = .unified
+    var onlyChanged: Bool = false
     var maxHeight: CGFloat = 420
+    /// 换文件/换轮次/换对比范围时重建滚动容器：SwiftUI 会保留旧滚动偏移，
+    /// 不重置就会落在上一个文件的中段（Web 每次整块重渲染，从文件头/首个改动开始）
+    var resetKey: String = ""
 
     var body: some View {
-        let rows = Self.build(before, after)
+        let all = Self.build(before, after)
+        let rows = onlyChanged ? all.filter { $0.mark != " " } : all
         VStack(alignment: .leading, spacing: 0) {
             header(rows)
-            ScrollView([.horizontal, .vertical]) {
+            // 并排模式禁横向滚动：两列各占一半宽度、长行折行，否则右列（源文件写后）被推出屏外
+            ScrollView(mode == .split ? .vertical : [.horizontal, .vertical]) {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(rows) { r in row(r) }
                 }
                 .padding(.vertical, 4)
+                .frame(maxWidth: .infinity)
             }
+            .id("\(resetKey)|\(mode.rawValue)|\(onlyChanged)")
             .frame(maxHeight: maxHeight)
         }
-        .background(DS.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(DS.line, lineWidth: 1))
+        .background(DS.bg2, in: RoundedRectangle(cornerRadius: DS.rMD, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: DS.rMD, style: .continuous).stroke(DS.line, lineWidth: 1))
     }
 
     private func header(_ rows: [DiffLine]) -> some View {
         let add = rows.filter { $0.mark == "+" }.count
         let del = rows.filter { $0.mark == "-" }.count
         return HStack(spacing: DS.gapS) {
-            Image(systemName: "plusminus.circle").font(.system(size: 11)).foregroundStyle(DS.sub)
-            Text("+\(add)  −\(del)").font(.system(size: 11, design: .monospaced).weight(.medium))
-                .foregroundStyle(DS.sub)
-            Text(mode == .split ? "并排对比" : "行内对比").font(.system(size: 10)).foregroundStyle(DS.faint)
+            Image(systemName: "plusminus.circle").font(.system(size: 11)).foregroundStyle(DS.dim)
+            Text("+\(add)").font(DS.mono(11, .bold)).foregroundStyle(DS.addText2)
+            Text("−\(del)").font(DS.mono(11, .bold)).foregroundStyle(DS.delText2)
+            Text(mode == .split ? "并排对比" : "行内对比")
+                .font(DS.mono(10)).foregroundStyle(DS.dim2)
+            if onlyChanged { Text("仅变更").font(DS.mono(10)).foregroundStyle(DS.dim2) }
             Spacer()
         }
-        .padding(.horizontal, 9).padding(.vertical, 5)
-        .background(DS.line.opacity(0.16))
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(DS.panel2)
     }
 
     @ViewBuilder
@@ -272,22 +304,22 @@ struct DiffViewer: View {
         if mode == .split {
             HStack(alignment: .top, spacing: 0) {
                 cell(r.left, mark: r.mark == "+" ? " " : r.mark, no: r.leftNo,
-                     color: r.mark == "-" ? .red : DS.sub,
-                     bg: r.mark == "-" ? Color.red.opacity(0.09) : Color.clear)
+                     color: r.mark == "-" ? DS.delText : DS.fg,
+                     bg: r.mark == "-" ? DS.err.opacity(0.13) : Color.clear)
                 Rectangle().fill(DS.line).frame(width: 1)
                 cell(r.right, mark: r.mark == "-" ? " " : r.mark, no: r.rightNo,
-                     color: r.mark == "+" ? .green : DS.sub,
-                     bg: r.mark == "+" ? Color.green.opacity(0.09) : Color.clear)
+                     color: r.mark == "+" ? DS.addText : DS.fg,
+                     bg: r.mark == "+" ? DS.ok.opacity(0.13) : Color.clear)
             }
         } else {
             HStack(alignment: .top, spacing: 6) {
                 Text(r.mark == " " ? "" : r.mark)
-                    .font(.system(size: 11, design: .monospaced).weight(.bold))
+                    .font(DS.mono(11, .bold))
                     .foregroundStyle(markColor(r.mark))
                     .frame(width: 12, alignment: .trailing)
                 Text(r.left.isEmpty ? r.right : r.left)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundStyle(r.mark == " " ? DS.sub : markColor(r.mark))
+                    .font(DS.mono(12))
+                    .foregroundStyle(r.mark == " " ? DS.fg : markColor(r.mark))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -299,11 +331,11 @@ struct DiffViewer: View {
     private func cell(_ text: String, mark: String, no: Int?, color: Color, bg: Color) -> some View {
         HStack(alignment: .top, spacing: 5) {
             Text(no.map(String.init) ?? "")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(DS.faint)
+                .font(DS.mono(10))
+                .foregroundStyle(DS.dim2)
                 .frame(width: 30, alignment: .trailing)
             Text(text)
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(DS.mono(12))
                 .foregroundStyle(color)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -314,16 +346,16 @@ struct DiffViewer: View {
 
     private func markColor(_ m: String) -> Color {
         switch m {
-        case "+": return .green
-        case "-": return .red
-        default: return DS.sub
+        case "+": return DS.addText
+        case "-": return DS.delText
+        default: return DS.dim
         }
     }
 
     private func bgColor(_ m: String) -> Color {
         switch m {
-        case "+": return Color.green.opacity(0.09)
-        case "-": return Color.red.opacity(0.09)
+        case "+": return DS.ok.opacity(0.13)
+        case "-": return DS.err.opacity(0.13)
         default: return Color.clear
         }
     }

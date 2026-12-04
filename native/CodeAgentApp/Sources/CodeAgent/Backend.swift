@@ -91,6 +91,8 @@ final class Backend {
     }
 
     func deleteSession(_ id: String) async throws -> J { try await request("api/sessions/\(id)", method: "DELETE") }
+    /// 历史会话就地加载：原 id 续写同一轨迹，不复制新会话
+    func reload(_ id: String) async throws -> J { try await request("api/sessions/\(id)/reload", method: "POST") }
     func archive(_ id: String) async throws -> J { try await request("api/sessions/\(id)/archive", method: "POST") }
     func unarchive(_ id: String) async throws -> J { try await request("api/sessions/\(id)/unarchive", method: "POST") }
     func deleteArchive(_ id: String) async throws -> J { try await request("api/archive/\(id)", method: "DELETE") }
@@ -112,6 +114,10 @@ final class Backend {
         try await request("api/sessions/\(id)/commands", method: "POST", body: ["input": input])
     }
 
+    func commands(_ id: String) async throws -> [J] {
+        (try await request("api/commands", query: ["session_id": id]))["commands"].array
+    }
+
     func settings(_ id: String) async throws -> J { try await request("api/sessions/\(id)/settings") }
 
     func updateSettings(_ id: String, body: [String: Any]) async throws -> J {
@@ -120,6 +126,10 @@ final class Backend {
 
     func setTitle(_ id: String, title: String) async throws -> J {
         try await request("api/sessions/\(id)/title", method: "POST", body: ["title": title])
+    }
+
+    func meta(_ id: String, body: [String: Any]) async throws -> J {
+        try await request("api/sessions/\(id)/meta", method: "POST", body: body)
     }
 
     func queuedMessages(_ id: String, queueID: String, text: String) async throws -> J {
@@ -159,11 +169,23 @@ final class Backend {
         try await request("api/settings", method: "POST", body: body)
     }
     func slashCommands() async throws -> J { try await request("api/commands") }
-    func skills() async throws -> J { try await request("api/skills") }
+    func skills(_ id: String) async throws -> J { try await request("api/skills", query: ["session_id": id]) }
     func teams() async throws -> J { try await request("api/teams") }
     func mcp() async throws -> J { try await request("api/mcp") }
     func reconnectMCP(_ server: String) async throws -> J {
-        try await request("api/mcp/\(server)/reconnect", method: "POST")
+        try await request("api/mcp/\(server.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? server)/reconnect", method: "POST")
+    }
+    func upsertModel(_ body: [String: Any]) async throws -> J {
+        try await request("api/models", method: "POST", body: body)
+    }
+    func deleteModel(_ name: String) async throws -> J {
+        try await request("api/models/\(name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name)", method: "DELETE")
+    }
+    func upsertMCP(name: String, config: [String: Any]) async throws -> J {
+        try await request("api/mcp", method: "POST", body: ["name": name, "config": config])
+    }
+    func deleteMCP(_ name: String) async throws -> J {
+        try await request("api/mcp/\(name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name)", method: "DELETE")
     }
     func workspaceStatus() async throws -> J { try await request("api/workspace/status") }
 
@@ -180,7 +202,8 @@ final class Backend {
     }
 
     func fileContent(_ id: String, path: String) async throws -> J {
-        try await request("api/files/content", query: ["session_id": id, "path": path])
+        try await request("api/files/content",
+                          query: ["session_id": id, "path": path, "cap": "1000000"])
     }
 
     func checkpoints(_ id: String) async throws -> J {

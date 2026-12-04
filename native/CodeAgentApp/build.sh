@@ -25,6 +25,13 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/$NAME"
 
+echo "==> App 图标（与浏览器 icon.svg 同源画法）"
+rm -rf .build/AppIcon.iconset
+mkdir -p .build/AppIcon.iconset
+swift tools/mkicon.swift .build/AppIcon.iconset iconset >/dev/null || { echo "图标生成失败"; exit 1; }
+iconutil -c icns .build/AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns" || { echo "icns 打包失败"; exit 1; }
+swift tools/mkicon.swift "$APP/Contents/Resources" template >/dev/null || { echo "菜单栏模板图失败"; exit 1; }
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,6 +41,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>code-agent</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleExecutable</key><string>$NAME</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>1</string>

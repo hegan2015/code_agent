@@ -2,6 +2,9 @@ import AppKit
 import SwiftUI
 import Carbon
 
+// 重定向到文件时 stdout 默认块缓冲，调试日志会丢；行缓冲保证 print 即时可见
+setvbuf(stdout, nil, _IOLBF, 0)
+
 // MARK: - 全局快捷键（Carbon）
 //
 // ⌥⌘A 从任何 App 唤出主窗口；这是审批场景下最快的一条路径。
@@ -17,6 +20,9 @@ func registerHotKey(id: UInt32, keyCode: UInt32, mods: UInt32, handler: @escapin
     var hkID = EventHotKeyID(signature: OSType(0x4341474E), id: id)
     var ref: EventHotKeyRef?
     let status = RegisterEventHotKey(keyCode, mods, hkID, GetApplicationEventTarget(), 0, &ref)
+    if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" {
+        print("[keys] hotkey register status=\(status) ref=\(ref != nil)")
+    }
     if status == noErr { hotKeyRefs.append(ref) }
 }
 
@@ -31,6 +37,9 @@ func installHandlerIfNeeded() {
                           EventParamType(typeEventHotKeyID), nil,
                           MemoryLayout<EventHotKeyID>.size, nil, &hkID)
         let handler = MainActor.assumeIsolated { hotKeyHandlers[hkID.id] }
+        if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" {
+            print("[keys] hotkey fired id=\(hkID.id) handler=\(handler != nil)")
+        }
         handler?()
         return noErr
     }, 1, &spec, nil, nil)
@@ -55,23 +64,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         window.setContentSize(NSSize(width: 1180, height: 760))
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
+        // 标题已在头部展示，隐藏 titlebar 重复文本，省出一条空白
+        window.titleVisibility = .hidden
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = NSColor(DS.bg)
         window.isReleasedWhenClosed = false
         window.setFrameAutosaveName("CodeAgentMainWindow")
         window.center()
 
         buildMainMenu()
         setupStatusItem()
+        if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" {
+            print("[keys] policy=\(NSApp.activationPolicy().rawValue) menuItems=\(NSApp.mainMenu?.items.count ?? -1)")
+        }
 
         // 窗口内 ⌘. 中断本轮：不用去点按钮
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
             guard let self else { return ev }
+            if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" {
+                print("[keys] local char=\(ev.charactersIgnoringModifiers ?? "?") code=\(ev.keyCode) mods=\(ev.modifierFlags.rawValue)")
+            }
             if ev.modifierFlags.contains(.command) && ev.charactersIgnoringModifiers == "." {
+                if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] shortcut interrupt") }
                 Task { @MainActor in await self.state.interrupt() }
                 return nil
             }
             if ev.modifierFlags.contains(.command) && ev.charactersIgnoringModifiers == "n" {
+                if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] shortcut new-session") }
                 self.state.ui.showNew = true
                 return nil
+            }
+            // ⌘↵ 发送：SwiftUI 的 keyboardShortcut 在 TextEditor 抢占焦点时不一定派发，这里兜底
+            if ev.modifierFlags.contains(.command) && ev.charactersIgnoringModifiers == "\r" {
+                if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] shortcut send") }
+                Task { @MainActor in await self.state.send() }
+                return nil
+            }
+            // 审批 y/n（B/S 同款）：焦点在文本输入里时让给编辑器，不抢正常打字
+            let noMods = ev.modifierFlags.intersection([.command, .option, .control]).isEmpty
+            if noMods, let a = self.state.approvals.first,
+               !(NSApp.keyWindow?.firstResponder is NSText) {
+                if ev.charactersIgnoringModifiers == "y" {
+                    if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] shortcut approve y") }
+                    let scope = self.state.ui.trayScopes[a.id] ?? "once"
+                    Task { @MainActor in await self.state.decide(requestID: a.id, decision: "allow", scope: scope) }
+                    return nil
+                }
+                if ev.charactersIgnoringModifiers == "n" {
+                    if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] shortcut deny n") }
+                    self.state.ui.denyTarget = a.id
+                    return nil
+                }
             }
             return ev
         }
@@ -112,7 +155,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "code-agent")
+        // 菜单栏用与 App 图标同源的单色模板图，跟随系统深浅色；拿不到才退回 SF Symbol
+        if let path = Bundle.main.path(forResource: "status-template@2x", ofType: "png"),
+           let img = NSImage(contentsOfFile: path) {
+            img.isTemplate = true
+            img.size = NSSize(width: 18, height: 18)
+            item.button?.image = img
+        } else {
+            item.button?.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "code-agent")
+        }
+        item.button?.imagePosition = .imageLeft
         item.button?.action = #selector(statusItemClicked(_:))
         item.button?.target = self
         statusItem = item
@@ -143,11 +195,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         updateStatusTitle()
     }
 
-    /// 有待审批时菜单栏直接显示条数，扫一眼就知道要不要介入
+    /// 菜单栏：图标 + 今日成本；有待审批时把 ⚠︎条数 放在最前
     private func updateStatusTitle() {
         guard let button = statusItem?.button else { return }
         let pending = state.pendingCount
-        button.title = pending > 0 ? "⚠︎\(pending)" : String(format: " ¥%.1f", state.todayCost)
+        let cost = String(format: "¥%.2f", state.todayCost)
+        button.title = pending > 0 ? "⚠︎\(pending) \(cost)" : cost
+        button.imagePosition = .imageLeading
     }
 
     private func buildMainMenu() {
@@ -195,9 +249,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.mainMenu = main
     }
 
-    @objc private func menuNewSession() { state.ui.showNew = true; toggleMainWindow() }
+    @objc private func menuNewSession() {
+        if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] menuNewSession") }
+        state.ui.showNew = true; toggleMainWindow()
+    }
     @objc private func menuRefresh() { Task { await state.refreshSessions() } }
-    @objc private func menuInterrupt() { Task { await state.interrupt() } }
+    @objc private func menuInterrupt() {
+        if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] menuInterrupt") }
+        Task { await state.interrupt() }
+    }
 }
 
 // MARK: - 入口
@@ -237,7 +297,7 @@ func runSmokeTest() {
         }
         print("[smoke] stream=\(s.streamState)")
         try? await Task.sleep(nanoseconds: 6_000_000_000)
-        print("[smoke] 6s 后 stream=\(s.streamState) timeline=\(s.timeline.count) 条")
+        print("[smoke] 6s 后 stream=\(s.streamState) timeline=\(s.timeline.count) 条 approvals=\(s.approvals.count)")
         for it in s.timeline.suffix(8) { print("[smoke] · \(it.event) \(it.title)") }
         print("[smoke] DONE")
         app.terminate(nil)
