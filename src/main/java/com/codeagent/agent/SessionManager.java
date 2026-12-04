@@ -81,7 +81,8 @@ public class SessionManager {
         }
         String id = "s_" + UUID.randomUUID().toString().substring(0, 8);
         AgentSession s = new AgentSession(id, ws, model == null || model.isBlank() ? props.getModel() : model);
-        s.mode = PermissionMode.parse(mode);
+        s.mode = mode == null || mode.isBlank() ? PermissionMode.parse(props.getDefaultMode())
+                : PermissionMode.parse(mode);
         s.softCost = props.getSessionSoftCost();
         s.hardCost = props.getSessionHardCost();
         s.activeSoftMs = props.getActiveSoftMs();

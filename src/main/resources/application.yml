@@ -38,6 +38,8 @@ codeagent:
   session-soft-cost: 2
   session-hard-cost: 10
   headless: false
+  # 新建会话缺省权限模式：ASK=兜底询问 / AUTO=免兜底询问（deny 与高危仍生效）
+  default-mode: ${CODEAGENT_DEFAULT_MODE:ASK}
   pricing-file: ${user.home}/.config/code-agent/pricing.json
 
 logging:

@@ -30,6 +30,7 @@ public class AppProps {
     private double sessionSoftCost = -1;
     private double sessionHardCost = -1;
     private boolean headless = false;
+    private String defaultMode = "ASK";
     private String pricingFile = "";
 
     public String getHome() {
@@ -230,6 +231,15 @@ public class AppProps {
 
     public void setHeadless(boolean headless) {
         this.headless = headless;
+    }
+
+    /** 新建会话的缺省权限模式；ASK = 兜底询问，AUTO = 免兜底询问（deny 与高危仍生效）。 */
+    public String getDefaultMode() {
+        return defaultMode;
+    }
+
+    public void setDefaultMode(String defaultMode) {
+        this.defaultMode = defaultMode;
     }
 
     public String getPricingFile() {
