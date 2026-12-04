@@ -59,6 +59,7 @@ const S = {
   pendingMode: 'ASK',
   models: [],
   compactingCard: null,
+  compactAgg: null,
   sessData: { live: [], persisted: [], archived: [] },
   workspace: null,
   monitorTimer: null,
@@ -1132,21 +1133,48 @@ function compactDetails(label, text) {
   d.appendChild(el('pre', null, text));
   return d;
 }
-/* compressed 事件与 /compact 命令的 data 结构一致，共用同一行文案。 */
+/* compressed 事件与 /compact 命令的 data 结构一致，共用同一行文案。
+ * 连续压缩（回放或长任务常见一口气十几次）合并为一行，避免把消息流冲散。 */
 function compactOutcomeLine(p) {
   const before = Number(p.before_tokens || 0), after = Number(p.after_tokens || 0);
-  const delta = after - before;
   const warningOnly = !p.kind;
   const kind = ({ evict: '降级', summary: '摘要' })[p.kind] || p.kind || '告警';
-  const text = warningOnly
-    ? '上下文压缩告警 · ' + fmtTok(before) + ' → ' + fmtTok(after) + ' tokens'
-    : '上下文压缩 · ' + kind + ' · ' + fmtTok(before) + ' → ' + fmtTok(after) + ' tokens（'
-      + (delta <= 0 ? '节省 ' + fmtTok(-delta) : '增加 ' + fmtTok(delta)) + '）'
-      + (p.merged_previous_summary ? ' · 已合并历史摘要' : '');
-  const line = compactLine(warningOnly || delta > 0 ? 'warn' : 'info',
-    warningOnly ? '!' : delta <= 0 ? '↓' : '↔', text);
-  if (p.warnings && p.warnings.length) line.appendChild(el('div', 'event-warning', p.warnings.join('\n')));
-  return line;
+  const warn = warningOnly || after > before;
+  const last = stream.lastElementChild;
+  let a = S.compactAgg;
+  if (!a || a.el !== last || !a.el.isConnected) {
+    const box = compactLine('info', '↓', '');
+    a = S.compactAgg = {
+      el: box,
+      glyph: box.querySelector('.compact-glyph'),
+      text: box.querySelector('.compact-text'),
+      count: 0, saved: 0, kinds: new Set(), warn: false, details: null,
+    };
+  }
+  a.count += 1;
+  a.saved += Math.max(0, before - after);
+  a.warn = a.warn || warn;
+  if (!warningOnly) a.kinds.add(kind);
+  a.glyph.textContent = a.warn ? '!' : '↓';
+  a.el.className = 'compact-line tone-' + (a.warn ? 'warn' : 'info');
+  if (a.count === 1) {
+    a.text.textContent = warningOnly
+      ? '上下文压缩告警 · ' + fmtTok(before) + ' → ' + fmtTok(after) + ' tokens'
+      : '上下文压缩 · ' + kind + ' · ' + fmtTok(before) + ' → ' + fmtTok(after) + ' tokens（'
+        + (after <= before ? '节省 ' + fmtTok(before - after) : '增加 ' + fmtTok(after - before)) + '）'
+        + (p.merged_previous_summary ? ' · 已合并历史摘要' : '');
+  } else {
+    const kinds = [...a.kinds].join('/');
+    a.text.textContent = '上下文压缩 ×' + a.count + (kinds ? ' · ' + kinds : '') + ' · 累计节省 '
+      + fmtTok(a.saved) + ' tokens · 最新 ' + fmtTok(before) + ' → ' + fmtTok(after);
+  }
+  if (p.summary) {
+    if (a.details) a.details.remove();
+    a.details = compactDetails('查看压缩摘要', p.summary);
+    a.el.appendChild(a.details);
+  }
+  if (p.warnings && p.warnings.length) a.el.appendChild(el('div', 'event-warning', p.warnings.join('\n')));
+  return a.el;
 }
 function diffLineArrays(before, after) {
   const a = diffTextLines(before);
@@ -1739,8 +1767,7 @@ function handle(name, p) {
     }
     case 'compressed': {
       clearCompacting();
-      const line = compactOutcomeLine(p);
-      if (p.summary) line.appendChild(compactDetails('查看压缩摘要', p.summary));
+      compactOutcomeLine(p);
       if (p.breakdown) paintBudget(p.breakdown);
       break;
     }
@@ -2130,6 +2157,7 @@ function resetStream() {
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
   bottomObserver.disconnect();
   followBottom = true;
+  S.compactAgg = null;
   S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
   resetStepTracking();
   S.turnChanges = []; S.turnSeq = 0; S.turnSnapshotTaken = false;

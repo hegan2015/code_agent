@@ -184,6 +184,10 @@ public class PermissionChain {
                 && !taskId.isBlank() && s.tasks.containsKey(taskId)) {
             return PermissionDecision.allow(50, "会话自有后台任务控制");
         }
+        /* 任务台账只写会话元数据，不触达工作区/命令；逐条询问只会打断多步任务。 */
+        if ("TaskUpdate".equals(tool.name())) {
+            return PermissionDecision.allow(50, "会话任务台账维护，免询问");
+        }
         if (ruleAllowed) {
             return PermissionDecision.allow(50, "命中 allow 规则且未触发高危识别");
         }

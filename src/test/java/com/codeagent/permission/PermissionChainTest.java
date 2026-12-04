@@ -5,6 +5,7 @@ import com.codeagent.config.AppProps;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.builtin.BashTool;
 import com.codeagent.tool.builtin.TaskStopTool;
+import com.codeagent.tool.builtin.TaskUpdateTool;
 import com.codeagent.tool.builtin.WriteFileTool;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -84,6 +85,43 @@ class PermissionChainTest {
         session.tasks.put("task_owned", new AgentSession.BackgroundTask());
 
         PermissionDecision decision = evaluate(session, "task_owned");
+
+        assertThat(decision.verdict).isEqualTo(PermissionDecision.Verdict.DENY);
+        assertThat(decision.layer).isEqualTo(10);
+    }
+
+    @Test
+    void allowsTaskUpdateWithoutAskInAskMode() {
+        AgentSession session = session();
+        session.mode = PermissionMode.ASK;
+
+        PermissionDecision decision = chain.evaluate(new TaskUpdateTool(),
+                Map.of("operations", List.of(Map.of("op", "add", "content", "x"))), ctx(session));
+
+        assertThat(decision.verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(decision.layer).isEqualTo(50);
+        assertThat(decision.reason).contains("台账");
+    }
+
+    @Test
+    void explicitAskRuleStillWinsForTaskUpdate() {
+        AgentSession session = session();
+        session.askRules.add("TaskUpdate");
+
+        PermissionDecision decision = chain.evaluate(new TaskUpdateTool(),
+                Map.of("operations", List.of(Map.of("op", "add", "content", "x"))), ctx(session));
+
+        assertThat(decision.verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(decision.layer).isEqualTo(30);
+    }
+
+    @Test
+    void readOnlyModeStillDeniesTaskUpdate() {
+        AgentSession session = session();
+        session.mode = PermissionMode.READ_ONLY;
+
+        PermissionDecision decision = chain.evaluate(new TaskUpdateTool(),
+                Map.of("operations", List.of(Map.of("op", "add", "content", "x"))), ctx(session));
 
         assertThat(decision.verdict).isEqualTo(PermissionDecision.Verdict.DENY);
         assertThat(decision.layer).isEqualTo(10);
