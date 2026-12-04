@@ -172,7 +172,6 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
   display: flex;
   flex-direction: column;
   gap: 12px;
-  scroll-behavior: smooth;
 }
 
 .row {

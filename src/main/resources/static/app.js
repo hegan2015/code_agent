@@ -71,16 +71,27 @@ function el(tag, cls, text) {
   return n;
 }
 
+/* 自动跟随底部：贴底时内容增长立即贴底；用户上翻后暂停，滚回底部附近自动恢复。 */
+const STICK_THRESHOLD = 60;
+let followBottom = true;
 function atBottom() {
-  return stream.scrollHeight - stream.scrollTop - stream.clientHeight < 60;
+  return stream.scrollHeight - stream.scrollTop - stream.clientHeight < STICK_THRESHOLD;
+}
+stream.addEventListener('scroll', () => { followBottom = atBottom(); }, { passive: true });
+/* 流式 Markdown、图片、折叠卡片会异步撑高；高度变化时也补一次贴底。 */
+const bottomObserver = new ResizeObserver(() => stickBottom());
+function stickBottom(force) {
+  if (force) followBottom = true;
+  if (!followBottom) return;
+  stream.scrollTop = stream.scrollHeight;
 }
 function push(node) {
-  const stick = atBottom();
   stream.appendChild(node);
-  if (stick) stream.scrollTop = stream.scrollHeight;
+  bottomObserver.observe(node);
+  stickBottom();
   return node;
 }
-function scrollStick() { if (atBottom()) stream.scrollTop = stream.scrollHeight; }
+function scrollStick() { stickBottom(); }
 
 function stopTimeline() {
   if (S.timelineTimer) clearInterval(S.timelineTimer);
@@ -2028,6 +2039,7 @@ async function send() {
   autoGrow();
   hideSuggest();
   hideWelcome();
+  stickBottom(true);
   if (!S.id) await newSession();
   try {
     if (text.startsWith('/')) {
@@ -2109,11 +2121,14 @@ function adoptSession(s) {
   Object.keys(S.approvals).forEach(removeApproval);
   paintSnapshot(s);
   connect();
+  stickBottom(true);
   loadCommands();
   relocateExplorer();
 }
 function resetStream() {
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
+  bottomObserver.disconnect();
+  followBottom = true;
   S.continueBtn = null; S.turnRounds = null; S.maxRounds = null;
   resetStepTracking();
   S.turnChanges = []; S.turnSeq = 0; S.turnSnapshotTaken = false;
@@ -2167,6 +2182,7 @@ async function switchLive(id) {
   await refresh();
   loadCommands();
   hideWelcome();
+  stickBottom(true);
   closeDrawerIfOverlay();
   clearUnread(id);
   relocateExplorer();
@@ -2181,6 +2197,7 @@ async function openPersisted(id) {
     (s.reload_warnings || []).forEach((w) => row('warn', '加载告警', w));
     if (s.reload_incomplete) row('warn', '加载告警', '轨迹 seq 不连续，已尽力恢复');
     hideWelcome();
+    stickBottom(true);
     closeDrawerIfOverlay();
     clearUnread(id);
     loadSessions();
