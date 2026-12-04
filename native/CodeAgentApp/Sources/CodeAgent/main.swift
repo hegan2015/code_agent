@@ -94,8 +94,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.state.ui.showNew = true
                 return nil
             }
-            // ⌘↵ 发送：SwiftUI 的 keyboardShortcut 在 TextEditor 抢占焦点时不一定派发，这里兜底
-            if ev.modifierFlags.contains(.command) && ev.charactersIgnoringModifiers == "\r" {
+            // ⌘↵ 发送：SwiftUI 的 keyboardShortcut 在 TextEditor 抢占焦点时不一定派发，这里兜底。
+            // 小键盘 Enter 的 keyCode 是 76、字符是 \u{03}，主键盘 Return 是 36/\r，两者都要认
+            let isReturn = ev.keyCode == 36 || ev.keyCode == 76
+                || ev.charactersIgnoringModifiers == "\r"
+                || ev.charactersIgnoringModifiers == "\u{03}"
+            if ev.modifierFlags.contains(.command) && isReturn {
                 if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" { print("[keys] shortcut send") }
                 Task { @MainActor in await self.state.send() }
                 return nil
