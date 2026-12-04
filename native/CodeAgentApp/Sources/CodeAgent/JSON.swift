@@ -1,0 +1,79 @@
+import Foundation
+
+/// 后端 JSON 是持续演进的动态结构，这里用弱类型包装 + 访问器取值，
+/// 避免为每个字段维护 Codable：字段增减不会让客户端编译失败或解码中断。
+struct J {
+    let raw: Any?
+
+    init(_ raw: Any?) { self.raw = raw }
+
+    static func parse(_ data: Data) -> J {
+        guard !data.isEmpty,
+              let o = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return J(nil)
+        }
+        return J(o)
+    }
+
+    var exists: Bool { raw != nil }
+    var isNull: Bool { raw == nil || raw is NSNull }
+
+    var string: String? {
+        if let s = raw as? String { return s }
+        if let b = raw as? Bool { return String(b) }
+        if let n = raw as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    /// 取不到就返回空串，供 UI 直接拼接。
+    var text: String { string ?? "" }
+
+    var int: Int? {
+        if let i = raw as? Int { return i }
+        if let d = raw as? Double { return Int(d) }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String { return Int(s) }
+        return nil
+    }
+
+    var double: Double? {
+        if let d = raw as? Double { return d }
+        if let i = raw as? Int { return Double(i) }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        if let s = raw as? String { return Double(s) }
+        return nil
+    }
+
+    var bool: Bool? {
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        if let s = raw as? String { return Bool(s) }
+        return nil
+    }
+
+    var array: [J] {
+        guard let a = raw as? [Any] else { return [] }
+        return a.map { J($0) }
+    }
+
+    var dict: [String: Any] { (raw as? [String: Any]) ?? [:] }
+
+    var keys: [String] { dict.keys.sorted() }
+
+    subscript(key: String) -> J {
+        J(dict[key])
+    }
+
+    subscript(index: Int) -> J {
+        guard let a = raw as? [Any], index >= 0, index < a.count else { return J(nil) }
+        return J(a[index])
+    }
+
+    /// 数值兜底：不存在时给默认值，UI 不用到处写 ?? 。
+    func intOr(_ fallback: Int = 0) -> Int { int ?? fallback }
+    func doubleOr(_ fallback: Double = 0) -> Double { double ?? fallback }
+    func boolOr(_ fallback: Bool = false) -> Bool { bool ?? fallback }
+
+    /// 序列化成请求体用的字典。
+    func jsonObject() -> Any? { raw }
+}

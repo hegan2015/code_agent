@@ -116,6 +116,44 @@ public class CheckpointService {
         return out;
     }
 
+    /** 读某一轮某个文件的写前快照内容，供客户端「回退前先看差异」。 */
+    public Map<String, Object> content(String sessionId, int round, String relPath) {
+        if (round < 1) {
+            throw new IllegalArgumentException("轮次必须大于 0");
+        }
+        String want = relPath == null ? "" : relPath.trim().replace('\\', '/');
+        if (want.isEmpty()) {
+            throw new IllegalArgumentException("缺少 path 参数");
+        }
+        Path dir = sessionDir(sessionId).resolve("r" + round);
+        if (!Files.isDirectory(dir)) {
+            throw new IllegalArgumentException("没有第 " + round + " 轮的快照");
+        }
+        try (var st = Files.list(dir)) {
+            for (Path f : st.filter(p -> p.toString().endsWith(".json")).sorted().toList()) {
+                Map<String, Object> rec = Json.readMap(Files.readString(f));
+                if (!want.equals(String.valueOf(rec.get("path")))) {
+                    continue;
+                }
+                Map<String, Object> out = new LinkedHashMap<>();
+                out.put("path", rec.get("path"));
+                out.put("round", round);
+                out.put("existed", rec.get("existed"));
+                out.put("bytes", rec.get("bytes"));
+                out.put("skipped", rec.get("skipped"));
+                Object b64 = rec.get("content_b64");
+                out.put("content", b64 instanceof String str
+                        ? new String(Base64.getDecoder().decode(str), StandardCharsets.UTF_8) : null);
+                return out;
+            }
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("读取快照失败：" + e.getMessage());
+        }
+        throw new IllegalArgumentException("第 " + round + " 轮没有该文件的快照：" + want);
+    }
+
     /** 回退到 fromRound 之前的文件状态：恢复所有 >= fromRound 的快照（轮次与文件均逆序）。 */
     public Map<String, Object> revert(AgentSession s, int fromRound) {
         Path base = sessionDir(s.id);

@@ -1,0 +1,266 @@
+import AppKit
+import SwiftUI
+import Carbon
+
+// MARK: - 全局快捷键（Carbon）
+//
+// ⌥⌘A 从任何 App 唤出主窗口；这是审批场景下最快的一条路径。
+
+var hotKeyHandlers: [UInt32: () -> Void] = [:]
+var hotKeyRefs: [EventHotKeyRef?] = []
+var hotKeyInstalled = false
+
+@MainActor
+func registerHotKey(id: UInt32, keyCode: UInt32, mods: UInt32, handler: @escaping () -> Void) {
+    hotKeyHandlers[id] = handler
+    installHandlerIfNeeded()
+    var hkID = EventHotKeyID(signature: OSType(0x4341474E), id: id)
+    var ref: EventHotKeyRef?
+    let status = RegisterEventHotKey(keyCode, mods, hkID, GetApplicationEventTarget(), 0, &ref)
+    if status == noErr { hotKeyRefs.append(ref) }
+}
+
+func installHandlerIfNeeded() {
+    guard !hotKeyInstalled else { return }
+    hotKeyInstalled = true
+    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                             eventKind: UInt32(kEventHotKeyPressed))
+    InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
+        var hkID = EventHotKeyID()
+        GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                          EventParamType(typeEventHotKeyID), nil,
+                          MemoryLayout<EventHotKeyID>.size, nil, &hkID)
+        let handler = MainActor.assumeIsolated { hotKeyHandlers[hkID.id] }
+        handler?()
+        return noErr
+    }, 1, &spec, nil, nil)
+}
+
+// MARK: - AppDelegate
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+
+    let state = AppState()
+    private var window: NSWindow!
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private var keyMonitor: Any?
+    private var titleTimer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let host = NSHostingController(rootView: RootView(state: state))
+        window = NSWindow(contentViewController: host)
+        window.title = "code-agent"
+        window.setContentSize(NSSize(width: 1180, height: 760))
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.setFrameAutosaveName("CodeAgentMainWindow")
+        window.center()
+
+        buildMainMenu()
+        setupStatusItem()
+
+        // 窗口内 ⌘. 中断本轮：不用去点按钮
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] ev in
+            guard let self else { return ev }
+            if ev.modifierFlags.contains(.command) && ev.charactersIgnoringModifiers == "." {
+                Task { @MainActor in await self.state.interrupt() }
+                return nil
+            }
+            if ev.modifierFlags.contains(.command) && ev.charactersIgnoringModifiers == "n" {
+                self.state.ui.showNew = true
+                return nil
+            }
+            return ev
+        }
+
+        registerHotKey(id: 1, keyCode: 0, mods: UInt32(optionKey | cmdKey)) { [weak self] in
+            self?.toggleMainWindow()
+        }
+
+        state.bootstrap()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        // @Observable 没有 objectWillChange，菜单栏标题用 1s 轻量刷新
+        titleTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateStatusTitle() }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        state.shutdown()
+        if let m = keyMonitor { NSEvent.removeMonitor(m) }
+        titleTimer?.invalidate()
+        for ref in hotKeyRefs { if let ref { UnregisterEventHotKey(ref) } }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func toggleMainWindow() {
+        if window.isVisible {
+            window.orderOut(nil)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    // MARK: 菜单栏
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "code-agent")
+        item.button?.action = #selector(statusItemClicked(_:))
+        item.button?.target = self
+        statusItem = item
+        updateStatusTitle()
+    }
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        if let p = popover, p.isShown {
+            p.performClose(nil)
+            popover = nil
+            return
+        }
+        let p = NSPopover()
+        p.behavior = .transient
+        p.delegate = self
+        p.contentViewController = NSHostingController(rootView: MenuBarView(
+            state: state,
+            onOpen: { [weak self] in
+                self?.popover?.performClose(nil)
+                self?.popover = nil
+                self?.toggleMainWindow()
+            },
+            onQuit: { NSApp.terminate(nil) }))
+        popover = p
+        if let button = statusItem?.button {
+            p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+        updateStatusTitle()
+    }
+
+    /// 有待审批时菜单栏直接显示条数，扫一眼就知道要不要介入
+    private func updateStatusTitle() {
+        guard let button = statusItem?.button else { return }
+        let pending = state.pendingCount
+        button.title = pending > 0 ? "⚠︎\(pending)" : String(format: " ¥%.1f", state.todayCost)
+    }
+
+    private func buildMainMenu() {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 code-agent", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+                        keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 code-agent", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+
+        let fileItem = NSMenuItem()
+        main.addItem(fileItem)
+        let fileMenu = NSMenu(title: "文件")
+        fileMenu.addItem(withTitle: "新建会话", action: #selector(menuNewSession), keyEquivalent: "n")
+        fileMenu.addItem(withTitle: "中断本轮", action: #selector(menuInterrupt), keyEquivalent: ".")
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "刷新会话列表", action: #selector(menuRefresh), keyEquivalent: "r")
+        fileItem.submenu = fileMenu
+
+        // Edit 菜单必须在，否则 TextEditor 里 ⌘C/⌘V 不响应
+        let editItem = NSMenuItem()
+        main.addItem(editItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+
+        let winItem = NSMenuItem()
+        main.addItem(winItem)
+        let winMenu = NSMenu(title: "窗口")
+        winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        winItem.submenu = winMenu
+        NSApp.windowsMenu = winMenu
+
+        NSApp.mainMenu = main
+    }
+
+    @objc private func menuNewSession() { state.ui.showNew = true; toggleMainWindow() }
+    @objc private func menuRefresh() { Task { await state.refreshSessions() } }
+    @objc private func menuInterrupt() { Task { await state.interrupt() } }
+}
+
+// MARK: - 入口
+//
+// main.swift 的顶层代码不算 MainActor 上下文，用 assumeIsolated 进主线程域；
+// NSApp.delegate 是 unsafe 引用，必须自己持有 delegate。
+
+nonisolated(unsafe) var appDelegate: AppDelegate?
+
+/// 无界面自检：验证 REST + SSE + 时间线映射，跑完打印摘要后退出。
+/// 截图/点击这类可视化验证需要「屏幕录制」「辅助功能」权限，本机终端没有，所以用这条路径兜底。
+@MainActor
+func runSmokeTest() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.prohibited)
+    let s = AppState()
+    smokeState = s
+    EventStream.verbose = true
+    Task { @MainActor in
+        await s.refreshModels()
+        await s.refreshSessions()
+        print("[smoke] live=\(s.live.count) persisted=\(s.persisted.count) archived=\(s.archived.count) models=\(s.models.count)")
+        for m in s.models { print("[smoke] model \(m.id) window=\(m.contextWindow) vision=\(m.vision) key=\(m.keyConfigured)") }
+        for r in s.live { print("[smoke] live session \(r.id) \(r.state) \(r.mode) \(r.model) pending=\(r.pending) cost=\(r.cost)") }
+        if let id = s.selectedID {
+            print("[smoke] selected=\(id)")
+            s.select(id)
+            await s.loadSnapshot(id)
+            await s.refreshApprovals(id)
+            await s.loadCheckpoints()
+            await s.loadTree(path: "")
+            print("[smoke] snapshot keys=\(s.snapshot?.keys.joined(separator: ",") ?? "nil")")
+            print("[smoke] approvals=\(s.approvals.count) checkpoints=\(s.checkpoints.count)")
+            print("[smoke] tree=\(s.tree == nil ? "nil" : "ok")")
+        } else {
+            print("[smoke] selected=nil（没有运行中的会话）")
+        }
+        print("[smoke] stream=\(s.streamState)")
+        try? await Task.sleep(nanoseconds: 6_000_000_000)
+        print("[smoke] 6s 后 stream=\(s.streamState) timeline=\(s.timeline.count) 条")
+        for it in s.timeline.suffix(8) { print("[smoke] · \(it.event) \(it.title)") }
+        print("[smoke] DONE")
+        app.terminate(nil)
+        exit(0)
+    }
+    app.run()
+}
+
+nonisolated(unsafe) var smokeState: AppState?
+
+if CommandLine.arguments.contains("--shot") {
+    MainActor.assumeIsolated { runShot() }
+} else if CommandLine.arguments.contains("--smoke") {
+    MainActor.assumeIsolated { runSmokeTest() }
+} else {
+
+MainActor.assumeIsolated {
+    // 必须先取 NSApplication.shared：没走 NSApplicationMain 时全局 NSApp 仍是 nil，直接读会 trap
+    let app = NSApplication.shared
+    let d = AppDelegate()
+    appDelegate = d
+    app.delegate = d
+    app.setActivationPolicy(.regular)
+    app.run()
+}
+}

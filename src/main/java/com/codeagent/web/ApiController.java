@@ -808,6 +808,48 @@ public class ApiController {
         return Map.of("session_id", id, "checkpoints", checkpoints.list(s.id));
     }
 
+    /** 某一轮某个文件的写前快照内容：回退前先看差异。 */
+    @GetMapping("/sessions/{id}/checkpoints/{round}/content")
+    public Map<String, Object> checkpointContent(@PathVariable String id, @PathVariable String round,
+                                                 @RequestParam(name = "path") String path) {
+        AgentSession s = sessions.get(id);
+        int r;
+        try {
+            r = Integer.parseInt(round);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("轮次必须是整数：" + round);
+        }
+        return checkpoints.content(s.id, r, path);
+    }
+
+    /** 工作区 vs HEAD 的逐文件前后内容，供客户端渲染全量 diff。 */
+    @GetMapping("/sessions/{id}/git/diff")
+    public Map<String, Object> gitDiff(@PathVariable String id,
+                                       @RequestParam(name = "path", required = false) String path) {
+        AgentSession s = sessions.get(id);
+        return git.diff(s.root(), path);
+    }
+
+    /** 截图清单：只列 home/screenshots/<会话>/ 下的 png。 */
+    @GetMapping("/sessions/{id}/screenshots")
+    public Map<String, Object> screenshotList(@PathVariable String id) throws Exception {
+        String safe = id.replaceAll("[^A-Za-z0-9_-]", "_");
+        Path dir = Path.of(props.getHome(), "screenshots", safe).toAbsolutePath().normalize();
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (Files.isDirectory(dir)) {
+            try (var st = Files.list(dir)) {
+                for (Path f : st.filter(p -> p.getFileName().toString().endsWith(".png")).sorted().toList()) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("name", f.getFileName().toString());
+                    m.put("bytes", Files.size(f));
+                    m.put("modified", Files.getLastModifiedTime(f).toMillis());
+                    out.add(m);
+                }
+            }
+        }
+        return Map.of("session_id", id, "screenshots", out);
+    }
+
     /** 回退：恢复 from_round 及之后所有写前快照。运行中拒绝，避免与写入竞争。 */
     @PostMapping("/sessions/{id}/checkpoints/{round}/revert")
     public Map<String, Object> revert(@PathVariable String id, @PathVariable String round) {

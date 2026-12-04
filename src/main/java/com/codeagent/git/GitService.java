@@ -19,6 +19,12 @@ import java.util.concurrent.TimeUnit;
 public class GitService {
 
     private static final long TIMEOUT_MS = 60_000L;
+    private static final int MAX_DIFF_FILES = 300;
+    private static final long MAX_DIFF_FILE_BYTES = 2_000_000L;
+    private static final List<String> BINARY_EXT = List.of(
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz", ".tar", ".jar",
+            ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".mov", ".avi", ".so", ".dylib", ".class",
+            ".exe", ".bin", ".dat", ".sqlite", ".db");
 
     public Map<String, Object> commit(Path workspace, List<String> files, String message, boolean push) {
         Path ws = workspace.toAbsolutePath().normalize();
@@ -140,10 +146,14 @@ public class GitService {
     }
 
     private Map<String, Object> run(Path cwd, List<String> cmd) {
+        return run(cwd, cmd, 20_000);
+    }
+
+    private Map<String, Object> run(Path cwd, List<String> cmd, int cap) {
         ProcessBuilder pb = new ProcessBuilder(cmd).directory(cwd.toFile()).redirectErrorStream(true);
         try {
             Process p = pb.start();
-            byte[] head = new byte[20_000];
+            byte[] head = new byte[cap];
             int headLen = 0;
             try (InputStream in = p.getInputStream()) {
                 byte[] buf = new byte[8192];
@@ -156,7 +166,9 @@ public class GitService {
                     }
                 }
             }
-            String output = new String(head, 0, headLen, StandardCharsets.UTF_8).trim();
+            /* 不能 trim：-z 状态流首条目的前导空格、git show 内容的首空行都是有效数据；
+               调用方各自按需 trim 展示用字段 */
+            String output = new String(head, 0, headLen, StandardCharsets.UTF_8);
             boolean done = p.waitFor(TIMEOUT_MS, TimeUnit.MILLISECONDS);
             if (!done) {
                 p.destroyForcibly();
@@ -172,5 +184,180 @@ public class GitService {
             m.put("output", "执行失败：" + e.getMessage());
             return m;
         }
+    }
+
+    /**
+     * 工作区 vs HEAD 的逐文件前后内容：客户端自己渲染 diff，不依赖 git 的文本 diff 格式。
+     * 全是只读命令；路径限工作区内，敏感文件与二进制只回状态不回内容。
+     */
+    public Map<String, Object> diff(Path workspace, String pathFilter) {
+        Path ws = workspace.toAbsolutePath().normalize();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("workspace", ws.toString());
+        boolean repo = (int) run(ws, List.of("git", "rev-parse", "--is-inside-work-tree")).get("exit") == 0;
+        out.put("is_repo", repo);
+        if (!repo) {
+            out.put("files", List.of());
+            out.put("note", "工作区不是 git 仓库");
+            return out;
+        }
+        out.put("branch", String.valueOf(run(ws, List.of("git", "rev-parse", "--abbrev-ref", "HEAD"))
+                .get("output")).trim());
+        out.put("base", "HEAD");
+
+        List<String> cmd = new ArrayList<>(List.of("git", "status", "--porcelain", "-z", "--untracked-files=all"));
+        String filter = normalizeFilter(ws, pathFilter);
+        if (filter != null) {
+            cmd.add("--");
+            cmd.add(filter);
+        }
+        String raw = String.valueOf(run(ws, cmd, 1_000_000).get("output"));
+        List<Map<String, Object>> files = new ArrayList<>();
+        boolean truncated = false;
+        String[] entries = raw.split("\u0000");
+        for (int i = 0; i < entries.length; i++) {
+            String e = entries[i];
+            if (e.length() < 4) {
+                continue;
+            }
+            String xy = e.substring(0, 2);
+            String rel = e.substring(3).trim();
+            /* 重命名/复制在 -z 格式里多一条原路径记录，跳过 */
+            if (xy.indexOf('R') >= 0 || xy.indexOf('C') >= 0) {
+                i++;
+            }
+            if (files.size() >= MAX_DIFF_FILES) {
+                truncated = true;
+                break;
+            }
+            files.add(fileDiff(ws, rel, xy));
+        }
+        out.put("files", files);
+        out.put("truncated", truncated);
+        out.put("count", files.size());
+        return out;
+    }
+
+    private Map<String, Object> fileDiff(Path ws, String rel, String xy) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("path", rel);
+        m.put("status", statusName(xy));
+        m.put("codes", xy);
+        Path target = ws.resolve(rel).normalize();
+        boolean inside = target.startsWith(ws) && !target.equals(ws);
+        if (!inside) {
+            m.put("skipped", "路径越出工作区，不读取内容");
+            return m;
+        }
+        if (sensitive(rel)) {
+            m.put("skipped", "敏感路径，不读取内容");
+            return m;
+        }
+        if (binaryExt(rel)) {
+            m.put("binary", true);
+            m.put("skipped", "二进制文件，不比对内容");
+            return m;
+        }
+        boolean deleted = xy.indexOf('D') >= 0;
+        Map<String, Object> show = run(ws, List.of("git", "show", "HEAD:" + rel), (int) MAX_DIFF_FILE_BYTES + 1);
+        if ((int) show.get("exit") == 0) {
+            String before = String.valueOf(show.get("output"));
+            m.put("before", before);
+            m.put("before_bytes", before.length());
+        } else {
+            m.put("before", null);
+        }
+        if (!deleted && Files.isRegularFile(target)) {
+            try {
+                long size = Files.size(target);
+                if (size > MAX_DIFF_FILE_BYTES) {
+                    m.put("skipped", "文件超过 2MB，不比对内容");
+                    m.put("after_bytes", size);
+                    return m;
+                }
+                byte[] bytes = Files.readAllBytes(target);
+                if (hasNul(bytes)) {
+                    m.put("binary", true);
+                    m.put("skipped", "二进制内容，不比对");
+                    return m;
+                }
+                String after = new String(bytes, StandardCharsets.UTF_8);
+                m.put("after", after);
+                m.put("after_bytes", size);
+            } catch (Exception e) {
+                m.put("skipped", "读取失败：" + e.getMessage());
+            }
+        } else {
+            m.put("after", null);
+        }
+        return m;
+    }
+
+    private String statusName(String xy) {
+        if (xy.equals("??")) {
+            return "untracked";
+        }
+        if (xy.indexOf('A') >= 0) {
+            return "added";
+        }
+        if (xy.indexOf('D') >= 0) {
+            return "deleted";
+        }
+        if (xy.indexOf('R') >= 0) {
+            return "renamed";
+        }
+        if (xy.indexOf('M') >= 0) {
+            return "modified";
+        }
+        if (xy.indexOf('T') >= 0) {
+            return "typechange";
+        }
+        return "changed";
+    }
+
+    private String normalizeFilter(Path ws, String pathFilter) {
+        if (pathFilter == null || pathFilter.isBlank()) {
+            return null;
+        }
+        String rel = pathFilter.trim().replace('\\', '/');
+        if (rel.startsWith("-") || rel.indexOf('\0') >= 0 || rel.length() > 500) {
+            throw new IllegalArgumentException("非法路径过滤：" + pathFilter);
+        }
+        Path t = ws.resolve(rel).normalize();
+        if (!t.startsWith(ws)) {
+            throw new IllegalArgumentException("路径越出工作区：" + pathFilter);
+        }
+        String out = ws.relativize(t).toString().replace('\\', '/');
+        return out.isEmpty() || out.equals(".") ? null : out;
+    }
+
+    private boolean sensitive(String rel) {
+        String lower = rel.toLowerCase();
+        for (String seg : rel.split("/")) {
+            if (seg.equals(".git") || seg.equals(".ssh")) {
+                return true;
+            }
+        }
+        String name = rel.substring(rel.lastIndexOf('/') + 1).toLowerCase();
+        return name.equals(".env") || name.startsWith(".env.") || name.endsWith(".pem")
+                || name.endsWith(".key") || name.equals("id_rsa") || lower.contains("credentials");
+    }
+
+    private boolean binaryExt(String rel) {
+        int dot = rel.lastIndexOf('.');
+        if (dot < 0) {
+            return false;
+        }
+        return BINARY_EXT.contains(rel.substring(dot).toLowerCase());
+    }
+
+    private boolean hasNul(byte[] bytes) {
+        int n = Math.min(bytes.length, 8000);
+        for (int i = 0; i < n; i++) {
+            if (bytes[i] == 0) {
+                return true;
+            }
+        }
+        return false;
     }
 }

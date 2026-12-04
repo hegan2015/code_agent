@@ -73,6 +73,62 @@ class GitServiceTest {
         assertEquals(false, r.get("committed"));
     }
 
+    @Test
+    void diffReportsPerFileBeforeAfterAndSkipsUnsafeContent() throws Exception {
+        Files.writeString(ws.resolve("a.txt"), "old-a\n");
+        Files.writeString(ws.resolve("b.txt"), "old-b\n");
+        run("git", "add", "-A");
+        run("git", "commit", "-q", "-m", "init");
+
+        Files.writeString(ws.resolve("a.txt"), "new-a\n");
+        Files.delete(ws.resolve("b.txt"));
+        Files.writeString(ws.resolve("c.md"), "# new\n");
+        Files.writeString(ws.resolve(".env"), "SECRET=1\n");
+        Files.write(ws.resolve("pic.png"), new byte[]{1, 0, 2});
+
+        Map<String, Object> d = git.diff(ws, null);
+        assertEquals(true, d.get("is_repo"));
+        Map<String, Map<String, Object>> byPath = new java.util.HashMap<>();
+        for (Object o : (List<?>) d.get("files")) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> f = (Map<String, Object>) o;
+            byPath.put(String.valueOf(f.get("path")), f);
+        }
+        assertTrue(byPath.containsKey("a.txt"), "keys=" + byPath.keySet() + " raw=" + d.get("files"));
+        Map<String, Object> a = byPath.get("a.txt");
+        assertEquals("modified", a.get("status"));
+        assertEquals("old-a\n", a.get("before"));
+        assertEquals("new-a\n", a.get("after"));
+        assertEquals("deleted", byPath.get("b.txt").get("status"));
+        assertEquals(null, byPath.get("b.txt").get("after"));
+        assertEquals("untracked", byPath.get("c.md").get("status"));
+        assertEquals("敏感路径，不读取内容", byPath.get(".env").get("skipped"));
+        assertEquals(true, byPath.get("pic.png").get("binary"));
+    }
+
+    @Test
+    void diffOnNonRepoSaysSoWithoutFiles() throws Exception {
+        Path plain = Files.createDirectories(temp.resolve("plain"));
+        Map<String, Object> d = git.diff(plain, null);
+        assertEquals(false, d.get("is_repo"));
+        assertEquals(List.of(), d.get("files"));
+        assertTrue(String.valueOf(d.get("note")).contains("git"));
+    }
+
+    @Test
+    void diffPathFilterLimitsResultsAndRejectsEscape() throws Exception {
+        Files.writeString(ws.resolve("a.txt"), "1\n");
+        Files.writeString(ws.resolve("keep.txt"), "x\n");
+        run("git", "add", "-A");
+        run("git", "commit", "-q", "-m", "init");
+        Files.writeString(ws.resolve("a.txt"), "2\n");
+        Files.writeString(ws.resolve("keep.txt"), "y\n");
+
+        Map<String, Object> d = git.diff(ws, "a.txt");
+        assertEquals(1, d.get("count"));
+        assertThrows(IllegalArgumentException.class, () -> git.diff(ws, "../escape"));
+    }
+
     private boolean hasGit() {
         try {
             return run("git", "--version").contains("git version");

@@ -10,6 +10,8 @@ workspace/
 logs/
 target/
 *.log
+.build/
+native/CodeAgentApp/CodeAgent.app/
 
 # 会话轨迹与记忆（用户数据，不入仓库；实际在 ~/.codeagent，工作区内的已由 workspace/ 覆盖）
 sessions/
