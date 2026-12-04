@@ -36,6 +36,7 @@ const S = {
   turnTools: new Set(),
   approvals: {},
   pendingApprovals: new Set(),
+  renaming: null,
   think: null,
   commands: [],
   history: [],
@@ -2355,7 +2356,7 @@ async function loadSessions() {
   watchBackgroundSessions();
   paintMonitorBadge();
   paintNeedsBadge();
-  if (!$('drawer').classList.contains('hidden')) renderSessionList();
+  if (!$('drawer').classList.contains('hidden') && !S.renaming) renderSessionList();
 }
 /* 后台会话（非当前）状态跃迁才提醒：轮询发现忙→闲/轮数增长/新增审批，标未读并弹提示。 */
 function watchBackgroundSessions() {
@@ -2556,23 +2557,28 @@ function sessionItem(s, kind) {
   return b;
 }
 function beginRename(item, titleEl, id) {
+  if (S.renaming) return;
+  S.renaming = id;
   const wrap = el('div', 'rename-wrap');
   const inp = el('input', 'rename-input');
   inp.value = titleEl.textContent;
+  let done = false;
+  const end = () => { if (done) return true; done = true; S.renaming = null; return false; };
+  const restore = () => { wrap.replaceWith(titleEl); loadSessions(); };
   const save = async () => {
+    if (end()) return;
     const t = inp.value.trim();
-    if (!t) { wrap.replaceWith(titleEl); return; }
+    if (!t) { restore(); return; }
     try {
       await api('/sessions/' + id + '/title', { method: 'POST', body: JSON.stringify({ title: t }) });
       titleEl.textContent = t;
       if (id === S.id) refresh();
     } catch (e) { row('error', '重命名失败', e.message); }
-    wrap.replaceWith(titleEl);
-    loadSessions();
+    restore();
   };
   inp.onkeydown = (ev) => {
     if (ev.key === 'Enter') { ev.preventDefault(); save(); }
-    if (ev.key === 'Escape') { ev.preventDefault(); wrap.replaceWith(titleEl); }
+    if (ev.key === 'Escape') { ev.preventDefault(); if (!end()) restore(); }
   };
   inp.onblur = save;
   wrap.appendChild(inp);
