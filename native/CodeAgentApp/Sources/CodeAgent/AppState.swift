@@ -639,7 +639,10 @@ final class AppState {
 
     private func handle(event name: String, payload p: J, sessionID id: String) {
         guard id == selectedID else { return }
-        appendTimeline(name, p)
+        // queue_changed 只是队列状态通知：与 B/S 一致，不进时间线，避免刷屏
+        if name != "queue_changed" {
+            appendTimeline(name, p)
+        }
         switch name {
         case "permission_ask":
             let a = Approval.from(p)

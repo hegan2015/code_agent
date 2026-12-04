@@ -126,9 +126,6 @@ extension TimelineItem {
         case "plan_approved":
             icon = "📋"; title = "计划已通过"; level = .ok
             detail = clip(p["plan"].text, 1500)
-        case "queue_changed":
-            icon = "⏳"; title = "消息队列变化"
-            detail = "\(p["queued_messages"].array.count) 条排队"
         case "command_result":
             icon = "⌘"; title = "斜杠命令"
             detail = clip(p["output"].text.isEmpty ? p["text"].text : p["output"].text, maxDetail)
