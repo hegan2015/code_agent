@@ -326,6 +326,8 @@ final class AppState {
     private var lastThinkingID: String?
     /// 子代理卡 id → 时间线下标：回放时 subagent_progress 高达十几万条，避免每条线性扫描
     private var subIdx: [String: Int] = [:]
+    /// 本轮压缩聚合行的下标（对应 B/S compactAgg）：跨过工具行继续合并，user_message/result 收口
+    private var compactAggIndex: Int?
     /// queue_changed/result 触发的快照刷新去抖：回放期间不逐条打后端
     private var refreshDebounce: Task<Void, Never>?
     /// 后端重启后把已选会话拉回内存的去重标记，避免轮询并发重复 /reload
@@ -464,6 +466,7 @@ final class AppState {
     func clearTimeline() {
         timeline = []
         subIdx = [:]
+        compactAggIndex = nil
     }
 
     func select(_ id: String?) {
@@ -473,6 +476,7 @@ final class AppState {
             stream = nil
             timeline = []
             subIdx = [:]
+            compactAggIndex = nil
             approvals = []
             liveBudget = nil
             liveCumRounds = nil
@@ -483,6 +487,7 @@ final class AppState {
         ui.tlFollow = true
         timeline = []
         subIdx = [:]
+        compactAggIndex = nil
         approvals = []
         checkpoints = []
         liveBudget = nil
@@ -818,31 +823,38 @@ final class AppState {
            last.event == "thinking" || last.event == "error" {
             timeline[timeline.count - 1].endedAt = Date()
         }
-        // 与 B/S compactAgg 同款：连续 compressed 合并成一行 ×N，累计节省与压缩类型
-        // （compacting 按用户要求不入列，无需清理占位行）
-        if name == "compressed" {
-            if var last = timeline.last, last.event == "compressed", !last.aggKinds.isEmpty {
-                let cb = item.payload["before_tokens"].intOr(0)
-                let ca = item.payload["after_tokens"].intOr(0)
+        // 新一轮/一轮收口：压缩聚合断点
+        if (name == "user_message" && !p["queued"].boolOr()) || name == "result" {
+            compactAggIndex = nil
+        }
+        // 与 B/S compactAgg 同款：同一轮内的 compressed 合并成一行 ×N。
+        // B/S 把压缩行挂在轮次容器外，工具卡/助手消息进不了 stream 末位，所以整轮都能合并；
+        // 原生时间线是平铺的，按聚合行下标合并，跨过中间的工具行，到 user_message/result 才收口。
+        let isCompact = name == "compressed"
+        if isCompact {
+            let cb = item.payload["before_tokens"].intOr(0)
+            let ca = item.payload["after_tokens"].intOr(0)
+            let k = TimelineItem.kindLabel(item.payload["kind"].text)
+            if let idx = compactAggIndex, idx < timeline.count, timeline[idx].event == "compressed" {
+                var last = timeline[idx]
                 last.mergeCount += 1
                 last.aggSaved += max(0, cb - ca)
-                let k = TimelineItem.kindLabel(item.payload["kind"].text)
                 if !k.isEmpty && !last.aggKinds.contains(k) { last.aggKinds.append(k) }
                 last.payload = item.payload
                 last.title = TimelineItem.compactOutcomeText(count: last.mergeCount, saved: last.aggSaved,
                                                              kinds: last.aggKinds, p: item.payload)
-                last.detail = item.detail
-                last.fullText = item.fullText
-                last.level = item.level
+                // 摘要只保留最新一条；告警一旦出现就维持告警色（B/S a.warn 同样只升不降）
+                if !item.detail.isEmpty {
+                    last.detail = item.detail
+                    last.fullText = item.fullText
+                }
+                if item.level == .warn { last.level = .warn }
                 last.ts = Date()
-                timeline[timeline.count - 1] = last
+                timeline[idx] = last
                 return
             }
-            let cb = item.payload["before_tokens"].intOr(0)
-            let ca = item.payload["after_tokens"].intOr(0)
             item.aggSaved = max(0, cb - ca)
-            let k0 = item.payload["kind"].text
-            item.aggKinds = k0.isEmpty ? [] : [TimelineItem.kindLabel(k0)]
+            item.aggKinds = k.isEmpty ? [] : [k]
         }
         // 与 B/S 一致：tool_result 不单独成卡，回写进对应的 tool_call 卡（按 tool_use_id 配对）
         if name == "tool_result" {
@@ -879,12 +891,14 @@ final class AppState {
         }
         item.detail = TimelineItem.clip(item.detail, maxDetail)
         timeline.append(item)
+        if isCompact { compactAggIndex = timeline.count - 1 }
         if let sid = item.subID { subIdx[sid] = timeline.count - 1 }
         // 超限按批裁剪：逐条 removeFirst 会把回放拖成 O(n²)
         if timeline.count > maxTimeline + 300 {
             let drop = timeline.count - maxTimeline
             timeline.removeFirst(drop)
             subIdx = subIdx.compactMapValues { $0 >= drop ? $0 - drop : nil }
+            if let ci = compactAggIndex { compactAggIndex = ci >= drop ? ci - drop : nil }
         }
     }
 
