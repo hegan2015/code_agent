@@ -922,9 +922,19 @@ function argSummary(name, args) {
   if (args.file_path || args.path) return String(args.file_path || args.path);
   if (args.url) return String(args.url);
   if (Array.isArray(args.todos)) return args.todos.length + ' 项';
+  if (Array.isArray(args.operations)) {
+    const first = args.operations[0];
+    const hint = first && typeof first === 'object' ? (first.content || first.op) : first;
+    return args.operations.length + ' 项' + (hint ? ' · ' + String(hint).slice(0, 40) : '');
+  }
   if (args.action) return String(args.action);
   const k = Object.keys(args);
-  return k.length ? k[0] + '=' + String(args[k[0]]).slice(0, 60) : '';
+  if (!k.length) return '';
+  const v = args[k[0]];
+  /* 对象/数组直接 String() 会显示 [object Object]，按结构给出可读摘要。 */
+  const text = Array.isArray(v) ? v.length + ' 项'
+    : v && typeof v === 'object' ? Object.keys(v).length + ' 个字段' : String(v);
+  return k[0] + '=' + text.slice(0, 60);
 }
 const FILE_TOOLS = new Set(['WriteFile', 'EditFile']);
 const TOOL_LABELS = {
