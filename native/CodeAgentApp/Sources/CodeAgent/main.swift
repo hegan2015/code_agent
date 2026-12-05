@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var popover: NSPopover?
     private var keyMonitor: Any?
     private var titleTimer: Timer?
+    private var dumpSignal: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let host = NSHostingController(rootView: RootView(state: state))
@@ -129,6 +130,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.toggleMainWindow()
         }
 
+        // kill -USR1：进程内自截窗口位图 + 时间线滚动几何，绕开系统录屏权限做验收取证
+        signal(SIGUSR1, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
+        src.setEventHandler { [weak self] in self?.dumpWindow() }
+        src.resume()
+        dumpSignal = src
+
         state.bootstrap()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -158,6 +166,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     // MARK: 菜单栏
+
+    /// kill -USR1 <pid>：把主窗口位图写到 /tmp/ca_dump.png，
+    /// 时间线滚动几何与跟随状态写到 /tmp/ca_dump.txt，用于「整片空白」类问题取证。
+    private func dumpWindow() {
+        guard let view = window?.contentView else { return }
+        var scrollers: [NSScrollView] = []
+        func walk(_ v: NSView) {
+            if let s = v as? NSScrollView { scrollers.append(s) }
+            for c in v.subviews { walk(c) }
+        }
+        walk(view)
+        // 时间线是面积最大的滚动区（编辑器/输入框都比它小）
+        let tl = scrollers.max { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+        var info = "timelineCount=\(state.timeline.count) selected=\(state.selectedID ?? "-")\n"
+        if let s = tl {
+            let docH = s.documentView?.bounds.height ?? -1
+            let vis = s.contentView.documentVisibleRect
+            info += String(format: "scrollFrame=%.0fx%.0f docH=%.1f visibleY=%.1f visH=%.1f scrollbar=%.3f\n",
+                           s.frame.width, s.frame.height, docH, vis.origin.y, vis.height,
+                           s.verticalScroller?.doubleValue ?? -1)
+        }
+        try? info.write(toFile: "/tmp/ca_dump.txt", atomically: true, encoding: .utf8)
+        if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                try? data.write(to: URL(fileURLWithPath: "/tmp/ca_dump.png"))
+            }
+        }
+    }
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)

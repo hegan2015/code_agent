@@ -359,6 +359,10 @@ final class AppState {
             await Notifier.shared.setup()
             await refreshModels()
             await refreshSessions()
+            // 验收/调试：CA_OPEN=<sessionId> 启动即选中指定会话（历史会话走 /reload 拉回）
+            if let open = ProcessInfo.processInfo.environment["CA_OPEN"], !open.isEmpty {
+                await loadSession(open)
+            }
             startPolling()
         }
     }

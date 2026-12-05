@@ -1450,6 +1450,8 @@ struct TimelinePane: View {
 
     /// 固定顶部锚点：内容被清空/整体替换时把视口拉回来，旧滚动偏移不能落在新内容之外
     private static let topAnchorID = "__tl_top_anchor__"
+    /// 固定底部锚点：跟随滚动只认这个稳定 id，不跟着 groups.last 的 id 每批变化
+    private static let bottomAnchorID = "__tl_bottom_anchor__"
 
     private var streamColor: Color {
         switch state.streamState {
@@ -1513,6 +1515,7 @@ struct TimelinePane: View {
                                                    value: g.frame(in: .named("tl")).minY)
                         }
                         .frame(height: 1)
+                        .id(Self.bottomAnchorID)
                     }
                     .padding(.horizontal, DS.gapM).padding(.vertical, DS.gapS)
                 }
@@ -1545,17 +1548,41 @@ struct TimelinePane: View {
                         // 时间线被清空（切会话/后端重启后重建连接）：把视口拉回占位提示处
                         DispatchQueue.main.async { proxy.scrollTo(Self.topAnchorID, anchor: .top) }
                     }
-                    guard state.ui.tlFollow else { return }
-                    if let last = groups.last {
-                        withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(last.id, anchor: .bottom) }
-                        // LazyVStack 新行撑高是异步的，首跳可能落短；补一次静默校正
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            guard state.ui.tlFollow, let l2 = groups.last else { return }
-                            proxy.scrollTo(l2.id, anchor: .bottom)
-                        }
+                    guard state.ui.tlFollow, !groups.isEmpty else { return }
+                    followScroll(proxy)
+                }
+                .onChange(of: state.turnSummaryVisible) { _, _ in
+                    // 概览条出现/消失会改时间线高度，底部对齐随之失效，重新贴底
+                    guard state.ui.tlFollow, !groups.isEmpty else { return }
+                    DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { _ in
+                    // 窗口尺寸变化后 LazyVStack 偶发整片失配：跟随态下重新对齐底部锚点
+                    guard state.ui.tlFollow, !groups.isEmpty else { return }
+                    DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
+                }
+                .task(id: state.selectedID) {
+                    // 兜底自愈：滚动区偶发停在未实例化区域（整片空白）时，
+                    // 周期性无动画对齐底部锚点把行拉回来；用户上翻会摘掉跟随，不会打架
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        if Task.isCancelled { return }
+                        guard state.ui.tlFollow, !groups.isEmpty else { continue }
+                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                     }
                 }
             }
+        }
+    }
+
+    /// 跟随滚动：无动画。
+    /// 100ms 批冲下每批都发 scrollTo 动画会互相打断，LazyVStack 可能停在未实例化的空白带（整片空白）。
+    private func followScroll(_ proxy: ScrollViewProxy) {
+        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+        // 新行撑高是异步的，首跳可能落短；补一次静默校正
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            guard state.ui.tlFollow else { return }
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
     }
 
