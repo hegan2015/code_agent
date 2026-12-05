@@ -248,6 +248,8 @@ struct UIState {
     var tlViewH: CGFloat = 0
     // 上次贴底检测时的事件数：区分「内容增长」与「用户滚动」，回放洪峰期间不误摘跟随
     var tlSeenCount = 0
+    // 手动重绘代次：递增即整段重建时间线（空白时兜底恢复）
+    var repaintEpoch = 0
     var monitorTasks: [J] = []
     var monitorTeams: [J] = []
     var monitorNote = ""

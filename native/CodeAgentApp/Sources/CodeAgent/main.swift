@@ -188,6 +188,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                            s.verticalScroller?.doubleValue ?? -1)
         }
         try? info.write(toFile: "/tmp/ca_dump.txt", atomically: true, encoding: .utf8)
+        // 强制走完本轮布局/绘制，否则缓存显示拿到的是上一帧（会把刚修好的画面截成空白）
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
         if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
             view.cacheDisplay(in: view.bounds, to: rep)
             if let data = rep.representation(using: .png, properties: [:]) {
@@ -281,6 +284,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
 
+        let viewItem = NSMenuItem()
+        main.addItem(viewItem)
+        let viewMenu = NSMenu(title: "视图")
+        viewMenu.addItem(withTitle: "重绘时间线", action: #selector(menuRepaint), keyEquivalent: "r")
+        viewMenu.items.last?.keyEquivalentModifierMask = [.command, .option]
+        viewItem.submenu = viewMenu
+
         let winItem = NSMenuItem()
         main.addItem(winItem)
         let winMenu = NSMenu(title: "窗口")
@@ -290,6 +300,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.windowsMenu = winMenu
 
         NSApp.mainMenu = main
+    }
+
+    @objc private func menuRepaint() {
+        state.ui.repaintEpoch &+= 1
+        state.ui.tlFollow = true
     }
 
     @objc private func menuNewSession() {

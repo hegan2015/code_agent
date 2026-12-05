@@ -1517,6 +1517,9 @@ struct TimelinePane: View {
                         .frame(height: 1)
                         .id(Self.bottomAnchorID)
                     }
+                    // 过滤切换时换身份强制重建：LazyVStack 会复用旧的惰性布局缓存，
+                    // 行集合被整体替换后容易停在未实例化状态（整片空白）
+                    .id("tl-\(state.ui.onlyImportant ? "imp" : "all")-\(state.ui.repaintEpoch)")
                     .padding(.horizontal, DS.gapM).padding(.vertical, DS.gapS)
                 }
                 .coordinateSpace(name: "tl")
@@ -1554,6 +1557,21 @@ struct TimelinePane: View {
                 .onChange(of: state.turnSummaryVisible) { _, _ in
                     // 概览条出现/消失会改时间线高度，底部对齐随之失效，重新贴底
                     guard state.ui.tlFollow, !groups.isEmpty else { return }
+                    DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
+                }
+                .onChange(of: state.ui.onlyImportant) { _, _ in
+                    // 过滤开关会整体替换行集合：旧偏移比新内容深就会停在空白背景上。
+                    // 立刻按当前视角重钉（跟随态贴底、上翻态回顶），布局落定后再校一次
+                    guard !groups.isEmpty else { return }
+                    let target = state.ui.tlFollow ? Self.bottomAnchorID : Self.topAnchorID
+                    let anchor: UnitPoint = state.ui.tlFollow ? .bottom : .top
+                    DispatchQueue.main.async { proxy.scrollTo(target, anchor: anchor) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        proxy.scrollTo(target, anchor: anchor)
+                    }
+                }
+                .onChange(of: state.ui.repaintEpoch) { _, _ in
+                    guard !groups.isEmpty else { return }
                     DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { _ in
