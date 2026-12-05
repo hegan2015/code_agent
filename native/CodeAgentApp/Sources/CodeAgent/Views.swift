@@ -1448,6 +1448,9 @@ private struct TLHeightKey: PreferenceKey {
 struct TimelinePane: View {
     let state: AppState
 
+    /// 固定顶部锚点：内容被清空/整体替换时把视口拉回来，旧滚动偏移不能落在新内容之外
+    private static let topAnchorID = "__tl_top_anchor__"
+
     private var streamColor: Color {
         switch state.streamState {
         case .open: return DS.ok
@@ -1493,6 +1496,7 @@ struct TimelinePane: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
+                        Color.clear.frame(height: 1).id(Self.topAnchorID)
                         if groups.isEmpty {
                             TimelinePlaceholder(state: state)
                         }
@@ -1529,7 +1533,18 @@ struct TimelinePane: View {
                     if abs(state.ui.tlViewH - h) > 0.5 { state.ui.tlViewH = h }
                 }
                 .background(DS.bg)
-                .onChange(of: state.timeline.count) { _, _ in
+                .onChange(of: state.selectedID) { _, _ in
+                    // 切会话会整段替换内容；旧滚动偏移若比新内容还深，视口就停在空白背景上
+                    // （占位提示在顶部，用户看不到）。内容还没到时先把视口拉回顶部，
+                    // 回放到达后由跟随逻辑带到底部。
+                    guard groups.isEmpty else { return }
+                    DispatchQueue.main.async { proxy.scrollTo(Self.topAnchorID, anchor: .top) }
+                }
+                .onChange(of: state.timeline.count) { old, new in
+                    if new < old && new == 0 {
+                        // 时间线被清空（切会话/后端重启后重建连接）：把视口拉回占位提示处
+                        DispatchQueue.main.async { proxy.scrollTo(Self.topAnchorID, anchor: .top) }
+                    }
                     guard state.ui.tlFollow else { return }
                     if let last = groups.last {
                         withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(last.id, anchor: .bottom) }
