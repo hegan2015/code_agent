@@ -379,10 +379,13 @@ final class AppState {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                // 非活跃时降频到 15s：后台不该持续烧 CPU 刷新看不见的界面
+                let active = await MainActor.run { NSApp.isActive }
+                try? await Task.sleep(nanoseconds: active ? 5_000_000_000 : 15_000_000_000)
                 guard let self, !Task.isCancelled else { return }
                 await self.refreshSessions(quiet: true)
-                if let id = self.selectedID {
+                let front = await MainActor.run { NSApp.isActive }
+                if let id = self.selectedID, front {
                     await self.refreshApprovals(id, quiet: true)
                     // B/S 每 5s refresh：活跃时长/费用/上下文走快照，轮次进行中也要跟着走
                     await self.loadSnapshot(id, quiet: true)

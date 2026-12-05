@@ -4,7 +4,9 @@ import AppKit
 // MARK: - 块级 Markdown 渲染（对应 B/S 端 MD.render）
 
 struct MDBlock: Identifiable {
-    let id = UUID()
+    // 序号身份：同一段文本重复解析得到相同 id，避免每次 body 重算都整批重建行视图
+    var seq = 0
+    var id: Int { seq }
     enum Kind {
         case heading(level: Int)
         case para
@@ -19,7 +21,24 @@ struct MDBlock: Identifiable {
 }
 
 enum MD {
+    private static let cacheLock = NSLock()
+    private static var blockCache: [String: [MDBlock]] = [:]
+    private static var inlineCache: [String: AttributedString] = [:]
+
     static func blocks(_ src: String) -> [MDBlock] {
+        cacheLock.lock()
+        let hit = blockCache[src]
+        cacheLock.unlock()
+        if let hit { return hit }
+        let parsed = parseBlocks(src)
+        cacheLock.lock()
+        if blockCache.count > 400 { blockCache.removeAll(keepingCapacity: true) }
+        blockCache[src] = parsed
+        cacheLock.unlock()
+        return parsed
+    }
+
+    private static func parseBlocks(_ src: String) -> [MDBlock] {
         var out: [MDBlock] = []
         let lines = src.components(separatedBy: "\n")
         var inCode = false
@@ -60,6 +79,7 @@ enum MD {
         if inCode {
             out.append(MDBlock(kind: .code(lang: codeLang), text: codeBuf.joined(separator: "\n")))
         }
+        for i in out.indices { out[i].seq = i }
         return out
     }
 
@@ -81,8 +101,17 @@ enum MD {
 
     /// 行内语法：**粗体**、*斜体*、`代码`，保留空白换行
     static func inline(_ s: String) -> AttributedString {
+        cacheLock.lock()
+        let hit = inlineCache[s]
+        cacheLock.unlock()
+        if let hit { return hit }
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: s, options: opts)) ?? AttributedString(s)
+        let parsed = (try? AttributedString(markdown: s, options: opts)) ?? AttributedString(s)
+        cacheLock.lock()
+        if inlineCache.count > 800 { inlineCache.removeAll(keepingCapacity: true) }
+        inlineCache[s] = parsed
+        cacheLock.unlock()
+        return parsed
     }
 }
 

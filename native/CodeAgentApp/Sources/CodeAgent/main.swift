@@ -57,6 +57,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var keyMonitor: Any?
     private var titleTimer: Timer?
     private var dumpSignal: DispatchSourceSignal?
+    // 时间线空白自检：连续两次命中就重建时间线，兜住尚未定位的触发路径
+    private var blankTimer: Timer?
+    private var blankStrikes = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let host = NSHostingController(rootView: RootView(state: state))
@@ -145,12 +148,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         titleTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateStatusTitle() }
         }
+
+        // 像素自检要栅格化整棵图层树（3k 行的窗口很贵），只在窗口重新获得焦点时做一次；
+        // 需要周期监控时用 CA_BLANK_PROBE=1 显式打开
+        if ProcessInfo.processInfo.environment["CA_BLANK_PROBE"] == "1" {
+            blankTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.checkTimelineBlank() }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                                               object: window, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                MainActor.assumeIsolated { self?.checkTimelineBlank() }
+            }
+        }
+    }
+
+    /// 时间线区域是否几乎无内容（整片空白）：采样窗口中部像素亮度占比。
+    /// 连续三次命中（约 6s，排除批冲瞬间的空帧）就重建时间线（等价于 ⌘⌥R），并留现场证据。
+    private func checkTimelineBlank() {
+        guard let win = window, win.isVisible, !win.isMiniaturized,
+              win.occlusionState.contains(.visible), NSApp.isActive,
+              state.selectedID != nil, !state.timeline.isEmpty,
+              let view = win.contentView else {
+            blankStrikes = 0
+            return
+        }
+        let b = view.bounds
+        let roi = NSRect(x: b.width * 0.20, y: b.height * 0.25,
+                         width: b.width * 0.70, height: b.height * 0.55)
+        let w = 320
+        let h = max(1, Int(Double(w) * roi.height / roi.width))
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else { return }
+        rep.size = roi.size
+        view.cacheDisplay(in: roi, to: rep)
+        guard let data = rep.bitmapData else { return }
+        var lit = 0, tot = 0
+        for y in stride(from: 0, to: h, by: 2) {
+            for x in stride(from: 0, to: w, by: 2) {
+                let i = y * rep.bytesPerRow + x * 4
+                let lum = (Int(data[i]) + Int(data[i + 1]) + Int(data[i + 2])) / 3
+                if lum > 70 { lit += 1 }
+                tot += 1
+            }
+        }
+        let ratio = Double(lit) / Double(max(tot, 1))
+        if ProcessInfo.processInfo.environment["CA_BLANK_PROBE"] == "1" {
+            Trace.log(String(format: "probe ratio=%.4f strikes=%d follow=%@ events=%d",
+                             ratio, blankStrikes, state.ui.tlFollow ? "1" : "0", state.timeline.count))
+        }
+        guard ratio < 0.004 else { blankStrikes = 0; return }
+        blankStrikes += 1
+        guard blankStrikes >= 3 else { return }
+        blankStrikes = 0
+        Trace.log(String(format: "BLANK healed ratio=%.4f follow=%@ events=%d epoch=%d",
+                         ratio, state.ui.tlFollow ? "1" : "0", state.timeline.count, state.ui.repaintEpoch))
+        dumpWindow()
+        state.ui.repaintEpoch &+= 1
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         state.shutdown()
         if let m = keyMonitor { NSEvent.removeMonitor(m) }
         titleTimer?.invalidate()
+        blankTimer?.invalidate()
         for ref in hotKeyRefs { if let ref { UnregisterEventHotKey(ref) } }
     }
 

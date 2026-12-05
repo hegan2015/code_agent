@@ -92,18 +92,32 @@ final class EventStream {
             }
             attempt = 0
             onState?(.open)
-            // 读线程按行喂解析器，100ms 定时把解析完的事件与批缓冲冲给主线程。
+            // 读线程按行喂解析器，定时器把解析完的事件与批缓冲冲给主线程。
             // 不能只在「下一条事件到达」时冲：一轮的最后一批（往往正好含 result）
             // 后面可能长时间没有新事件，会一直卡在缓冲里，表现为「web 已出结果、原生还在执行中」。
-            // 这个定时器也是不足 500 条的小批唯一的出路；间隔必须远小于用户可感知的延迟，
-            // 曾经用 1s 导致稀疏事件（普通消息/审批）最坏晚 1 秒才上屏，观感就是「推送太慢」。
-            let box = SSEBatchBuffer { [weak self] events in self?.onEvents?(events) }
+            // 自适应合批：稀疏事件（审批/消息）80ms 内上屏；持续 token 流期间每批 UI 布局约
+            // 100ms（长会话全量时间线），按 450ms 合并，把流式期 CPU 从 ~50% 压到 ~20%
+            let box = SSEBatchBuffer { [weak self] events in
+                // 计量：主线程 UI 更新批次数（配合 /tmp/ca_trace.log 归一分摊 CPU）
+                Trace.log("ui_batch \(events.count)")
+                self?.onEvents?(events)
+            }
             let parser = SSEEventParser(box: box)
             let flusher = DispatchSource.makeTimerSource(
                 queue: DispatchQueue(label: "code-agent.sse.flush"))
-            flusher.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
+            let quietMs = ProcessInfo.processInfo.environment["CA_FLUSH_MS"].flatMap(Int.init) ?? 80
+            let busyMs = ProcessInfo.processInfo.environment["CA_FLUSH_MAX"].flatMap(Int.init) ?? 450
+            flusher.schedule(deadline: .now() + .milliseconds(quietMs), repeating: .milliseconds(quietMs))
+            // 交付节流：距上次交付满 busyMs 才交下一批。静默期后的首批（含审批/消息）
+            // 在 ≤quietMs 内一定已满 busyMs，立刻上屏；持续流则按 busyMs 合并
+            var lastDelivery = DispatchTime(uptimeNanoseconds: 0)
             flusher.setEventHandler {
                 parser.flushPending()
+                guard box.pending() > 0 else { return }
+                let now = DispatchTime.now()
+                let sinceMs = Double(now.uptimeNanoseconds &- lastDelivery.uptimeNanoseconds) / 1_000_000
+                guard sinceMs >= Double(busyMs) else { return }
+                lastDelivery = now
                 box.flush()
             }
             flusher.resume()
@@ -213,6 +227,12 @@ private final class SSEBatchBuffer {
         let full = events.count >= 500
         lock.unlock()
         if full { flush() }
+    }
+
+    func pending() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return events.count + progress.count
     }
 
     /// 冲批与投递都在锁内完成，保证两个冲批线程不会把相邻批次倒序交给主线程

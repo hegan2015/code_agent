@@ -2,6 +2,21 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+/// 现场日志：GUI 进程的 print 会被丢弃，空白类问题需要事后取证
+enum Trace {
+    static func log(_ msg: String) {
+        let line = "\(Int(Date().timeIntervalSince1970)) \(msg)\n"
+        let url = URL(fileURLWithPath: "/tmp/ca_trace.log")
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile()
+            h.write(line.data(using: .utf8) ?? Data())
+            try? h.close()
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
 // MARK: - 设计令牌
 //
 // 与 B/S 端 src/main/resources/static/app.css 的 :root 一一对应：同一套深色底、
@@ -1497,19 +1512,28 @@ struct TimelinePane: View {
             Rectangle().fill(DS.line).frame(height: 1)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
+                    // 锚点必须放在 LazyVStack 外面：懒容器里未被实例化的子视图没有布局，
+                    // scrollTo 到这种 id 会落空/错位（整片空白的主因）；外层 VStack 的子视图始终存在
+                    VStack(alignment: .leading, spacing: 2) {
                         Color.clear.frame(height: 1).id(Self.topAnchorID)
                         if groups.isEmpty {
                             TimelinePlaceholder(state: state)
                         }
-                        ForEach(groups) { g in
-                            switch g {
-                            case .plain(let item):
-                                TimelineRow(state: state, item: item).id(item.id)
-                            case .turn(let turn):
-                                TurnGroupView(state: state, turn: turn).id(turn.id)
+                        // 分组数在百级（事件已折叠进轮次卡），用普通 VStack 全量实例化：
+                        // LazyVStack 在整段替换/裁剪后可能停在未实例化空白带，这是空白的根源
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(groups) { g in
+                                switch g {
+                                case .plain(let item):
+                                    TimelineRow(state: state, item: item).id(item.id)
+                                case .turn(let turn):
+                                    TurnGroupView(state: state, turn: turn).id(turn.id)
+                                }
                             }
                         }
+                        // 过滤切换/结构缩行时换身份强制重建：LazyVStack 会复用旧的惰性布局
+                        // 缓存，行集合被整体替换后容易停在未实例化状态（整片空白）
+                        .id("tl-\(state.ui.onlyImportant ? "imp" : "all")-\(state.ui.repaintEpoch)")
                         GeometryReader { g in
                             Color.clear.preference(key: TLBottomKey.self,
                                                    value: g.frame(in: .named("tl")).minY)
@@ -1517,9 +1541,6 @@ struct TimelinePane: View {
                         .frame(height: 1)
                         .id(Self.bottomAnchorID)
                     }
-                    // 过滤切换时换身份强制重建：LazyVStack 会复用旧的惰性布局缓存，
-                    // 行集合被整体替换后容易停在未实例化状态（整片空白）
-                    .id("tl-\(state.ui.onlyImportant ? "imp" : "all")-\(state.ui.repaintEpoch)")
                     .padding(.horizontal, DS.gapM).padding(.vertical, DS.gapS)
                 }
                 .coordinateSpace(name: "tl")
@@ -1572,6 +1593,16 @@ struct TimelinePane: View {
                 }
                 .onChange(of: state.ui.repaintEpoch) { _, _ in
                     guard !groups.isEmpty else { return }
+                    let target = state.ui.tlFollow ? Self.bottomAnchorID : Self.topAnchorID
+                    let anchor: UnitPoint = state.ui.tlFollow ? .bottom : .top
+                    DispatchQueue.main.async { proxy.scrollTo(target, anchor: anchor) }
+                }
+                .onChange(of: groups.count) { old, new in
+                    Trace.log("groups \(old)->\(new) follow=\(state.ui.tlFollow) events=\(state.timeline.count)")
+                    guard new < old, !groups.isEmpty else { return }
+                    // 上下文压缩/历史裁剪会把一批行合并或删除：行集合整体缩小时
+                    // 惰性布局容易停在未实例化空白带，跟随态直接重建并贴底
+                    if state.ui.tlFollow { state.ui.repaintEpoch &+= 1 }
                     DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { _ in
@@ -2000,14 +2031,14 @@ struct SpinCircle: View {
     var color: Color = DS.warn
     var size: CGFloat = 11
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { ctx in
-            let phase = ctx.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: 1.1) / 1.1
-            Image(systemName: "circle.dashed")
-                .font(.system(size: size, weight: .medium))
-                .foregroundStyle(color)
-                .rotationEffect(.degrees(phase * 360))
-        }
+        // 用 AppKit 原生转圈：动画在图层内自绘。TimelineView(.animation) 每帧都会提交一次
+        // SwiftUI 事务，长轮次等待期间 NSWindow 会跟着逐帧重算结构区域（整棵视图树），空闲也烧 30%+
+        ProgressView()
+            .progressViewStyle(.circular)
+            .controlSize(.small)
+            .tint(color)
+            .scaleEffect(size / 16.0)
+            .frame(width: size, height: size)
     }
 }
 
