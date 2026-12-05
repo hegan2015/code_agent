@@ -133,7 +133,13 @@ public class SseHub {
             synchronized (buf) {
                 snapshot = new ArrayList<>(buf);
             }
-            boolean covered = from == 0 || snapshot.isEmpty() || snapshot.get(0).id() <= from + 1;
+            // 缓冲非空、首帧不晚于 from+1、且最新帧不早于 from 才算续传成功。
+            // 缓冲为空或最新帧落在 from 之前只可能是后端重启（序号从头开始），
+            // 此时拿着旧 lastEventID 不会命中任何帧，必须回落轨迹文件整段补发，
+            // 否则客户端收到 0 条回放、页面一直空白。
+            boolean covered = !snapshot.isEmpty()
+                    && snapshot.get(0).id() <= from + 1
+                    && snapshot.get(snapshot.size() - 1).id() >= from;
             if (covered) {
                 for (Frame f : snapshot) {
                     if (f.id() > from) {

@@ -714,6 +714,14 @@ struct SessionRow: View {
 
 // MARK: - 会话详情
 
+/// 底部汇总条的锚点：概览浮层挂到详情页顶层渲染，才能让「点外面任意处收起」的遮罩盖住整块聊天区。
+private struct SummaryBarAnchorKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
 struct SessionDetailView: View {
     let state: AppState
 
@@ -738,6 +746,29 @@ struct SessionDetailView: View {
             composer
         }
         .background(DS.bg)
+        .overlayPreferenceValue(SummaryBarAnchorKey.self) { anchor in
+            if state.ui.turnSummaryOpen, let anchor {
+                GeometryReader { proxy in
+                    let r = proxy[anchor]
+                    ZStack(alignment: .topLeading) {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.easeOut(duration: 0.12)) { state.ui.turnSummaryOpen = false }
+                            }
+                        TurnSummaryPopover(state: state)
+                            .background(GeometryReader { g in
+                                Color.clear.preference(key: TurnSummaryHKey.self, value: g.size.height)
+                            })
+                            .onPreferenceChange(TurnSummaryHKey.self) { h in
+                                if abs(state.ui.turnSummaryPopH - h) > 0.5 { state.ui.turnSummaryPopH = h }
+                            }
+                            .offset(x: r.midX - 310, y: r.minY - state.ui.turnSummaryPopH - 6)
+                            .transition(.opacity)
+                    }
+                }
+            }
+        }
     }
 
     /// 右侧面板（与 B/S 抽屉一致）：文件 / 检查点 / 改动 / 截图 / 监控
@@ -1324,10 +1355,8 @@ struct ApprovalTray: View {
                         Task { await state.decide(requestID: a.id, decision: "allow", scope: scope) }
                     }
                     .buttonStyle(.webOK)
-                    .keyboardShortcut("y", modifiers: [])
                     Button("拒绝 (n)") { state.ui.denyTarget = a.id }
                         .buttonStyle(.webNo)
-                        .keyboardShortcut("n", modifiers: [])
                     Picker("", selection: Binding(
                         get: { scope },
                         set: { state.ui.trayScopes[a.id] = $0 }
@@ -1464,6 +1493,9 @@ struct TimelinePane: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
+                        if groups.isEmpty {
+                            TimelinePlaceholder(state: state)
+                        }
                         ForEach(groups) { g in
                             switch g {
                             case .plain(let item):
@@ -1509,6 +1541,36 @@ struct TimelinePane: View {
                     }
                 }
             }
+        }
+    }
+
+    /// 空时间线不是「页面空白」：按流状态给出人话提示，
+    /// 大轨迹回放/切换会话的头几秒也要让用户知道在加载而不是卡死。
+    private struct TimelinePlaceholder: View {
+        let state: AppState
+
+        var body: some View {
+            VStack(spacing: 10) {
+                switch (state.selectedID, state.streamState) {
+                case (nil, _):
+                    Text("未选择会话").font(.system(size: 12)).foregroundStyle(DS.dim)
+                case (_, .connecting), (_, .idle):
+                    ProgressView().controlSize(.small)
+                    Text("正在连接事件流…").font(.system(size: 12)).foregroundStyle(DS.dim)
+                case let (_, .closed(msg)):
+                    Text("事件流断开：\(msg)").font(.system(size: 12)).foregroundStyle(DS.err)
+                    Text("正在重连，稍候会自动补发历史").font(.system(size: 11)).foregroundStyle(DS.faint)
+                case (_, .open):
+                    if state.ui.onlyImportant && !state.timeline.isEmpty {
+                        Text("当前筛选下没有重要消息（共 \(state.timeline.count) 条）")
+                            .font(.system(size: 12)).foregroundStyle(DS.dim)
+                    } else {
+                        Text("暂无消息，发送一条指令开始").font(.system(size: 12)).foregroundStyle(DS.dim)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 48)
         }
     }
 
@@ -1644,20 +1706,8 @@ struct TurnSummaryBar: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 16).padding(.bottom, 8)
-        .overlay(alignment: .top) {
-            if state.ui.turnSummaryOpen {
-                TurnSummaryPopover(state: state)
-                    .background(GeometryReader { g in
-                        Color.clear.preference(key: TurnSummaryHKey.self, value: g.size.height)
-                    })
-                    .onPreferenceChange(TurnSummaryHKey.self) { h in
-                        if abs(state.ui.turnSummaryPopH - h) > 0.5 { state.ui.turnSummaryPopH = h }
-                    }
-                    .offset(y: -state.ui.turnSummaryPopH - 6)
-                    .transition(.opacity)
-                    .zIndex(3)
-            }
-        }
+        // 概览浮层由 SessionDetailView 顶层渲染（可盖全聊天区做「点外部收起」），这里只提供锚点
+        .anchorPreference(key: SummaryBarAnchorKey.self, value: .bounds) { $0 }
     }
 }
 

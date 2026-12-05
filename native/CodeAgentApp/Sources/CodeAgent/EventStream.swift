@@ -92,14 +92,16 @@ final class EventStream {
             }
             attempt = 0
             onState?(.open)
-            // 读线程按行喂解析器，1s 心跳定时把解析完的事件与批缓冲冲给主线程。
+            // 读线程按行喂解析器，100ms 定时把解析完的事件与批缓冲冲给主线程。
             // 不能只在「下一条事件到达」时冲：一轮的最后一批（往往正好含 result）
             // 后面可能长时间没有新事件，会一直卡在缓冲里，表现为「web 已出结果、原生还在执行中」。
+            // 这个定时器也是不足 500 条的小批唯一的出路；间隔必须远小于用户可感知的延迟，
+            // 曾经用 1s 导致稀疏事件（普通消息/审批）最坏晚 1 秒才上屏，观感就是「推送太慢」。
             let box = SSEBatchBuffer { [weak self] events in self?.onEvents?(events) }
             let parser = SSEEventParser(box: box)
             let flusher = DispatchSource.makeTimerSource(
                 queue: DispatchQueue(label: "code-agent.sse.flush"))
-            flusher.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+            flusher.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
             flusher.setEventHandler {
                 parser.flushPending()
                 box.flush()

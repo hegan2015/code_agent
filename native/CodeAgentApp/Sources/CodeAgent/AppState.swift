@@ -403,11 +403,16 @@ final class AppState {
                 }
             } else if let id = selectedID, !live.contains(where: { $0.id == id }),
                       persisted.contains(where: { $0.id == id }), !revivingSelected {
-                // 后端重启后已选会话退回历史：静默 /reload 拉回内存，SSE 会自动重连
+                // 后端重启后已选会话退回历史：静默 /reload 拉回内存，SSE 会自动重连。
+                // 但重启后服务端事件缓冲已清空，旧 lastEventID 续传只会拿到空回放，
+                // 所以拉回成功后要清空时间线并重建连接（from=0 整段回放），否则页面一直空白。
                 revivingSelected = true
                 defer { revivingSelected = false }
-                _ = try? await backend.reload(id)
-                await refreshSessions(quiet: true)
+                if (try? await backend.reload(id)) != nil {
+                    clearTimeline()
+                    startStream(id)
+                    await refreshSessions(quiet: true)
+                }
             }
         } catch {
             if !quiet { failure = error.localizedDescription }
@@ -507,6 +512,17 @@ final class AppState {
         ui.sugDismissed = false
         commands = []
         pendingApprovalIDs = []
+        startStream(id)
+        Task {
+            await loadSnapshot(id)
+            await refreshApprovals(id)
+            await loadCommands(id)
+        }
+    }
+
+    /// 重建选中会话的 SSE 连接（select 与后端重启后的恢复共用）。
+    /// 新连接不带 lastEventID，等价于 from=0：服务端从轨迹文件整段回放。
+    private func startStream(_ id: String) {
         stream?.stop()
         let s = EventStream(backend: backend, sessionID: id)
         s.onState = { [weak self] st in
@@ -536,17 +552,13 @@ final class AppState {
                 }
                 if Self.debugEvents {
                     let now = ProcessInfo.processInfo.systemUptime
-                    print("[sse] at=\(String(format: "%.2f", now)) n=\(batch.count) apply=\(Int((now - t0) * 1000))ms")
+                    let ms = Int(Date().timeIntervalSince1970 * 1000)
+                    print("[sse] epoch=\(ms) at=\(String(format: "%.2f", now)) n=\(batch.count) apply=\(Int((now - t0) * 1000))ms")
                 }
             }
         }
         stream = s
         s.start()
-        Task {
-            await loadSnapshot(id)
-            await refreshApprovals(id)
-            await loadCommands(id)
-        }
     }
 
     /// queue_changed/result 触发的刷新去抖：回放期间上百条事件只打一次后端
@@ -634,16 +646,23 @@ final class AppState {
         ui.sugIdx = 0
     }
 
-    /// 输入变化：程序写入（应用补全）不重开补全层，用户键入则复位选中并恢复弹层
+    /// 输入变化：程序写入（应用补全）不重开补全层，用户键入则复位选中并恢复弹层。
+    /// 只在状态真的变化时写 ui：每次键入都写一遍会触发所有读 ui 的视图重算（大时间线会卡顿）。
     func inputChanged() {
-        if sugApplied { sugApplied = false } else { ui.sugDismissed = false }
-        ui.sugIdx = 0
+        if sugApplied {
+            sugApplied = false
+        } else if ui.sugDismissed {
+            ui.sugDismissed = false
+        }
+        if ui.sugIdx != 0 { ui.sugIdx = 0 }
     }
 
     /// 补全可见时的方向键/回车/Esc 接管；返回 true 表示已消费该按键
     private func handleSuggestKey(_ ev: NSEvent) -> Bool {
         let items = suggestItems
         guard !items.isEmpty, !ev.modifierFlags.contains(.command) else { return false }
+        // 拼音组合中（marked text）的方向键/回车属于输入法，不能抢
+        if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true { return false }
         switch ev.keyCode {
         case 125:
             ui.sugIdx = (min(ui.sugIdx, items.count - 1) + 1) % items.count
