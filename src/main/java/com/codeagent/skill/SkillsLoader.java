@@ -10,15 +10,23 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 技能装载与三层渐进披露（详细设计 §6）。
  * L1 常驻、L2 由 LoadSkill 拉入、L3 由 ReadSkillResource 按需读。
+ *
+ * 解析结果按目录缓存：SKILL.md / references/ 的 mtime+size 未变就复用，
+ * 列表轮询与每轮系统提示构建不再重复读盘。
  */
 @Component
 public class SkillsLoader {
 
+    private record Cached(long mdMtime, long mdSize, long refsMtime, SkillMeta meta) {
+    }
+
     private final AppProps props;
+    private final Map<String, Cached> dirCache = new ConcurrentHashMap<>();
 
     public SkillsLoader(AppProps props) {
         this.props = props;
@@ -50,7 +58,7 @@ public class SkillsLoader {
                 if (!Files.exists(md)) {
                     continue;
                 }
-                SkillMeta meta = parse(p, scope, Files.readString(md));
+                SkillMeta meta = cachedParse(p, md, scope);
                 if (meta != null) {
                     out.put(meta.name(), meta);
                 }
@@ -58,6 +66,25 @@ public class SkillsLoader {
         } catch (Exception ignored) {
             // 单个技能目录读失败不影响其他技能
         }
+    }
+
+    private SkillMeta cachedParse(Path dir, Path md, String scope) throws java.io.IOException {
+        long mdMtime = Files.getLastModifiedTime(md).toMillis();
+        long mdSize = Files.size(md);
+        Path refs = dir.resolve("references");
+        long refsMtime = Files.isDirectory(refs) ? Files.getLastModifiedTime(refs).toMillis() : -1;
+        String key = dir.toAbsolutePath().normalize().toString();
+        Cached c = dirCache.get(key);
+        if (c != null && c.mdMtime() == mdMtime && c.mdSize() == mdSize && c.refsMtime() == refsMtime) {
+            return c.meta();
+        }
+        SkillMeta meta = parse(dir, scope, Files.readString(md));
+        if (meta == null) {
+            dirCache.remove(key);
+        } else {
+            dirCache.put(key, new Cached(mdMtime, mdSize, refsMtime, meta));
+        }
+        return meta;
     }
 
     public SkillMeta parse(Path dir, String scope, String text) {

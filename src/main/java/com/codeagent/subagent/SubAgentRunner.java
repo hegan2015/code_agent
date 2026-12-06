@@ -56,6 +56,21 @@ public class SubAgentRunner {
     private final java.util.concurrent.atomic.AtomicInteger inflight = new java.util.concurrent.atomic.AtomicInteger();
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<String, Map<String, Object>> summaries = new ConcurrentHashMap<>();
+    /** 子代理进度节流：token/thinking/budget 这类高频事件按任务合并，关键状态事件仍即时。 */
+    private static final long PROGRESS_MIN_MS = Math.max(0, envLong("CA_SUBAGENT_PROGRESS_MS", 200));
+    private final Map<String, Long> lastProgressAt = new ConcurrentHashMap<>();
+
+    private static long envLong(String key, long fallback) {
+        String v = System.getenv(key);
+        if (v == null || v.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Long.parseLong(v.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
 
     public SubAgentRunner(AppProps props, ObjectProvider<AgentLoop> loop, SessionManager sessions,
                           SessionEventBus bus, CostAccountant cost, ModelCatalog models, ObjectProvider<ToolRegistry> registry,
@@ -283,6 +298,19 @@ public class SubAgentRunner {
     }
 
     private void emitProgress(AgentSession owner, AgentSession.SubAgentTask task, String event) {
+        boolean urgent = switch (event) {
+            case "tool_call", "tool_result", "error", "result", "permission_result",
+                 "compressed", "phase", "done" -> true;
+            default -> false;
+        };
+        long now = System.currentTimeMillis();
+        if (!urgent) {
+            Long last = lastProgressAt.get(task.taskId);
+            if (last != null && now - last < PROGRESS_MIN_MS) {
+                return;
+            }
+        }
+        lastProgressAt.put(task.taskId, now);
         Map<String, Object> progress = task.snapshot();
         progress.put("last_event", event);
         bus.emit(owner.id, "subagent_progress", progress);
@@ -300,6 +328,7 @@ public class SubAgentRunner {
         String error = failure != null ? failure : summary.get("error") instanceof String s ? s : null;
         task.finish(terminal, conclusion, error, summary.get("changed_files") instanceof List<?> files ? files : List.of());
         emitProgress(owner, task, "done");
+        lastProgressAt.remove(task.taskId);
         Map<String, Object> done = new LinkedHashMap<>();
         done.put("task_id", task.taskId);
         done.put("summary", summary);

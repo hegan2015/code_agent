@@ -216,7 +216,7 @@ private final class SSEBatchBuffer {
         }
         lock.lock()
         progress[tid] = (raw, events.count)
-        let full = events.count >= 500
+        let full = events.count >= 6000
         lock.unlock()
         if full { flush() }
     }
@@ -224,7 +224,7 @@ private final class SSEBatchBuffer {
     func add(_ name: String, _ payload: J) {
         lock.lock()
         events.append((name, payload))
-        let full = events.count >= 500
+        let full = events.count >= 6000
         lock.unlock()
         if full { flush() }
     }

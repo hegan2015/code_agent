@@ -76,6 +76,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         window.setFrameAutosaveName("CodeAgentMainWindow")
         window.center()
 
+        // 窗口不可见/被遮挡/App 失焦时事件先入队，不做布局；恢复可见后一次性补齐
+        state.uiVisibleProvider = { [weak self] in
+            guard let win = self?.window, win.isVisible, !win.isMiniaturized,
+                  win.occlusionState.contains(.visible), NSApp.isActive else { return false }
+            return true
+        }
+        for name in [NSApplication.didBecomeActiveNotification,
+                     NSWindow.didDeminiaturizeNotification,
+                     NSWindow.didChangeOcclusionStateNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.state.flushPendingIfVisible() }
+            }
+        }
+
         buildMainMenu()
         setupStatusItem()
         if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" {

@@ -16,9 +16,11 @@ import com.codeagent.util.Json;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 上下文预算、分级淘汰与 LLM 摘要压缩。
@@ -50,6 +52,25 @@ public class ContextManager {
     private final CostAccountant cost;
     private final CompactEventBus bus;
 
+    /** toolSchemas 的全量序列化长度：同一轮预算算 3–4 次，按列表实例缓存。 */
+    private record SchemaChars(List<Map<String, Object>> ref, int chars) {
+    }
+
+    private final Map<String, SchemaChars> schemaChars = new ConcurrentHashMap<>();
+
+    private int toolChars(AgentSession s, List<Map<String, Object>> toolSchemas) {
+        if (toolSchemas == null || toolSchemas.isEmpty()) {
+            return 0;
+        }
+        SchemaChars c = schemaChars.get(s.id);
+        if (c != null && c.ref() == toolSchemas) {
+            return c.chars();
+        }
+        int chars = Json.write(toolSchemas).length();
+        schemaChars.put(s.id, new SchemaChars(toolSchemas, chars));
+        return chars;
+    }
+
     public ContextManager(AppProps props, SettingsStore settings, HookBus hooks, CostAccountant cost,
                           CompactEventBus bus) {
         this.props = props;
@@ -62,7 +83,7 @@ public class ContextManager {
     public BudgetBreakdown budget(AgentSession s, String systemPrompt, List<Map<String, Object>> toolSchemas,
                                   String skillMeta, String memory) {
         int sysChars = len(systemPrompt);
-        int toolChars = toolSchemas == null ? 0 : Json.write(toolSchemas).length();
+        int toolChars = toolChars(s, toolSchemas);
         int skillChars = len(skillMeta);
         int memChars = len(memory);
         int msgChars;
@@ -255,6 +276,18 @@ public class ContextManager {
     private boolean evict(AgentSession s) {
         boolean changed = false;
         synchronized (s.history) {
+            // 先建 tool_use_id → ToolCall 索引：原来每条 tool 消息都向前回溯，长历史每轮 O(n²)
+            Map<String, ToolCall> callById = new HashMap<>();
+            for (ChatMessage h : s.history) {
+                if (!h.hasToolCalls()) {
+                    continue;
+                }
+                for (ToolCall tc : h.toolCalls) {
+                    if (tc.id != null) {
+                        callById.put(tc.id, tc);
+                    }
+                }
+            }
             int keepWindow = Math.max(0, s.history.size() - Math.max(0, props.getKeepRecent()));
             for (int i = 0; i < s.history.size(); i++) {
                 ChatMessage m = s.history.get(i);
@@ -264,17 +297,16 @@ public class ContextManager {
                 if (!"tool".equals(m.role) || m.content == null || m.content.startsWith("[已读取")) {
                     continue;
                 }
-                String toolName = toolNameFor(s, i);
+                ToolCall tc = m.toolUseId == null ? null : callById.get(m.toolUseId);
+                String toolName = tc == null ? "" : tc.name;
                 String text = m.content;
                 if (List.of("ReadFile", "Glob", "Grep").contains(toolName)) {
                     m.content = "[已读取 " + firstLine(text) + "，内容省略，需要时重读]";
                     changed = true;
-                    if ("ReadFile".equals(toolName)) {
+                    if ("ReadFile".equals(toolName) && tc != null && tc.arguments != null
+                            && tc.arguments.get("path") instanceof String p) {
                         // 正文已被占位替代，读状态同步失效，否则重读会被误判为「未变更」
-                        ToolCall tc = toolCallAt(s, i);
-                        if (tc != null && tc.arguments != null && tc.arguments.get("path") instanceof String p) {
-                            s.readState.remove(p);
-                        }
+                        s.readState.remove(p);
                     }
                 } else if ("Bash".equals(toolName)) {
                     boolean failed = text.contains("exit_code=") && !text.contains("exit_code=0");
@@ -327,26 +359,6 @@ public class ContextManager {
             sb.append(lines[j]).append('\n');
         }
         return sb.toString();
-    }
-
-    private String toolNameFor(AgentSession s, int toolIndex) {
-        ToolCall tc = toolCallAt(s, toolIndex);
-        return tc == null ? "" : tc.name;
-    }
-
-    private ToolCall toolCallAt(AgentSession s, int toolIndex) {
-        ChatMessage tm = s.history.get(toolIndex);
-        for (int i = toolIndex - 1; i >= 0; i--) {
-            ChatMessage m = s.history.get(i);
-            if (m.hasToolCalls()) {
-                for (ToolCall tc : m.toolCalls) {
-                    if (tc.id.equals(tm.toolUseId)) {
-                        return tc;
-                    }
-                }
-            }
-        }
-        return null;
     }
 
     private String firstLine(String s) {

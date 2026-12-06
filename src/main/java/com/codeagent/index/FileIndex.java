@@ -35,13 +35,26 @@ public class FileIndex {
     }
 
     private final Map<String, Cache> caches = new ConcurrentHashMap<>();
+    private final Map<String, Object> buildLocks = new ConcurrentHashMap<>();
 
-    public synchronized Cache snapshot(Path workspace) {
+    /** 只按工作区单飞：不同工作区的目录遍历不再被同一个全局锁串行化。 */
+    public Cache snapshot(Path workspace) {
         String key = workspace.toAbsolutePath().normalize().toString();
         Cache c = caches.get(key);
         if (c != null && System.currentTimeMillis() - c.builtAt() < TTL_MS) {
             return c;
         }
+        Object lock = buildLocks.computeIfAbsent(key, k -> new Object());
+        synchronized (lock) {
+            c = caches.get(key);
+            if (c != null && System.currentTimeMillis() - c.builtAt() < TTL_MS) {
+                return c;
+            }
+            return build(workspace, key);
+        }
+    }
+
+    private Cache build(Path workspace, String key) {
         List<Entry> entries = new ArrayList<>();
         boolean[] truncated = {false};
         try {

@@ -8,16 +8,23 @@ import com.codeagent.llm.ChatMessage;
 import com.codeagent.util.Json;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import jakarta.annotation.PreDestroy;
 
 /**
  * 会话轨迹落盘与恢复（详细设计 §2.5）。
@@ -36,9 +43,89 @@ public class SessionStore {
     private final Map<String, Object> writeLocks = new ConcurrentHashMap<>();
     private final Map<String, Path> locations = new ConcurrentHashMap<>();
 
+    /** 常驻 writer：避免每事件 open/write/close 四次 syscall；200ms 或 256KB 触发 flush。 */
+    private static final int FLUSH_BYTES = 256 * 1024;
+    private final Map<String, SessionWriter> writers = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService flushTicker = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "session-flush");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final class SessionWriter {
+        final Path path;
+        final java.io.BufferedWriter out;
+        long pending;
+        long size;
+
+        SessionWriter(Path path, java.io.BufferedWriter out) {
+            this.path = path;
+            this.out = out;
+        }
+    }
+
+    private record RowCache(long mtime, long size, long titleM, long metaM, Map<String, Object> row) {
+    }
+
+    private record ListCache(long at, List<Map<String, Object>> rows) {
+    }
+
+    private static final long LIST_TTL_MS = 2_000;
+    private final Map<String, RowCache> rowCaches = new ConcurrentHashMap<>();
+    private volatile ListCache listCache;
+    private volatile ListCache archivedCache;
+
     public SessionStore(AppProps props) {
         this.props = props;
         migrateLegacy();
+        flushTicker.scheduleWithFixedDelay(this::flushWriters, 200, 200, TimeUnit.MILLISECONDS);
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        flushTicker.shutdownNow();
+        for (String id : new ArrayList<>(writers.keySet())) {
+            closeWriter(id);
+        }
+    }
+
+    private void flushWriters() {
+        for (String id : new ArrayList<>(writers.keySet())) {
+            Object lock = writeLocks.computeIfAbsent(id, k -> new Object());
+            synchronized (lock) {
+                SessionWriter w = writers.get(id);
+                if (w != null) {
+                    flushLocked(w);
+                }
+            }
+        }
+    }
+
+    private void flushLocked(SessionWriter w) {
+        if (w.pending <= 0) {
+            return;
+        }
+        try {
+            w.out.flush();
+        } catch (Exception ignored) {
+            // 下一次写入会用 store_error 反馈
+        }
+        w.pending = 0;
+    }
+
+    private void closeWriter(String sessionId) {
+        Object lock = writeLocks.computeIfAbsent(sessionId, k -> new Object());
+        synchronized (lock) {
+            SessionWriter w = writers.remove(sessionId);
+            if (w == null) {
+                return;
+            }
+            try {
+                w.out.close();
+            } catch (Exception ignored) {
+                // 关闭失败不影响后续重开
+            }
+        }
     }
 
     public Path dir() {
@@ -200,6 +287,7 @@ public class SessionStore {
         checkId(sessionId);
         // 与 write() 共用每会话锁：移动与追写串行化，避免收尾写入重建顶层文件
         synchronized (writeLocks.computeIfAbsent(sessionId, k -> new Object())) {
+            closeWriter(sessionId);
             if (isArchived(sessionId)) {
                 throw new IllegalStateException("会话已归档：" + sessionId);
             }
@@ -221,12 +309,14 @@ public class SessionStore {
             } catch (Exception e) {
                 throw new IllegalStateException("归档失败：" + e.getMessage(), e);
             }
+            invalidateLists();
         }
     }
 
     public synchronized void unarchive(String sessionId) {
         checkId(sessionId);
         synchronized (writeLocks.computeIfAbsent(sessionId, k -> new Object())) {
+            closeWriter(sessionId);
             Path base = baseOf(sessionId);
             Path src = base.resolve("archive").resolve(sessionId + ".jsonl");
             if (!Files.exists(src)) {
@@ -248,12 +338,14 @@ public class SessionStore {
             } catch (Exception e) {
                 throw new IllegalStateException("恢复归档失败：" + e.getMessage(), e);
             }
+            invalidateLists();
         }
     }
 
     /** 永久删除归档（不可恢复，调用方需用户确认）。 */
     public synchronized void deleteArchived(String sessionId) {
         checkId(sessionId);
+        closeWriter(sessionId);
         Path base = baseOf(sessionId);
         Path f = base.resolve("archive").resolve(sessionId + ".jsonl");
         if (!Files.exists(f)) {
@@ -266,6 +358,7 @@ public class SessionStore {
         } catch (Exception e) {
             throw new IllegalStateException("删除归档失败：" + e.getMessage(), e);
         }
+        invalidateLists();
     }
 
     public void saveTitle(String sessionId, String title) {
@@ -274,6 +367,8 @@ public class SessionStore {
             Files.createDirectories(t.getParent());
             Files.writeString(t, title,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            rowCaches.clear();
+            invalidateLists();
         } catch (Exception ignored) {
             // 标题落盘失败不影响会话运行
         }
@@ -343,29 +438,63 @@ public class SessionStore {
         append(session, "message", payload);
     }
 
+    /** 读文件前把缓冲刷盘：回放/恢复/导出能看到最新事件。 */
+    public void flush(String sessionId) {
+        Object lock = writeLocks.get(sessionId);
+        if (lock == null) {
+            return;
+        }
+        synchronized (lock) {
+            SessionWriter w = writers.get(sessionId);
+            if (w != null) {
+                flushLocked(w);
+            }
+        }
+    }
+
     private void write(AgentSession session, Map<String, Object> record) {
         Object lock = writeLocks.computeIfAbsent(session.id, k -> new Object());
         synchronized (lock) {
             try {
-                Path base = projectDir(session.workspace.toString());
-                locations.put(session.id, base);
-                Files.createDirectories(base);
-                Path f = base.resolve(session.id + ".jsonl");
-                if (!Files.exists(f)) {
-                    Path archived = base.resolve("archive").resolve(session.id + ".jsonl");
-                    if (Files.exists(archived)) {
-                        // 删除=归档后循环线程的收尾 result 仍要落盘：追写归档轨迹，不重建顶层残留
-                        f = archived;
-                    } else if (session.cancelled.get()) {
-                        return; // 轨迹已被永久删除，不复活
-                    }
+                SessionWriter w = writers.get(session.id);
+                // 归档/恢复归档会移动轨迹文件：旧句柄指向已移动的 inode，必须重开
+                if (w != null && !Files.exists(w.path)) {
+                    closeWriter(session.id);
+                    w = null;
                 }
-                if (Files.exists(f) && Files.size(f) > props.getSessionFileMaxBytes()) {
+                if (w == null) {
+                    Path base = projectDir(session.workspace.toString());
+                    locations.put(session.id, base);
+                    Files.createDirectories(base);
+                    Path f = base.resolve(session.id + ".jsonl");
+                    if (!Files.exists(f)) {
+                        Path archived = base.resolve("archive").resolve(session.id + ".jsonl");
+                        if (Files.exists(archived)) {
+                            // 删除=归档后循环线程的收尾 result 仍要落盘：追写归档轨迹，不重建顶层残留
+                            f = archived;
+                        } else if (session.cancelled.get()) {
+                            return; // 轨迹已被永久删除，不复活
+                        }
+                    }
+                    long size = Files.exists(f) ? Files.size(f) : 0;
+                    java.io.BufferedWriter out = Files.newBufferedWriter(f, StandardCharsets.UTF_8,
+                            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                    w = new SessionWriter(f, out);
+                    w.size = size;
+                    writers.put(session.id, w);
+                }
+                String line = Json.write(record) + "\n";
+                w.out.write(line);
+                w.pending += line.length();
+                w.size += line.length();
+                if (w.size > props.getSessionFileMaxBytes()) {
                     session.extra.put("store_oversize", true);
                 }
-                Files.writeString(f, Json.write(record) + "\n",
-                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                if (w.pending >= FLUSH_BYTES) {
+                    flushLocked(w);
+                }
             } catch (Exception e) {
+                closeWriter(session.id);
                 session.extra.put("store_error", "轨迹落盘失败：" + e.getMessage());
             }
         }
@@ -379,6 +508,26 @@ public class SessionStore {
     }
 
     @SuppressWarnings("unchecked")
+    private void parseRecord(List<Map<String, Object>> records, List<String> warnings,
+                             String line, long lineNo, boolean last) {
+        if (line.isBlank()) {
+            return;
+        }
+        try {
+            Object o = Json.read(line);
+            if (o instanceof Map<?, ?> m) {
+                records.add((Map<String, Object>) m);
+            }
+        } catch (RuntimeException e) {
+            if (last) {
+                warnings.add("末尾半截行已丢弃（崩溃时写一半）：行 " + lineNo);
+            } else {
+                warnings.add("轨迹第 " + lineNo + " 行损坏已跳过");
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
     public Restored restore(String sessionId) {
         Path f = file(sessionId);
         if (!Files.exists(f)) {
@@ -387,31 +536,28 @@ public class SessionStore {
         if (!Files.exists(f)) {
             throw new IllegalArgumentException(ErrorCode.E_SESSION_NOT_FOUND + ": " + sessionId);
         }
-        List<String> lines;
-        try {
-            lines = Files.readAllLines(f);
-        } catch (Exception e) {
-            throw new IllegalStateException(ErrorCode.E_SESSION_CORRUPT + ": " + e.getMessage(), e);
-        }
+        flush(sessionId);
         List<Map<String, Object>> records = new ArrayList<>();
         List<String> warnings = new ArrayList<>();
-        for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
-            if (line.isBlank()) {
-                continue;
-            }
-            try {
-                Object o = Json.read(line);
-                if (o instanceof Map<?, ?> m) {
-                    records.add((Map<String, Object>) m);
+        try (java.io.BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            // 流式逐行解析：原来 readAllLines 先把整份轨迹（GB 级）装进内存再解析
+            String prev = null;
+            long prevNo = 0;
+            long lineNo = 0;
+            String cur;
+            while ((cur = reader.readLine()) != null) {
+                lineNo++;
+                if (prev != null) {
+                    parseRecord(records, warnings, prev, prevNo, false);
                 }
-            } catch (RuntimeException e) {
-                if (i == lines.size() - 1) {
-                    warnings.add("末尾半截行已丢弃（崩溃时写一半）：行 " + (i + 1));
-                } else {
-                    warnings.add("轨迹第 " + (i + 1) + " 行损坏已跳过");
-                }
+                prev = cur;
+                prevNo = lineNo;
             }
+            if (prev != null) {
+                parseRecord(records, warnings, prev, prevNo, true);
+            }
+        } catch (Exception e) {
+            throw new IllegalStateException(ErrorCode.E_SESSION_CORRUPT + ": " + e.getMessage(), e);
         }
         boolean incomplete = false;
         long expected = 1;
@@ -542,14 +688,20 @@ public class SessionStore {
     /** 孤立 tool_use_id 补合成结果。内容刻意不猜成败。 */
     private int repairPairing(List<ChatMessage> history) {
         int fixed = 0;
+        // 先建一次索引：原来每条 tool_calls 都全表 anyMatch，长历史恢复退化为 O(n²)
+        Set<String> answered = new HashSet<>();
+        for (ChatMessage m : history) {
+            if ("tool".equals(m.role) && m.toolUseId != null) {
+                answered.add(m.toolUseId);
+            }
+        }
         for (int i = 0; i < history.size(); i++) {
             ChatMessage m = history.get(i);
             if (!m.hasToolCalls()) {
                 continue;
             }
             for (var tc : m.toolCalls) {
-                boolean paired = history.stream()
-                        .anyMatch(x -> "tool".equals(x.role) && tc.id.equals(x.toolUseId));
+                boolean paired = !answered.add(tc.id);
                 if (!paired) {
                     int insert = i + 1;
                     while (insert < history.size() && "tool".equals(history.get(insert).role)) {
@@ -569,6 +721,10 @@ public class SessionStore {
     }
 
     public List<Map<String, Object>> list() {
+        ListCache c = listCache;
+        if (c != null && System.currentTimeMillis() - c.at() < LIST_TTL_MS) {
+            return c.rows();
+        }
         List<Map<String, Object>> out = new ArrayList<>(scan(dir()));
         Path pRoot = dir().resolve("p");
         try (var st = Files.list(pRoot)) {
@@ -577,10 +733,16 @@ public class SessionStore {
             // p/ 不存在返回 legacy 扫描结果
         }
         out.sort((a, b) -> String.valueOf(b.get("modified")).compareTo(String.valueOf(a.get("modified"))));
-        return out;
+        List<Map<String, Object>> rows = List.copyOf(out);
+        listCache = new ListCache(System.currentTimeMillis(), rows);
+        return rows;
     }
 
     public List<Map<String, Object>> listArchived() {
+        ListCache c = archivedCache;
+        if (c != null && System.currentTimeMillis() - c.at() < LIST_TTL_MS) {
+            return c.rows();
+        }
         List<Map<String, Object>> out = new ArrayList<>(scan(archiveDir()));
         Path pRoot = dir().resolve("p");
         try (var st = Files.list(pRoot)) {
@@ -589,36 +751,24 @@ public class SessionStore {
             // p/ 不存在返回 legacy 扫描结果
         }
         out.sort((a, b) -> String.valueOf(b.get("modified")).compareTo(String.valueOf(a.get("modified"))));
-        return out;
+        List<Map<String, Object>> rows = List.copyOf(out);
+        archivedCache = new ListCache(System.currentTimeMillis(), rows);
+        return rows;
+    }
+
+    private void invalidateLists() {
+        listCache = null;
+        archivedCache = null;
     }
 
     private List<Map<String, Object>> scan(Path d) {
         List<Map<String, Object>> out = new ArrayList<>();
         try (var st = Files.list(d)) {
             st.filter(p -> p.toString().endsWith(".jsonl")).forEach(p -> {
-                Map<String, Object> m = new LinkedHashMap<>();
-                String name = p.getFileName().toString();
-                String sid = name.substring(0, name.length() - 6);
-                m.put("session_id", sid);
-                String title = readTitle(sid);
-                if (title != null) {
-                    m.put("title", title);
+                Map<String, Object> m = rowOf(p);
+                if (m != null) {
+                    out.add(m);
                 }
-                String ws = workspaceOfTrajectory(p);
-                if (!ws.isEmpty()) {
-                    m.put("workspace", ws);
-                }
-                Map<String, Object> meta = readMeta(sid);
-                if (!meta.isEmpty()) {
-                    m.put("meta", meta);
-                }
-                try {
-                    m.put("bytes", Files.size(p));
-                    m.put("modified", Files.getLastModifiedTime(p).toInstant().toString());
-                } catch (Exception ignored) {
-                    // 元信息读不到不影响列出
-                }
-                out.add(m);
             });
         } catch (Exception ignored) {
             // 目录不存在返回空列表
@@ -626,7 +776,57 @@ public class SessionStore {
         return out;
     }
 
+    /**
+     * 单行元信息带 mtime 校验的缓存：原来每个文件 5 次 open（标题/工作区/元数据/大小/mtime），
+     * 大目录列表轮询成为纯 IO 开销；现在只做 3–5 次 stat，未变更直接复用整行。
+     */
+    private Map<String, Object> rowOf(Path p) {
+        String name = p.getFileName().toString();
+        String sid = name.substring(0, name.length() - 6);
+        try {
+            long mtime = Files.getLastModifiedTime(p).toMillis();
+            long size = Files.size(p);
+            Path title = baseOf(sid).resolve(sid + ".title");
+            if (!Files.exists(title)) {
+                title = baseOf(sid).resolve("archive").resolve(sid + ".title");
+            }
+            long titleM = Files.exists(title) ? Files.getLastModifiedTime(title).toMillis() : -1;
+            Path metaFile = baseOf(sid).resolve(sid + ".meta.json");
+            if (!Files.exists(metaFile)) {
+                metaFile = baseOf(sid).resolve("archive").resolve(sid + ".meta.json");
+            }
+            long metaM = Files.exists(metaFile) ? Files.getLastModifiedTime(metaFile).toMillis() : -1;
+            String key = p.toAbsolutePath().normalize().toString();
+            RowCache cached = rowCaches.get(key);
+            if (cached != null && cached.mtime() == mtime && cached.size() == size
+                    && cached.titleM() == titleM && cached.metaM() == metaM) {
+                return cached.row();
+            }
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("session_id", sid);
+            String titleText = readTitle(sid);
+            if (titleText != null) {
+                m.put("title", titleText);
+            }
+            String ws = workspaceOfTrajectory(p);
+            if (!ws.isEmpty()) {
+                m.put("workspace", ws);
+            }
+            Map<String, Object> meta = readMeta(sid);
+            if (!meta.isEmpty()) {
+                m.put("meta", meta);
+            }
+            m.put("bytes", size);
+            m.put("modified", Instant.ofEpochMilli(mtime).toString());
+            rowCaches.put(key, new RowCache(mtime, size, titleM, metaM, m));
+            return m;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     public String export(AgentSession session, Path exportsDir) throws Exception {
+        flush(session.id);
         Files.createDirectories(exportsDir);
         String name = "export-" + session.id + "-" + System.currentTimeMillis() + ".jsonl";
         Path target = exportsDir.resolve(name);
@@ -673,6 +873,8 @@ public class SessionStore {
             Files.createDirectories(f.getParent());
             Files.writeString(f, Json.write(meta),
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            rowCaches.clear();
+            invalidateLists();
         } catch (Exception ignored) {
             // 元数据落盘失败不影响会话运行
         }

@@ -86,6 +86,7 @@ public class TodoListTool implements Tool {
         try {
             synchronized (lock(file)) {
                 Files.createDirectories(file.getParent());
+                invalidateList(file);
                 Files.writeString(file, Json.write(todos),
                         StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             }
@@ -156,11 +157,30 @@ public class TodoListTool implements Tool {
             if (!Files.exists(file)) {
                 return List.of();
             }
+            // 步骤文件每轮尾注入都会读：mtime+size 未变复用解析结果
+            long mtime = Files.getLastModifiedTime(file).toMillis();
+            long size = Files.size(file);
+            String key = file.toAbsolutePath().normalize().toString();
+            CachedList c = LIST_CACHE.get(key);
+            if (c != null && c.mtime() == mtime && c.size() == size) {
+                return c.list();
+            }
             Object o = Json.read(Files.readString(file));
-            return o instanceof List<?> l ? (List<Map<String, Object>>) l : List.of();
+            List<Map<String, Object>> out = o instanceof List<?> l ? (List<Map<String, Object>>) l : List.of();
+            LIST_CACHE.put(key, new CachedList(mtime, size, out));
+            return out;
         } catch (Exception e) {
             return List.of();
         }
+    }
+
+    private record CachedList(long mtime, long size, List<Map<String, Object>> list) {
+    }
+
+    private static final Map<String, CachedList> LIST_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void invalidateList(Path file) {
+        LIST_CACHE.remove(file.toAbsolutePath().normalize().toString());
     }
 
     /** 每轮以宿主尾消息注入，压缩不淘汰待办（§4.4 例外项）。 */
@@ -178,6 +198,8 @@ public class TodoListTool implements Tool {
 
     /** /clear 与永久删除会话时清理本会话步骤文件（旧工作区级文件保留）。 */
     public static void clear(Path workspace, String sessionId) throws java.io.IOException {
-        Files.deleteIfExists(stepsFile(workspace, sessionId));
+        Path f = stepsFile(workspace, sessionId);
+        invalidateList(f);
+        Files.deleteIfExists(f);
     }
 }

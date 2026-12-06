@@ -352,6 +352,40 @@ public final class TaskLedger {
         if (!Files.exists(f)) {
             return Ledger.empty();
         }
+        // 台账被快照/尾注入每轮多次读取：mtime+size 未变直接复用解析结果
+        long mtime = -1;
+        long size = -1;
+        try {
+            mtime = Files.getLastModifiedTime(f).toMillis();
+            size = Files.size(f);
+            if (mtime >= 0) {
+                String key = f.toAbsolutePath().normalize().toString();
+                CachedLedger c = READ_CACHE.get(key);
+                if (c != null && c.mtime() == mtime && c.size() == size) {
+                    return c.ledger();
+                }
+            }
+        } catch (Exception ignored) {
+            // 读不到属性就走完整解析
+        }
+        Ledger ledger = readUncached(f);
+        if (mtime >= 0) {
+            READ_CACHE.put(f.toAbsolutePath().normalize().toString(), new CachedLedger(mtime, size, ledger));
+        }
+        return ledger;
+    }
+
+    private record CachedLedger(long mtime, long size, Ledger ledger) {
+    }
+
+    private static final Map<String, CachedLedger> READ_CACHE = new ConcurrentHashMap<>();
+
+    private static void invalidateRead(Path f) {
+        READ_CACHE.remove(f.toAbsolutePath().normalize().toString());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Ledger readUncached(Path f) {
         try {
             Object o = Json.read(Files.readString(f, StandardCharsets.UTF_8));
             if (!(o instanceof Map<?, ?> m)) {
@@ -395,6 +429,7 @@ public final class TaskLedger {
 
     /** 损坏文件保留现场，从空台账继续，避免静默丢数据。 */
     private static Ledger quarantine(Path f, String reason) {
+        invalidateRead(f);
         try {
             Files.move(f, f.resolveSibling(f.getFileName() + ".corrupt-" + System.currentTimeMillis()),
                     StandardCopyOption.REPLACE_EXISTING);
@@ -406,6 +441,7 @@ public final class TaskLedger {
     }
 
     private static void write(Path f, int rev, List<Map<String, Object>> tasks) throws java.io.IOException {
+        invalidateRead(f);
         Files.createDirectories(f.getParent());
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("version", 1);

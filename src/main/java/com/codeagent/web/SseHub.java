@@ -6,7 +6,9 @@ import com.codeagent.util.Json;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -15,31 +17,179 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * SSE 传输层。内核只认 AgentEventListener，本类把事件转成 SSE 帧。
  * 断线重连按 Last-Event-ID 续传：环形缓冲命中则精确续传，未命中回落轨迹文件并显式标注来源。
+ *
+ * 性能要点：
+ * - token/thinking 增量按 CA_SSE_BATCH_MS（默认 24ms）合并成帧，序列化/写次数降一个数量级；
+ * - 每个连接独立有界队列 + 虚拟线程投递，慢客户端不再阻塞 agent 线程和同会话其他客户端；
+ * - 整段回放流式逐行发送，不再把整份轨迹读进内存。
  */
 @Component
 public class SseHub {
 
     private static final int BUFFER = 2000;
+    private static final int CLIENT_QUEUE = 2048;
+    /** 心跳帧：event 为 null，pump 发 SSE 注释行；用于探测死连接并唤醒阻塞在 take() 的投递线程 */
+    private static final Frame PING = new Frame(-1, null, "");
 
     private final SessionEventBus bus;
     private final SessionStore store;
     private final Map<String, Deque<Frame>> buffers = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> seqs = new ConcurrentHashMap<>();
-    private final Map<String, List<SseEmitter>> emitters = new ConcurrentHashMap<>();
+    private final Map<String, List<Client>> clients = new ConcurrentHashMap<>();
     private final Map<String, com.codeagent.agent.AgentEventListener> subscribed = new ConcurrentHashMap<>();
+    private final Map<String, DeltaBatch> deltas = new ConcurrentHashMap<>();
+    private final long deltaMs;
+    private final ScheduledExecutorService ticker;
+    private final ExecutorService senders = Executors.newVirtualThreadPerTaskExecutor();
 
     public SseHub(SessionEventBus bus, SessionStore store) {
         this.bus = bus;
         this.store = store;
+        this.deltaMs = envLong("CA_SSE_BATCH_MS", 24);
+        this.ticker = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "sse-delta");
+            t.setDaemon(true);
+            return t;
+        });
+        if (deltaMs > 0) {
+            ticker.scheduleWithFixedDelay(() -> {
+                for (String sid : deltas.keySet()) {
+                    flushDeltas(sid);
+                }
+            }, deltaMs, deltaMs, TimeUnit.MILLISECONDS);
+        }
+        long pingSec = envLong("CA_SSE_PING_SEC", 10);
+        if (pingSec > 0) {
+            ticker.scheduleWithFixedDelay(() -> {
+                for (List<Client> list : clients.values()) {
+                    for (Client c : list) {
+                        if (c.closed || !c.queue.offer(PING)) {
+                            c.close();
+                        }
+                    }
+                }
+            }, pingSec, pingSec, TimeUnit.SECONDS);
+        }
+    }
+
+    private static long envLong(String key, long fallback) {
+        String v = System.getenv(key);
+        if (v == null || v.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Long.parseLong(v.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     private record Frame(long id, String event, String json) {
+    }
+
+    private static final class Delta {
+        final String event;
+        final String messageId;
+        final StringBuilder text;
+
+        Delta(String event, String messageId, String text) {
+            this.event = event;
+            this.messageId = messageId;
+            this.text = new StringBuilder(text);
+        }
+    }
+
+    /** 同一 message 的相邻 token/thinking 合并；flush 与 publish 同锁，保证跨线程顺序。 */
+    private final class DeltaBatch {
+        private final String sessionId;
+        private final List<Delta> list = new ArrayList<>();
+
+        DeltaBatch(String sessionId) {
+            this.sessionId = sessionId;
+        }
+
+        synchronized void add(String event, String messageId, String delta) {
+            if (!list.isEmpty()) {
+                Delta last = list.get(list.size() - 1);
+                if (last.event.equals(event) && last.messageId.equals(messageId)) {
+                    last.text.append(delta);
+                    return;
+                }
+            }
+            list.add(new Delta(event, messageId, delta));
+        }
+
+        synchronized void flush() {
+            if (list.isEmpty()) {
+                return;
+            }
+            for (Delta d : list) {
+                publish(sessionId, d.event, Map.of("delta", d.text.toString(), "message_id", d.messageId));
+            }
+            list.clear();
+        }
+    }
+
+    private final class Client {
+        final SseEmitter emitter;
+        final BlockingQueue<Frame> queue = new ArrayBlockingQueue<>(CLIENT_QUEUE);
+        volatile boolean closed;
+        volatile Thread pumpThread;
+
+        Client(SseEmitter emitter) {
+            this.emitter = emitter;
+        }
+
+        void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            // 投递线程可能正阻塞在 take()：必须唤醒，否则每次重连都漏一个线程
+            Thread t = pumpThread;
+            if (t != null && t != Thread.currentThread()) {
+                t.interrupt();
+            }
+            try {
+                emitter.complete();
+            } catch (Exception ignored) {
+                // 已断开
+            }
+        }
+
+        void pump() {
+            pumpThread = Thread.currentThread();
+            try {
+                while (!closed) {
+                    Frame f = queue.take();
+                    if (f.event() == null) {
+                        emitter.send(SseEmitter.event().comment("ka"));
+                    } else {
+                        emitter.send(SseEmitter.event().id(String.valueOf(f.id())).name(f.event()).data(f.json()));
+                    }
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                // 客户端断开：清理后由 onCompletion 摘除
+            } finally {
+                pumpThread = null;
+                close();
+            }
+        }
     }
 
     /** 幂等挂载：所有事件先入缓冲再广播。 */
@@ -49,20 +199,18 @@ public class SseHub {
         }
         buffers.computeIfAbsent(sessionId, k -> new ArrayDeque<>());
         com.codeagent.agent.AgentEventListener listener = (event, payload) -> {
-            AtomicLong seq = seqs.get(sessionId);
-            Deque<Frame> buf = buffers.get(sessionId);
-            if (seq == null || buf == null) {
+            if (seqs.get(sessionId) == null) {
                 return;
             }
-            long id = seq.incrementAndGet();
-            String json = Json.write(payload);
-            synchronized (buf) {
-                buf.addLast(new Frame(id, event, json));
-                while (buf.size() > BUFFER) {
-                    buf.removeFirst();
-                }
+            if (deltaMs > 0 && ("token".equals(event) || "thinking".equals(event))) {
+                deltas.computeIfAbsent(sessionId, DeltaBatch::new)
+                        .add(event,
+                                String.valueOf(payload.getOrDefault("message_id", "m")),
+                                String.valueOf(payload.getOrDefault("delta", "")));
+                return;
             }
-            broadcast(sessionId, id, event, json);
+            flushDeltas(sessionId);
+            publish(sessionId, event, payload);
         };
         subscribed.put(sessionId, listener);
         bus.subscribe(sessionId, listener);
@@ -73,24 +221,55 @@ public class SseHub {
         if (l != null) {
             bus.unsubscribe(sessionId, l);
         }
-        for (SseEmitter e : emitters.getOrDefault(sessionId, List.of())) {
-            e.complete();
+        DeltaBatch pending = deltas.remove(sessionId);
+        if (pending != null) {
+            pending.flush();
         }
-        emitters.remove(sessionId);
+        for (Client c : clients.getOrDefault(sessionId, List.of())) {
+            c.close();
+        }
+        clients.remove(sessionId);
         buffers.remove(sessionId);
         seqs.remove(sessionId);
     }
 
-    private void broadcast(String sessionId, long id, String event, String json) {
-        List<SseEmitter> list = emitters.get(sessionId);
+    private void flushDeltas(String sessionId) {
+        DeltaBatch b = deltas.get(sessionId);
+        if (b != null) {
+            b.flush();
+        }
+    }
+
+    private void publish(String sessionId, String event, Map<String, Object> payload) {
+        AtomicLong seq = seqs.get(sessionId);
+        Deque<Frame> buf = buffers.get(sessionId);
+        if (seq == null || buf == null) {
+            return;
+        }
+        long id = seq.incrementAndGet();
+        Frame frame = new Frame(id, event, Json.write(payload));
+        synchronized (buf) {
+            buf.addLast(frame);
+            while (buf.size() > BUFFER) {
+                buf.removeFirst();
+            }
+        }
+        broadcast(sessionId, frame);
+    }
+
+    private void broadcast(String sessionId, Frame frame) {
+        List<Client> list = clients.get(sessionId);
         if (list == null) {
             return;
         }
-        for (SseEmitter e : new ArrayList<>(list)) {
-            try {
-                e.send(SseEmitter.event().id(String.valueOf(id)).name(event).data(json));
-            } catch (IOException | IllegalStateException ex) {
-                list.remove(e);
+        for (Client c : new ArrayList<>(list)) {
+            if (c.closed) {
+                continue;
+            }
+            if (!c.queue.offer(frame)) {
+                // 慢客户端：断开让客户端带 Last-Event-ID 重连，绝不阻塞发布线程
+                c.close();
+                list.remove(c);
             }
         }
     }
@@ -98,9 +277,14 @@ public class SseHub {
     public SseEmitter open(String sessionId, String lastEventId, List<String> pendingApprovals) {
         attach(sessionId);
         SseEmitter emitter = new SseEmitter(0L);
-        emitters.computeIfAbsent(sessionId, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(emitter);
-        emitter.onCompletion(() -> emitters.getOrDefault(sessionId, List.of()).remove(emitter));
-        emitter.onTimeout(emitter::complete);
+        Client client = new Client(emitter);
+        List<Client> list = clients.computeIfAbsent(sessionId, k -> new CopyOnWriteArrayList<>());
+        list.add(client);
+        emitter.onCompletion(() -> list.remove(client));
+        emitter.onTimeout(() -> {
+            client.close();
+            list.remove(client);
+        });
         long from = parse(lastEventId);
         try {
             emitter.send(SseEmitter.event().name("hello").data(Json.write(Map.of(
@@ -108,8 +292,10 @@ public class SseHub {
                     "pending_approvals", pendingApprovals))));
             replay(sessionId, from, emitter);
         } catch (IOException ex) {
-            emitter.complete();
+            client.close();
         }
+        // 先回放、后启动投递线程：历史帧不会被实时帧穿插
+        senders.submit(client::pump);
         return emitter;
     }
 
@@ -123,9 +309,12 @@ public class SseHub {
 
     private void replay(String sessionId, long from, SseEmitter emitter) throws IOException {
         // from=0 表示整段打开（加载历史/切换会话）：轨迹文件是全量来源，环形缓冲只有近期窗口
-        if (from == 0 && Files.exists(store.file(sessionId))) {
-            replayFile(sessionId, emitter);
-            return;
+        if (from == 0) {
+            store.flush(sessionId);
+            if (Files.exists(store.file(sessionId))) {
+                replayFile(sessionId, emitter);
+                return;
+            }
         }
         Deque<Frame> buf = buffers.get(sessionId);
         if (buf != null) {
@@ -158,42 +347,91 @@ public class SseHub {
 
     private void replayFile(String sessionId, SseEmitter emitter) throws IOException {
         Path f = store.file(sessionId);
-        emitter.send(SseEmitter.event().name("replay_notice").data(Json.write(Map.of(
-                "source", "session_file",
-                "note", "从轨迹文件补发整段历史；token/thinking 增量不落盘，子代理进度每条任务只补最后一条"))));
-        List<String> lines = Files.readAllLines(f);
+        store.flush(sessionId);
         // subagent_progress 能占到历史总量的九成（一次回放 21 万里 18.6 万条），
-        // 但前端每张子代理卡只认最新状态：补发时只保留每个 task_id 的最后一条，
-        // 首开耗时从十几秒降到几秒（卡片位置由 subagent_start 决定，不受影响）。
-        Map<String, Integer> lastProgress = new HashMap<>();
-        for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
-            if (!line.contains("\"subagent_progress\"")) {
-                continue;
-            }
-            String tid = taskId(line);
-            if (tid != null) {
-                lastProgress.put(tid, i);
-            }
-        }
-        for (int i = 0; i < lines.size(); i++) {
-            String line = lines.get(i);
-            if (line.isBlank()) {
-                continue;
-            }
-            if (line.contains("\"subagent_progress\"")) {
-                String tid = taskId(line);
-                if (tid != null && !Integer.valueOf(i).equals(lastProgress.get(tid))) {
+        // 但前端每张子代理卡只认最新状态：补发时只保留每个 task_id 的最后一条。
+        // 两遍流式扫描：第一遍只记每个任务最后一行的行号，第二遍边读边发，不再整份读入内存。
+        Map<String, Long> lastProgress = new HashMap<>();
+        long totalLines = 0;
+        long progressLines = 0;
+        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            long lineNo = 0;
+            String line;
+            while ((line = reader.readLine()) != null) {
+                lineNo++;
+                if (line.isBlank()) {
                     continue;
                 }
+                totalLines++;
+                if (line.contains("\"subagent_progress\"")) {
+                    progressLines++;
+                    String tid = taskId(line);
+                    if (tid != null) {
+                        lastProgress.put(tid, lineNo);
+                    }
+                }
             }
-            Map<String, Object> rec = Json.readMap(line);
-            long seq = rec.get("seq") instanceof Number n ? n.longValue() : 0;
-            String event = String.valueOf(rec.get("event"));
-            rec.remove("seq");
-            rec.put("replayed", true);
-            emitter.send(SseEmitter.event().id("f" + seq).name(event).data(Json.write(rec)));
         }
+        // total 是实际会发出的帧数：客户端（原生端）据此只保留尾部需要展示的历史，
+        // 避免把注定被时间线截断的头部事件也逐条建模。
+        long sentTotal = totalLines - (progressLines - lastProgress.size());
+        emitter.send(SseEmitter.event().name("replay_notice").data(Json.write(Map.of(
+                "source", "session_file",
+                "total", sentTotal,
+                "note", "从轨迹文件补发整段历史；token/thinking 增量不落盘，子代理进度每条任务只补最后一条"))));
+        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            long lineNo = 0;
+            String line;
+            while ((line = reader.readLine()) != null) {
+                lineNo++;
+                if (line.isBlank()) {
+                    continue;
+                }
+                if (line.contains("\"subagent_progress\"")) {
+                    String tid = taskId(line);
+                    Long last = tid == null ? null : lastProgress.get(tid);
+                    if (last != null && last != lineNo) {
+                        continue;
+                    }
+                }
+                emitter.send(frameOf(line));
+            }
+        }
+    }
+
+    /**
+     * 轨迹行 → SSE 帧：标准头 {"seq":N,...} 走字符串拼接（去掉 seq、插入 replayed），
+     * 避免每行 Json.readMap/Json.write 往返；非标准行回落解析，行为与旧版一致。
+     */
+    private static SseEmitter.SseEventBuilder frameOf(String line) {
+        String prefix = "{\"seq\":";
+        if (line.startsWith(prefix)) {
+            int comma = line.indexOf(',', prefix.length());
+            if (comma > 0) {
+                long seq = 0;
+                try {
+                    seq = Long.parseLong(line.substring(prefix.length(), comma));
+                } catch (NumberFormatException ignored) {
+                    seq = 0;
+                }
+                int ev = line.indexOf("\"event\":\"", comma);
+                if (ev > comma) {
+                    int q1 = ev + 9;
+                    int q2 = line.indexOf('"', q1);
+                    if (q2 > q1) {
+                        String event = line.substring(q1, q2);
+                        String json = "{\"replayed\":true" + line.substring(comma);
+                        return SseEmitter.event().id("f" + seq).name(event).data(json);
+                    }
+                }
+            }
+        }
+        Map<String, Object> rec = Json.readMap(line);
+        long seq = rec.get("seq") instanceof Number n ? n.longValue() : 0;
+        String event = String.valueOf(rec.get("event"));
+        rec.remove("seq");
+        rec.put("replayed", true);
+        return SseEmitter.event().id("f" + seq).name(event).data(Json.write(rec));
     }
 
     private static String taskId(String line) {

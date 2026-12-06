@@ -1,9 +1,42 @@
 'use strict';
 
+/* ?probe=1：首屏/回放性能探针（只在显式开启时生效，数据留在 window.__stats 供取证） */
+const __PROBE = location.search.includes('probe');
+window.__stats = { n: 0, parse: 0, handle: 0, byEvent: {}, cnt: {}, longtasks: [], firstEventAt: 0, lastReplayAt: 0, liveAfter: 0 };
+if (__PROBE && window.PerformanceObserver) {
+  try {
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) window.__stats.longtasks.push([Math.round(e.startTime), Math.round(e.duration)]);
+    }).observe({ entryTypes: ['longtask'] });
+  } catch (e) { }
+}
+
 const $ = (id) => document.getElementById(id);
 const stream = $('stream');
 const input = $('input');
 const suggest = $('suggest');
+
+/* 轨迹回放模式：回放期间不做滚动/全量 DOM 扫描/摘要重算（这些是历史内容，
+   每次都做会退化成 O(n²)，首开 42MB 会话实测 20s；结束后统一收尾一次）。 */
+let replaying = false;
+let replayIdleTimer = 0;
+let summaryDirty = false;
+
+function markReplay(p) {
+  if (!p || !p.replayed) return;
+  replaying = true;
+  clearTimeout(replayIdleTimer);
+  replayIdleTimer = setTimeout(finishReplay, 1200);
+}
+
+function finishReplay() {
+  replayIdleTimer = 0;
+  if (!replaying) return;
+  replaying = false;
+  closeCompletedSteps(true);
+  if (summaryDirty) { summaryDirty = false; updateTurnSummary(); }
+  stream.scrollTop = stream.scrollHeight;
+}
 
 const S = {
   id: null,
@@ -87,6 +120,8 @@ const bottomObserver = new ResizeObserver(() => stickBottom());
 function stickBottom(force) {
   if (force) followBottom = true;
   if (!followBottom) return;
+  /* 回放期跳过同步布局（scrollHeight 读一次等于全文档重排），结束时统一滚到底 */
+  if (replaying) return;
   stream.scrollTop = stream.scrollHeight;
 }
 function push(node) {
@@ -212,7 +247,9 @@ function resetStepTracking() {
   $('turnSummaryPopover').classList.add('hidden');
   $('turnSummaryToggle').setAttribute('aria-expanded', 'false');
 }
-function closeCompletedSteps() {
+function closeCompletedSteps(force) {
+  /* 回放期每次事件都全量 querySelector 会退化成 O(n²)，收尾时统一做一次 */
+  if (replaying && !force) return;
   S.stepList.forEach((step) => {
     if (step.dataset.status !== 'running') step.open = false;
   });
@@ -393,6 +430,7 @@ function turnScopedTasks() {
   return all.filter((t) => t && Number(t.updated_round || 0) > S.turnStartRound);
 }
 function updateTurnSummary() {
+  if (replaying) { summaryDirty = true; return; }
   const tasks = turnScopedTasks();
   if (!S.hasTools && !tasks.length) return;
   const summary = $('turnSummary');
@@ -1649,9 +1687,32 @@ function connect() {
   names.forEach((n) => es.addEventListener(n, (ev) => {
     if (ev.lastEventId && /^\d+$/.test(ev.lastEventId)) S.lastEventId = Number(ev.lastEventId);
     let p = {};
+    const tParse = __PROBE ? performance.now() : 0;
     try { p = JSON.parse(ev.data); } catch (e) { p = { raw: ev.data }; }
+    if (__PROBE) {
+      const st = window.__stats;
+      const t1 = performance.now();
+      st.parse += t1 - tParse;
+      st.byEvent.__parse = (st.byEvent.__parse || 0) + (t1 - tParse);
+      if (!st.firstEventAt) st.firstEventAt = Math.round(t1);
+      /* 轨迹补发的事件带落盘 ts：耗时按事件时间还原；实时事件无 ts，用墙钟。 */
+      S.replayClock = p && p.replayed && p.ts ? Date.parse(p.ts) : null;
+      markReplay(p);
+      const t2 = performance.now();
+      try { handle(n, p); } finally {
+        const t3 = performance.now();
+        st.handle += t3 - t2;
+        st.byEvent[n] = (st.byEvent[n] || 0) + (t3 - t2);
+        st.cnt[n] = (st.cnt[n] || 0) + 1;
+        st.n++;
+        if (p.replayed) st.lastReplayAt = Math.round(t3);
+        else if (st.lastReplayAt) st.liveAfter++;
+      }
+      return;
+    }
     /* 轨迹补发的事件带落盘 ts：耗时按事件时间还原；实时事件无 ts，用墙钟。 */
     S.replayClock = p && p.replayed && p.ts ? Date.parse(p.ts) : null;
+    markReplay(p);
     handle(n, p);
   }));
 }
@@ -4014,6 +4075,7 @@ document.querySelectorAll('.starter').forEach((b) => {
       .concat((list.persisted || []).filter((s) => String(s.session_id).startsWith('s_')).map((s) => Object.assign({ live: false }, s)))
       .concat((list.archived || []).filter((s) => String(s.session_id).startsWith('s_')).map((s) => Object.assign({ live: false }, s)));
     all.sort((a, b) => ts(b) - ts(a));
+    // 对齐 Qoder：启动回到最近一次会话（进行中/历史均可）
     const latest = all[0];
     if (latest) {
       if (latest.live) await switchLive(latest.session_id);

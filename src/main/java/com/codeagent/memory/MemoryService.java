@@ -56,13 +56,13 @@ public class MemoryService {
             return;
         }
         try {
-            String text = Files.readString(index);
+            String text = readCached(index);
             sb.append("## ").append(label).append("（").append(dir).append("）\n");
             sb.append(text.length() > 4000 ? text.substring(0, 4000) + "\n[索引已截断]" : text).append('\n');
             for (String link : linkedTopics(text)) {
                 Path topic = dir.resolve(link);
                 if (Files.exists(topic)) {
-                    String body = Files.readString(topic);
+                    String body = readCached(topic);
                     sb.append("### ").append(link).append('\n')
                             .append(body.length() > 3000 ? body.substring(0, 3000) + "\n[已截断]" : body)
                             .append('\n');
@@ -71,6 +71,25 @@ public class MemoryService {
         } catch (Exception e) {
             sb.append("[记忆读取失败：").append(dir).append(" ").append(e.getMessage()).append("]\n");
         }
+    }
+
+    private record CachedText(long mtime, long size, String text) {
+    }
+
+    /** 记忆文件按 mtime+size 缓存：系统提示每轮/每 5s 快照都会读这些文件。 */
+    private static final Map<String, CachedText> TEXT_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static String readCached(Path p) throws java.io.IOException {
+        long mtime = Files.getLastModifiedTime(p).toMillis();
+        long size = Files.size(p);
+        String key = p.toAbsolutePath().normalize().toString();
+        CachedText c = TEXT_CACHE.get(key);
+        if (c != null && c.mtime() == mtime && c.size() == size) {
+            return c.text();
+        }
+        String text = Files.readString(p);
+        TEXT_CACHE.put(key, new CachedText(mtime, size, text));
+        return text;
     }
 
     private List<String> linkedTopics(String index) {

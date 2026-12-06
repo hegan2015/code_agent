@@ -18,6 +18,12 @@ public class SkillToolProvider implements ToolProvider {
 
     private final SkillsLoader loader;
 
+    /** tools/*.json 解析结果按文件缓存：visible()/find() 会在每个工具调用的每个参数上被调用。 */
+    private static final Map<String, CachedDef> DEFS = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private record CachedDef(long mtime, long size, Map<String, Object> def) {
+    }
+
     public SkillToolProvider(SkillsLoader loader) {
         this.loader = loader;
     }
@@ -38,11 +44,10 @@ public class SkillToolProvider implements ToolProvider {
             Path toolsDir = meta.dir().resolve("tools");
             try (var st = Files.list(toolsDir)) {
                 for (Path p : st.filter(x -> x.toString().endsWith(".json")).toList()) {
-                    Object o = Json.read(Files.readString(p));
-                    if (!(o instanceof Map<?, ?> m)) {
+                    Map<String, Object> def = cachedDef(p);
+                    if (def == null) {
                         continue;
                     }
-                    Map<String, Object> def = (Map<String, Object>) m;
                     String toolName = String.valueOf(def.get("name"));
                     if (List.of("Agent", "TeamMessage", "SubAgent").contains(toolName)) {
                         continue;
@@ -54,6 +59,28 @@ public class SkillToolProvider implements ToolProvider {
             }
         }
         return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> cachedDef(Path p) {
+        try {
+            long mtime = Files.getLastModifiedTime(p).toMillis();
+            long size = Files.size(p);
+            String key = p.toAbsolutePath().normalize().toString();
+            CachedDef c = DEFS.get(key);
+            if (c != null && c.mtime() == mtime && c.size() == size) {
+                return c.def();
+            }
+            Object o = Json.read(Files.readString(p));
+            if (!(o instanceof Map<?, ?> m)) {
+                return null;
+            }
+            Map<String, Object> def = (Map<String, Object>) m;
+            DEFS.put(key, new CachedDef(mtime, size, def));
+            return def;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     @Override

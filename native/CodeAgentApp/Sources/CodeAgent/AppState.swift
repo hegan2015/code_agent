@@ -300,6 +300,7 @@ final class AppState {
     /// 「本轮概览」用的任务子集（B/S turnScopedTasks）
     var turnTasks: [TurnStep] = []
     static let debugEvents = ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1"
+    private static let notifyNames: Set<String> = ["permission_ask", "permission_result", "cost_notice", "error", "result"]
     var turnFiles: [TurnFile] = []
     var turnHistory: [TurnChangeSet] = []
     var approvals: [Approval] = []
@@ -317,11 +318,17 @@ final class AppState {
     var touchIDEnabled = true
     var notifyOnApproval = true
     var notifyOnCost = true
-    var maxTimeline = 3000
+    var maxTimeline = 2000
     var ui = UIState()
 
     private var stream: EventStream?
     private var pollTask: Task<Void, Never>?
+    /// 窗口可见性由 AppDelegate 注入：不可见/被遮挡时事件先入队，恢复可见后一次性补齐，
+    /// 避免后台期间每批都触发布局
+    var uiVisibleProvider: () -> Bool = { true }
+    private var pendingBatches: [(sid: String, events: [(String, J)])] = []
+    private var pendingEventsCount = 0
+    private let pendingLimit = 30_000
     private var keyMonitor: Any?
     private var sugApplied = false
     private let maxDetail = 4000
@@ -334,6 +341,11 @@ final class AppState {
     private var refreshDebounce: Task<Void, Never>?
     /// 后端重启后把已选会话拉回内存的去重标记，避免轮询并发重复 /reload
     private var revivingSelected = false
+    /// 启动自动选会话只做一次：用户没点之前不因为轮询把列表首项又拉起来
+    private var autoPickDone = false
+    /// 整段回放时服务端 replay_notice 给出的总帧数；用于跳过注定被时间线截断的头部历史
+    private var replayTotal = 0
+    private var replaySeen = 0
 
     /// 手写 Binding：@Observable 的属性直接读写即可触发视图更新。
     func binding<T>(_ kp: ReferenceWritableKeyPath<AppState, T>) -> Binding<T> {
@@ -402,13 +414,17 @@ final class AppState {
             live = pinnedFirst(j["live"].array.map(SessionInfo.from))
             persisted = pinnedFirst(j["persisted"].array.map(SessionInfo.from))
             archived = pinnedFirst(j["archived"].array.map(SessionInfo.from))
-            // 必须走 select()：直接赋值 selectedID 不会启动 SSE，时间线会一直是空的
-            if selectedID == nil, let pick = defaultSessionPick() {
-                if pick.isLive {
-                    select(pick.id)
-                } else {
-                    // 历史会话不在内存里：先 POST /reload 拉回再选中（对应 B/S 端 openPersisted）
-                    await openPersistedDefault(pick.id)
+            // 必须走 select()：直接赋值 selectedID 不会启动 SSE，时间线会一直是空的。
+            // 对齐 Qoder：启动自动回到最近会话（RUNNING/待审批优先），只做一次。
+            if !autoPickDone {
+                autoPickDone = true
+                if selectedID == nil, let pick = defaultSessionPick() {
+                    if pick.isLive {
+                        select(pick.id)
+                    } else {
+                        // 历史会话不在内存里：先 POST /reload 拉回再选中（对应 B/S 端 openPersisted）
+                        await openPersistedDefault(pick.id)
+                    }
                 }
             } else if let id = selectedID, !live.contains(where: { $0.id == id }),
                       persisted.contains(where: { $0.id == id }), !revivingSelected {
@@ -428,8 +444,9 @@ final class AppState {
         }
     }
 
-    /// 启动默认会话：优先最近活动且仍在跑（RUNNING / 等待审批）的会话，其次最近活动的活会话，
-    /// 最后退回最近活动的历史会话——对应「打开 app 默认加载最近一次运行中的会话」。
+    /// 启动默认会话：对齐 Qoder——回到最近一次会话。
+    /// 优先最近活动且仍在跑（RUNNING / 等待审批）的会话，其次最近活动的活会话，
+    /// 最后退回最近活动的历史会话；只在启动后做一次，用户没点之前不被轮询反复拉起。
     private func defaultSessionPick() -> (id: String, isLive: Bool)? {
         let activeStates: Set<String> = ["RUNNING", "AWAITING_APPROVAL"]
         let byActivity: (SessionInfo, SessionInfo) -> Bool = {
@@ -488,6 +505,7 @@ final class AppState {
             selectedID = nil
             stream?.stop()
             stream = nil
+            clearPending()
             timeline = []
             subIdx = [:]
             compactAggIndex = nil
@@ -498,6 +516,7 @@ final class AppState {
         }
         guard id != selectedID else { return }
         selectedID = id
+        clearPending()
         ui.tlFollow = true
         timeline = []
         subIdx = [:]
@@ -533,6 +552,8 @@ final class AppState {
     /// 新连接不带 lastEventID，等价于 from=0：服务端从轨迹文件整段回放。
     private func startStream(_ id: String) {
         stream?.stop()
+        replayTotal = 0
+        replaySeen = 0
         let s = EventStream(backend: backend, sessionID: id)
         s.onState = { [weak self] st in
             Task { @MainActor in self?.streamState = st }
@@ -540,34 +561,114 @@ final class AppState {
         s.onEvents = { [weak self] batch in
             Task { @MainActor in
                 guard let self, id == self.selectedID else { return }
-                let t0 = ProcessInfo.processInfo.systemUptime
-                // 回放里 18 万条 subagent_progress 只有最后一条对渲染有意义：
-                // 批内按 task_id 反向去重（subagent_start/done 必留），省掉逐条重建卡片文本
-                var skip = [Bool](repeating: false, count: batch.count)
-                var seenTid = Set<String>()
-                for i in batch.indices.reversed() {
-                    let (name, payload) = batch[i]
-                    guard name.hasPrefix("subagent_") else { continue }
-                    let tid = payload["task_id"].text
-                    guard !tid.isEmpty else { continue }
-                    if seenTid.contains(tid) {
-                        if name == "subagent_progress" { skip[i] = true }
-                    } else {
-                        seenTid.insert(tid)
+                if !self.uiVisibleProvider() {
+                    // 实时通知类事件不能延后：先一次性补齐积压再整体应用，保证时间线顺序。
+                    // 回放的历史 result/permission 由 replayed 标记排除，否则首开回放会绕过门控
+                    let urgent = batch.contains {
+                        Self.notifyNames.contains($0.0) && !$0.1["replayed"].boolOr()
                     }
+                    if urgent {
+                        Trace.log("ui_flush_force \(batch.count)")
+                        self.drainPending(force: true)
+                        self.applyBatch(batch, sessionID: id)
+                    } else {
+                        self.enqueuePending(batch, sessionID: id)
+                    }
+                    return
                 }
-                for (i, ev) in batch.enumerated() where !skip[i] {
-                    self.handle(event: ev.0, payload: ev.1, sessionID: id)
-                }
-                if Self.debugEvents {
-                    let now = ProcessInfo.processInfo.systemUptime
-                    let ms = Int(Date().timeIntervalSince1970 * 1000)
-                    print("[sse] epoch=\(ms) at=\(String(format: "%.2f", now)) n=\(batch.count) apply=\(Int((now - t0) * 1000))ms")
-                }
+                self.drainPending()
+                self.applyBatch(batch, sessionID: id)
             }
         }
         stream = s
         s.start()
+    }
+
+    /// AppDelegate 在激活/取消遮挡/还原窗口时调用：把后台积压的事件一次性补齐
+    func flushPendingIfVisible() { drainPending() }
+
+    /// 回放头部里仍需应用到状态的帧（其余纯展示帧在窗口外直接跳过）。
+    /// result 固化轮次历史；tasks/todos/budget 是全量快照；permission 决定待办审批。
+    private static let replayStateNames: Set<String> = [
+        "result", "permission_ask", "permission_result", "tasks", "todos", "budget",
+        "user_message", "queue_changed", "error", "cost_notice", "phase", "session_start",
+        "model_switch", "plan_approved", "compressed", "compacting", "checkpoint_reverted",
+        "worktree", "hello", "replay_notice",
+    ]
+
+    /// 保留窗口按帧数算：一条时间线行平均要吃掉 2~2.5 帧（budget/queue/tool_result 等），
+    /// 取 3 倍 maxTimeline 才能填满裁剪后的 2000 行回滚空间。
+    private var replayCutoff: Int { replayTotal > 0 ? max(0, replayTotal - maxTimeline * 3) : 0 }
+
+    private func applyBatch(_ batch: [(String, J)], sessionID id: String) {
+        let t0 = ProcessInfo.processInfo.systemUptime
+        // 回放里 18 万条 subagent_progress 只有最后一条对渲染有意义：
+        // 批内按 task_id 反向去重（subagent_start/done 必留），省掉逐条重建卡片文本
+        var skip = [Bool](repeating: false, count: batch.count)
+        var seenTid = Set<String>()
+        for i in batch.indices.reversed() {
+            let (name, payload) = batch[i]
+            guard name.hasPrefix("subagent_") else { continue }
+            let tid = payload["task_id"].text
+            guard !tid.isEmpty else { continue }
+            if seenTid.contains(tid) {
+                if name == "subagent_progress" { skip[i] = true }
+            } else {
+                seenTid.insert(tid)
+            }
+        }
+        // 整段回放的总帧数已知时，超出保留窗口的头部纯展示帧不再建模：
+        // 它们追加后必被 maxTimeline 裁剪，白付解析后的时间线构建与布局。
+        var headSkipped = 0
+        for i in batch.indices where !skip[i] {
+            let (name, payload) = batch[i]
+            if name == "replay_notice" {
+                replayTotal = payload["total"].int ?? 0
+                replaySeen = 0
+                continue
+            }
+            guard payload["replayed"].boolOr() else { continue }
+            replaySeen += 1
+            if replaySeen <= replayCutoff, !Self.replayStateNames.contains(name) {
+                skip[i] = true
+                headSkipped += 1
+            }
+        }
+        for (i, ev) in batch.enumerated() where !skip[i] {
+            handle(event: ev.0, payload: ev.1, sessionID: id)
+        }
+        if Self.debugEvents {
+            let now = ProcessInfo.processInfo.systemUptime
+            let ms = Int(Date().timeIntervalSince1970 * 1000)
+            print("[sse] epoch=\(ms) at=\(String(format: "%.2f", now)) n=\(batch.count) headSkip=\(headSkipped) apply=\(Int((now - t0) * 1000))ms")
+        }
+    }
+
+    private func enqueuePending(_ batch: [(String, J)], sessionID id: String) {
+        pendingBatches.append((id, batch))
+        pendingEventsCount += batch.count
+        // 防御无界增长：丢最旧的批，保留最近状态（时间线本身也按 maxTimeline 截断）
+        while pendingEventsCount > pendingLimit, pendingBatches.count > 1 {
+            pendingEventsCount -= pendingBatches.removeFirst().events.count
+        }
+        Trace.log("ui_defer \(batch.count) pending=\(pendingEventsCount)")
+    }
+
+    private func drainPending(force: Bool = false) {
+        guard !pendingBatches.isEmpty, force || uiVisibleProvider() else { return }
+        let queued = pendingBatches
+        pendingBatches.removeAll()
+        pendingEventsCount = 0
+        let cur = selectedID
+        Trace.log("ui_flush batches=\(queued.count) events=\(queued.reduce(0) { $0 + $1.events.count })")
+        for item in queued where item.sid == cur {
+            applyBatch(item.events, sessionID: item.sid)
+        }
+    }
+
+    private func clearPending() {
+        pendingBatches.removeAll()
+        pendingEventsCount = 0
     }
 
     /// queue_changed/result 触发的刷新去抖：回放期间上百条事件只打一次后端
