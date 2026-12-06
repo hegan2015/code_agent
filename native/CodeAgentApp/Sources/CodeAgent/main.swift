@@ -60,6 +60,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // 时间线空白自检：连续两次命中就重建时间线，兜住尚未定位的触发路径
     private var blankTimer: Timer?
     private var blankStrikes = 0
+    // 探针（CA_PROBE=1）：主线程卡顿 / 第一响应者变化 / 草稿长度，量化「刷屏时输入被打断」
+    private var probeTimer: DispatchSourceTimer?
+    private var probeLastFR = "-"
+    private var probeLastInput = -1
+
+    private func installProbe() {
+        var last = CFAbsoluteTimeGetCurrent()
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50),
+                   leeway: .milliseconds(2))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            let gapMs = (now - last) * 1000
+            last = now
+            if gapMs > 120 { Trace.log("probe_stall \(Int(gapMs))ms") }
+            let fr = NSApp.keyWindow?.firstResponder
+            let cls = fr.map { String(describing: type(of: $0)) } ?? "nil"
+            if cls != self.probeLastFR {
+                Trace.log("probe_fr \(self.probeLastFR)->\(cls) active=\(NSApp.isActive) key=\(NSApp.keyWindow != nil)")
+                self.probeLastFR = cls
+                // 弹窗会抢走输入焦点：记下它是谁，别把「打字没进来」误判成按键丢失
+                if cls.contains("Alert") || cls.contains("Sheet") {
+                    var texts: [String] = []
+                    func walk(_ v: NSView) {
+                        if let tf = v as? NSTextField, !tf.stringValue.isEmpty { texts.append(tf.stringValue) }
+                        for sub in v.subviews { walk(sub) }
+                    }
+                    if let cv = NSApp.keyWindow?.contentView { walk(cv) }
+                    Trace.log("probe_alert \(NSApp.keyWindow?.title ?? "-") :: \(texts.joined(separator: " | "))")
+                }
+            }
+            if self.state.input.count != self.probeLastInput {
+                self.probeLastInput = self.state.input.count
+                Trace.log("probe_input len=\(self.probeLastInput)")
+            }
+        }
+        t.resume()
+        probeTimer = t
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let host = NSHostingController(rootView: RootView(state: state))
@@ -92,6 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         buildMainMenu()
         setupStatusItem()
+        if ProcessInfo.processInfo.environment["CA_PROBE"] == "1" { installProbe() }
         if ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1" {
             print("[keys] policy=\(NSApp.activationPolicy().rawValue) menuItems=\(NSApp.mainMenu?.items.count ?? -1)")
         }

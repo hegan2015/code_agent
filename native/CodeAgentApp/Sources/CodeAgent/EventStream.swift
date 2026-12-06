@@ -17,15 +17,22 @@ final class EventStream {
     private let session: URLSession
     private(set) var sessionID: String
     private var task: Task<Void, Never>?
-    private var lastEventID: String?
+    private(set) var lastEventID: String?
+    /// 最近一个纯数字事件 id（服务端环形缓冲续传只认它；"fN" 走轨迹文件尾段续发）
+    private(set) var lastNumericID: String?
+    /// 已见到的最新轨迹序号：缓存续传点优先钉成 f<seq>（跨后端重启稳定，不会退化成整段回放）
+    private(set) var lastFileSeq = 0
+    var cacheResumeID: String? { lastFileSeq > 0 ? "f\(lastFileSeq)" : lastEventID }
     private var attempt = 0
 
     var onEvents: (([(String, J)]) -> Void)?
     var onState: ((State) -> Void)?
 
-    init(backend: Backend, sessionID: String) {
+    init(backend: Backend, sessionID: String, resumeFrom: String? = nil) {
         self.backend = backend
         self.sessionID = sessionID
+        self.lastEventID = resumeFrom
+        self.lastNumericID = resumeFrom
         let cfg = URLSessionConfiguration.default
         // 事件流是长连接，不能被资源超时切断
         cfg.timeoutIntervalForRequest = 300
@@ -130,7 +137,19 @@ final class EventStream {
                 if Task.isCancelled { return }
                 if Self.verbose { print("[sse-line] \(line.prefix(90))") }
                 if line.hasPrefix("id:") {
-                    lastEventID = Notifier.trimField(line, prefix: "id:")
+                    let id = Notifier.trimField(line, prefix: "id:")
+                    // 先收口上一条事件：实时帧 data 里带轨迹序号 _seq（跨后端重启稳定），
+                    // 用它把续传点钉成 f<seq>，本地缓存下次打开只补尾段
+                    parser.flushPending()
+                    if let fs = parser.takeFileSeq() {
+                        lastFileSeq = fs
+                        lastEventID = "f\(fs)"
+                    } else {
+                        lastEventID = id
+                        // 回放帧的 id 本身就是 f<轨迹序号>
+                        if id.hasPrefix("f"), let fs = Int(id.dropFirst()) { lastFileSeq = fs }
+                    }
+                    if !id.isEmpty, id.allSatisfy({ $0.isNumber }) { lastNumericID = id }
                     continue
                 }
                 parser.feed(line)
@@ -152,9 +171,37 @@ private final class SSEEventParser {
     private let lock = NSLock()
     private var eventName = "message"
     private var data: [String] = []
+    /// 最近收口事件的轨迹序号（来自实时帧 payload 的 _seq）
+    private var fileSeq = 0
     private let box: SSEBatchBuffer
 
     init(box: SSEBatchBuffer) { self.box = box }
+
+    func takeFileSeq() -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard fileSeq > 0 else { return nil }
+        let v = fileSeq
+        fileSeq = 0
+        return v
+    }
+
+    private func noteSeq(_ seq: Int) {
+        guard seq > 0 else { return }
+        lock.lock()
+        fileSeq = seq
+        lock.unlock()
+    }
+
+    /// subagent_progress 占历史九成、不解析；从原始文本尾部找 _seq（服务端写在 payload 末尾）
+    private func noteSeq(inRaw raw: String) {
+        guard let r = raw.range(of: "\"_seq\":", options: .backwards) else { return }
+        var digits = ""
+        for ch in raw[r.upperBound...] {
+            if ch.isNumber { digits.append(ch) } else { break }
+        }
+        if let seq = Int(digits) { noteSeq(seq) }
+    }
 
     func feed(_ line: String) {
         if line.isEmpty {
@@ -188,10 +235,12 @@ private final class SSEEventParser {
         eventName = "message"
         lock.unlock()
         if name == "subagent_progress" {
+            noteSeq(inRaw: raw)
             box.addProgress(raw)
             return
         }
         let payload = J.parse(Data(raw.utf8))
+        if let seq = payload["_seq"].int { noteSeq(seq) }
         if EventStream.verbose {
             print("[sse-event] \(name) keys=\(payload.keys.joined(separator: ","))")
         }

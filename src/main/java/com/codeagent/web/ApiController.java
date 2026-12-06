@@ -225,7 +225,11 @@ public class ApiController {
                 .filter(r -> "pending".equals(r.status))
                 .map(r -> r.requestId)
                 .toList();
-        return hub.open(id, lastEventId != null ? lastEventId : query, pendingApprovals);
+        // 断线重连时浏览器自动带 Last-Event-ID 头（环形数字），客户端同时用 query 传 f<轨迹序号>。
+        // f 序号跨后端重启稳定，优先用它，否则重启后会被数字 id 拖进整段回放（可见闪屏）
+        String resume = lastEventId;
+        if (query != null && query.startsWith("f")) resume = query;
+        return hub.open(id, resume, pendingApprovals);
     }
 
     @PostMapping("/sessions/{id}/message")

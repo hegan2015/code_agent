@@ -4,9 +4,11 @@ import UniformTypeIdentifiers
 
 /// 现场日志：GUI 进程的 print 会被丢弃，空白类问题需要事后取证
 enum Trace {
+    private static let path = ProcessInfo.processInfo.environment["CA_TRACE_FILE"] ?? "/tmp/ca_trace.log"
+
     static func log(_ msg: String) {
         let line = "\(Int(Date().timeIntervalSince1970)) \(msg)\n"
-        let url = URL(fileURLWithPath: "/tmp/ca_trace.log")
+        let url = URL(fileURLWithPath: path)
         if let h = try? FileHandle(forWritingTo: url) {
             h.seekToEndOfFile()
             h.write(line.data(using: .utf8) ?? Data())
@@ -1090,11 +1092,8 @@ struct SessionDetailView: View {
             slashSuggest
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
-                    TextEditor(text: state.binding(\.input))
-                        .font(DS.mono(13))
-                        .foregroundStyle(DS.fg)
-                        .scrollContentBackground(.hidden)
-                        .frame(height: editorHeight)
+                    ComposerEditor(text: state.binding(\.input))
+                        .frame(height: editorHeight - 12)
                         .padding(.horizontal, 8).padding(.vertical, 6)
                     if state.input.isEmpty {
                         Text("输入消息，/ 触发命令；⌘↵ 发送，↵ 换行，⌘. 中断")

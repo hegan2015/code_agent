@@ -416,6 +416,12 @@ public class SessionStore {
         write(session, record);
     }
 
+    /** 已落盘的最大轨迹序号（内存值，供 SSE 给实时帧标注文件序号）；未知返回 0。 */
+    public long lastSeq(String sessionId) {
+        AtomicLong a = seqs.get(sessionId);
+        return a == null ? 0L : a.get();
+    }
+
     /** 一条完整消息落一行，避免增量把文件撑爆。 */
     public void recordMessage(AgentSession session, ChatMessage message, String messageId) {
         StringBuilder buf = tokenBuffers.remove(session.id + ":" + messageId);

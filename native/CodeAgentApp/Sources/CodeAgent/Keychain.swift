@@ -4,6 +4,8 @@ import Security
 /// Keychain 存取：后端地址、访问令牌、模型 API Key 都不落盘。
 enum Keychain {
     static let service = "com.codeagent.native"
+    /// 探针/验收实例（第二个进程）不碰真实 Keychain：重签名的副本读条目会弹授权框打断用户
+    static let disabled = ProcessInfo.processInfo.environment["CA_NO_KEYCHAIN"] == "1"
 
     enum Account {
         static let baseURL = "base.url"
@@ -13,6 +15,7 @@ enum Keychain {
     }
 
     static func save(_ value: String, account: String) throws {
+        if disabled { return }
         let data = Data(value.utf8)
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -34,6 +37,7 @@ enum Keychain {
     }
 
     static func load(account: String) -> String? {
+        if disabled { return nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -48,6 +52,7 @@ enum Keychain {
     }
 
     static func delete(account: String) {
+        if disabled { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -58,6 +63,7 @@ enum Keychain {
 
     /// 列出本服务下所有条目名（调试与设置页用）。
     static func accounts() -> [String] {
+        if disabled { return [] }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

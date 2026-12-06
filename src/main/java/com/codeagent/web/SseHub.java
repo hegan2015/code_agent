@@ -15,6 +15,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -210,7 +211,17 @@ public class SseHub {
                 return;
             }
             flushDeltas(sessionId);
-            publish(sessionId, event, payload);
+            // 实时帧带上轨迹序号 _seq：客户端据此把续传点钉成 "f<seq>"（跨后端重启稳定），
+            // 本地缓存下次打开只补尾段，不会因环形缓冲滚动而退化成整段回放。
+            // 订阅顺序上落盘监听在前（register 先于 attach），这里读到的是本帧已落盘的 seq。
+            long fseq = store.lastSeq(sessionId);
+            if (fseq > 0) {
+                Map<String, Object> withSeq = new LinkedHashMap<>(payload);
+                withSeq.put("_seq", fseq);
+                publish(sessionId, event, withSeq);
+            } else {
+                publish(sessionId, event, payload);
+            }
         };
         subscribed.put(sessionId, listener);
         bus.subscribe(sessionId, listener);
@@ -285,12 +296,28 @@ public class SseHub {
             client.close();
             list.remove(client);
         });
-        long from = parse(lastEventId);
+        long from = 0;
+        long afterFileSeq = -1;
+        String lid = lastEventId == null ? "" : lastEventId.trim();
+        if (lid.startsWith("f") && lid.length() > 1) {
+            // 回放帧 id 是 "f<轨迹序号>"：客户端缓存了它，说明要按文件序号续发尾段
+            try {
+                afterFileSeq = Long.parseLong(lid.substring(1));
+            } catch (NumberFormatException ignored) {
+                afterFileSeq = -1;
+            }
+        } else {
+            from = parse(lid);
+        }
         try {
             emitter.send(SseEmitter.event().name("hello").data(Json.write(Map.of(
                     "session_id", sessionId, "last_event_id", from,
                     "pending_approvals", pendingApprovals))));
-            replay(sessionId, from, emitter);
+            if (afterFileSeq >= 0) {
+                replayFileTail(sessionId, afterFileSeq, emitter);
+            } else {
+                replay(sessionId, from, emitter);
+            }
         } catch (IOException ex) {
             client.close();
         }
@@ -343,6 +370,87 @@ public class SseHub {
             return;
         }
         replayFile(sessionId, emitter);
+    }
+
+    /**
+     * 按轨迹序号续发尾段：客户端本地缓存了 "f<seq>"，只补 seq 之后的新帧。
+     * 轨迹文件的 seq 跨后端重启稳定，所以空闲会话也能零回放（缓存直接可用）。
+     */
+    private void replayFileTail(String sessionId, long afterSeq, SseEmitter emitter) throws IOException {
+        Path f = store.file(sessionId);
+        store.flush(sessionId);
+        if (!Files.exists(f)) {
+            return;
+        }
+        Map<String, Long> lastProgress = new HashMap<>();
+        long tailLines = 0;
+        long progressLines = 0;
+        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            long lineNo = 0;
+            String line;
+            while ((line = reader.readLine()) != null) {
+                lineNo++;
+                if (line.isBlank()) {
+                    continue;
+                }
+                long seq = lineSeq(line);
+                if (seq < 0 || seq <= afterSeq) {
+                    continue;
+                }
+                tailLines++;
+                if (line.contains("\"subagent_progress\"")) {
+                    progressLines++;
+                    String tid = taskId(line);
+                    if (tid != null) {
+                        lastProgress.put(tid, lineNo);
+                    }
+                }
+            }
+        }
+        emitter.send(SseEmitter.event().name("replay_notice").data(Json.write(Map.of(
+                "source", "session_file_tail",
+                "tail", true,
+                "from", afterSeq,
+                "total", tailLines - (progressLines - lastProgress.size()),
+                "note", "按本地快照续发轨迹尾段"))));
+        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            long lineNo = 0;
+            String line;
+            while ((line = reader.readLine()) != null) {
+                lineNo++;
+                if (line.isBlank()) {
+                    continue;
+                }
+                long seq = lineSeq(line);
+                if (seq < 0 || seq <= afterSeq) {
+                    continue;
+                }
+                if (line.contains("\"subagent_progress\"")) {
+                    String tid = taskId(line);
+                    Long last = tid == null ? null : lastProgress.get(tid);
+                    if (last != null && last != lineNo) {
+                        continue;
+                    }
+                }
+                emitter.send(frameOf(line));
+            }
+        }
+    }
+
+    private static long lineSeq(String line) {
+        String prefix = "{\"seq\":";
+        if (!line.startsWith(prefix)) {
+            return -1;
+        }
+        int comma = line.indexOf(',', prefix.length());
+        if (comma <= 0) {
+            return -1;
+        }
+        try {
+            return Long.parseLong(line.substring(prefix.length(), comma));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     private void replayFile(String sessionId, SseEmitter emitter) throws IOException {

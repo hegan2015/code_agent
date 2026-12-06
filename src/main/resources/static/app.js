@@ -2,7 +2,7 @@
 
 /* ?probe=1：首屏/回放性能探针（只在显式开启时生效，数据留在 window.__stats 供取证） */
 const __PROBE = location.search.includes('probe');
-window.__stats = { n: 0, parse: 0, handle: 0, byEvent: {}, cnt: {}, longtasks: [], firstEventAt: 0, lastReplayAt: 0, liveAfter: 0 };
+window.__stats = { n: 0, parse: 0, handle: 0, byEvent: {}, cnt: {}, longtasks: [], firstEventAt: 0, lastReplayAt: 0, liveAfter: 0, cacheLoadMs: 0, cacheReplay: 0, cacheItems: 0 };
 if (__PROBE && window.PerformanceObserver) {
   try {
     new PerformanceObserver((l) => {
@@ -42,6 +42,7 @@ const S = {
   id: null,
   es: null,
   lastEventId: 0,
+  lastFileSeq: 0,
   needsFlashUntil: 0,
   live: {},
   cards: {},
@@ -100,6 +101,156 @@ const S = {
   monitorTimer: null,
   panelWidths: { tree: null, preview: null, expanded: null, monitor: null }
 };
+
+/* ── 时间线本地缓存（与原生端同思路：先上屏，再续发）──────────
+   SSE 事件按会话存 IndexedDB；启动时先逐帧重放缓存（每帧过同一 handle()，
+   行内 onclick 闭包随之重建），再带缓存的 last_event_id 让服务端只补尾段。
+   hello 每次连接都有、replay_notice 是一次性通知，均不入缓存，避免启动累积噪音行。 */
+const CACHE_MAX_EVENTS = 60000;
+const cacheDb = (() => {
+  let p = null;
+  return () => {
+    if (p) return p;
+    p = new Promise((res, rej) => {
+      if (!window.indexedDB) { rej(new Error('no indexeddb')); return; }
+      const rq = indexedDB.open('codeagent-cache', 1);
+      rq.onupgradeneeded = () => {
+        if (!rq.result.objectStoreNames.contains('events')) {
+          rq.result.createObjectStore('events', { keyPath: 'sid' });
+        }
+      };
+      rq.onsuccess = () => res(rq.result);
+      rq.onerror = () => rej(rq.error || new Error('idb open failed'));
+    });
+    return p;
+  };
+})();
+async function cacheLoad(sid) {
+  try {
+    const db = await cacheDb();
+    return await new Promise((res) => {
+      const rq = db.transaction('events', 'readonly').objectStore('events').get(sid);
+      rq.onsuccess = () => res(rq.result || null);
+      rq.onerror = () => res(null);
+    });
+  } catch (e) { return null; }
+}
+async function cacheSave(rec) {
+  try {
+    const db = await cacheDb();
+    await new Promise((res) => {
+      const tx = db.transaction('events', 'readwrite');
+      tx.objectStore('events').put(rec);
+      tx.oncomplete = res; tx.onerror = res; tx.onabort = res;
+    });
+  } catch (e) { }
+}
+function cacheDrop(sid) {
+  cacheDb().then((db) => db.transaction('events', 'readwrite').objectStore('events').delete(sid)).catch(() => { });
+}
+/* 缓存状态与 S 解耦：换会话时整体作废，避免串台 */
+let cacheEpoch = 0;
+let cacheState = { events: [], painted: false, overflow: false, timer: 0 };
+function resetCacheState() {
+  cacheEpoch++;
+  clearTimeout(cacheState.timer);
+  cacheState = { events: [], painted: false, overflow: false, timer: 0 };
+}
+function cacheRecord(name, p) {
+  if (!S.id || cacheState.overflow) return;
+  if (name === 'hello' || name === 'replay_notice') return;
+  cacheState.events.push([name, p]);
+  if (cacheState.events.length > CACHE_MAX_EVENTS) {
+    // 超量会话不落盘：截断的事件流重建不出正确历史，宁可不缓存
+    cacheState.overflow = true;
+    cacheState.events = [];
+    cacheDrop(S.id);
+    return;
+  }
+  clearTimeout(cacheState.timer);
+  cacheState.timer = setTimeout(flushCacheSave, 1500);
+}
+function flushCacheSave() {
+  const c = cacheState;
+  clearTimeout(c.timer);
+  c.timer = 0;
+  if (!S.id || c.overflow || !c.events.length) return;
+  cacheSave({ sid: S.id, v: 1, last: S.lastEventId ? String(S.lastEventId) : '', saved_at: Date.now(), events: c.events });
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushCacheSave(); });
+window.addEventListener('pagehide', flushCacheSave);
+
+/* 逐帧重放缓存：分块走 rAF，首屏几百毫秒内先出一批行，同时避免长任务 */
+function cacheReplay(list, tok) {
+  return new Promise((resolve) => {
+    replaying = true;
+    clearTimeout(replayIdleTimer);
+    replayIdleTimer = 0;
+    let i = 0;
+    const step = () => {
+      if (tok !== cacheEpoch) { resolve(); return; }
+      const t0 = __PROBE ? performance.now() : 0;
+      const end = Math.min(i + 600, list.length);
+      for (; i < end; i++) {
+        const n = list[i][0];
+        const p = list[i][1];
+        S.replayClock = p && p.ts ? Date.parse(p.ts) : null;
+        handle(n, p);
+      }
+      if (__PROBE) {
+        const st = window.__stats;
+        st.cacheReplay += performance.now() - t0;
+        st.cacheItems = list.length;
+      }
+      if (i < list.length) requestAnimationFrame(step); else resolve();
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+/* 打开会话事件流：有缓存先上屏，再让服务端只补尾段；无缓存走原整段回放。
+   缓存重放期间 SSE 立刻连上，尾段帧先压进 cacheHold，重放完按序补渲——
+   后台页签 rAF 被节流也不会拖慢连接，服务端环形缓冲更不会因此丢帧。 */
+let cacheHold = null;
+async function openSessionEvents() {
+  const id = S.id;
+  const tok = ++cacheEpoch;
+  const t0 = performance.now();
+  S.lastEventId = 0;
+  S.lastFileSeq = 0;
+  cacheHold = null;
+  let rec = null;
+  try { rec = await cacheLoad(id); } catch (e) { rec = null; }
+  if (tok !== cacheEpoch || S.id !== id) return;
+  if (rec && rec.v === 1 && Array.isArray(rec.events) && rec.events.length) {
+    cacheState.events = rec.events;
+    cacheState.painted = true;
+    S.lastEventId = rec.last || 0;
+    if (__PROBE) window.__stats.cacheLoadMs = Math.round(performance.now() - t0);
+    const hold = [];
+    cacheHold = hold;
+    const rep = cacheReplay(rec.events, tok);
+    connect();
+    await rep;
+    if (cacheHold === hold) cacheHold = null;
+    if (tok !== cacheEpoch || S.id !== id) return;
+    finishReplay();
+    if (hold.length) {
+      replaying = true;
+      for (let j = 0; j < hold.length; j++) {
+        const n = hold[j][0];
+        const p = hold[j][1];
+        S.replayClock = p && p.replayed && p.ts ? Date.parse(p.ts) : null;
+        handle(n, p);
+        cacheRecord(n, p);
+      }
+      finishReplay();
+    }
+  } else if (__PROBE) {
+    window.__stats.cacheLoadMs = Math.round(performance.now() - t0);
+  }
+  if (!S.es) connect();
+}
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -215,6 +366,7 @@ function thinkSnippet(text) {
 function closeThinking() {
   if (!S.think) return;
   const t = S.think;
+  flushThink(t);
   t.el.dataset.status = 'ok';
   t.el.open = false;
   const secs = Math.max(0, Math.round((uiNow() - t.startedAt) / 1000));
@@ -1685,10 +1837,16 @@ function connect() {
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
     'todos', 'tasks', 'plan_approved', 'checkpoint_reverted', 'worktree'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
-    if (ev.lastEventId && /^\d+$/.test(ev.lastEventId)) S.lastEventId = Number(ev.lastEventId);
+    // 只记"f<轨迹序号>"型 id：跨后端重启稳定；实时帧的环形序号交给 EventSource 自己重连用，
+    // 不拿来当续传点（后端重启后序号失效，会造成整段回放闪屏）
+    if (ev.lastEventId && ev.lastEventId[0] === 'f') S.lastEventId = ev.lastEventId;
     let p = {};
     const tParse = __PROBE ? performance.now() : 0;
     try { p = JSON.parse(ev.data); } catch (e) { p = { raw: ev.data }; }
+    // 实时帧带轨迹序号 _seq：把续传点钉成 f<seq>（缓存下次打开只补尾段）。渲染用不到，取完剔掉
+    if (p && p._seq) { S.lastFileSeq = p._seq; S.lastEventId = 'f' + p._seq; delete p._seq; }
+    // 缓存重放中：尾段帧先压住，重放结束后按序补渲，避免与历史行交错
+    if (cacheHold) { cacheHold.push([n, p]); return; }
     if (__PROBE) {
       const st = window.__stats;
       const t1 = performance.now();
@@ -1699,7 +1857,7 @@ function connect() {
       S.replayClock = p && p.replayed && p.ts ? Date.parse(p.ts) : null;
       markReplay(p);
       const t2 = performance.now();
-      try { handle(n, p); } finally {
+      try { handle(n, p); cacheRecord(n, p); } finally {
         const t3 = performance.now();
         st.handle += t3 - t2;
         st.byEvent[n] = (st.byEvent[n] || 0) + (t3 - t2);
@@ -1714,6 +1872,7 @@ function connect() {
     S.replayClock = p && p.replayed && p.ts ? Date.parse(p.ts) : null;
     markReplay(p);
     handle(n, p);
+    cacheRecord(n, p);
   }));
 }
 
@@ -1724,6 +1883,22 @@ function scheduleRender(live) {
     mdBody(live.body, live.raw);
     scrollStick();
   });
+}
+
+function scheduleThinkRender(t) {
+  if (t.raf) return;
+  t.raf = requestAnimationFrame(() => {
+    t.raf = 0;
+    t.pre.textContent = t.raw;
+    t.snippet = thinkSnippet(t.raw);
+    scrollStick();
+  });
+}
+
+function flushThink(t) {
+  if (t.raf) { cancelAnimationFrame(t.raf); t.raf = 0; }
+  t.pre.textContent = t.raw;
+  t.snippet = thinkSnippet(t.raw);
 }
 
 function continueCurrentTurn(go) {
@@ -1748,7 +1923,15 @@ function handle(name, p) {
     case 'hello':
       syncApprovals(p.pending_approvals || []);
       break;
-    case 'replay_notice': if (S.lastEventId) row('warn', '重连补发', p.note); break;
+    case 'replay_notice':
+      if (p.tail) break; // 按本地快照续发的尾段：静默衔接，不插提示行
+      if (cacheState.painted) {
+        // 服务端整段重放（缓存事件 id 已失效）：作废本地缓存，清屏按服务端重建
+        cacheDrop(S.id);
+        resetCacheState(); // 先丢内存态，避免 resetStream 的 flush 把失效缓存写回去
+        resetStream();
+      } else if (S.lastEventId) row('warn', '重连补发', p.note);
+      break;
     case 'session_start':
       setChip('sid', p.session_id);
       S.workspace = p.workspace;
@@ -1771,9 +1954,11 @@ function handle(name, p) {
       break;
     case 'token': {
       hideWelcome();
-      closeCompletedSteps();
       const mid = p.message_id || 'a';
       if (!S.live[mid]) {
+        // 只在「新消息块开始」时收尾工具卡：每个增量都全文档 querySelector 会在
+        // 长会话（数万节点）下变成几十毫秒的长任务，刷屏时打断输入
+        closeCompletedSteps();
         closeThinking();
         const r = el('div', 'row assistant');
         r.appendChild(el('div', 'who', 'agent'));
@@ -1795,8 +1980,9 @@ function handle(name, p) {
       break;
     }
     case 'thinking': {
-      closeCompletedSteps();
       if (!S.think) {
+        // 同上：收尾检查只在思考块创建时做一次
+        closeCompletedSteps();
         const d = el('details', 'think');
         d.open = true;
         d.dataset.status = 'running';
@@ -1804,12 +1990,12 @@ function handle(name, p) {
         const pre = el('pre');
         d.append(sum, pre);
         timelineAppend(d);
-        S.think = { el: d, pre: pre, raw: '', sum: sum, snippet: '', startedAt: uiNow() };
+        S.think = { el: d, pre: pre, raw: '', sum: sum, snippet: '', startedAt: uiNow(), raf: 0 };
       }
       S.think.raw += (p.delta || p.text || '');
-      S.think.pre.textContent = S.think.raw;
-      S.think.snippet = thinkSnippet(S.think.raw);
-      scrollStick();
+      // 增量按帧合并渲染：思考流每秒几十条时，逐条写 DOM + 读 scrollHeight
+      // 会把主线程占满（输入框的 IME 组合被打断）
+      scheduleThinkRender(S.think);
       break;
     }
     case 'message':
@@ -2260,12 +2446,15 @@ function adoptSession(s) {
   S.lockBody = null;
   Object.keys(S.approvals).forEach(removeApproval);
   paintSnapshot(s);
-  connect();
+  openSessionEvents();
   stickBottom(true);
   loadCommands();
   relocateExplorer();
 }
 function resetStream() {
+  flushCacheSave();
+  resetCacheState();
+  cacheHold = null;
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
   bottomObserver.disconnect();
   followBottom = true;
@@ -2321,7 +2510,7 @@ async function switchLive(id) {
   resetStream();
   S.id = id;
   S.lastEventId = 0;
-  connect();
+  openSessionEvents();
   await refresh();
   loadCommands();
   hideWelcome();
@@ -3908,6 +4097,8 @@ async function triggerSuggest() {
 /* ── 输入事件 ───────────────────────────────────── */
 input.addEventListener('input', () => { autoGrow(); triggerSuggest(); });
 input.addEventListener('keydown', (ev) => {
+  // 输入法组合中的 Enter/Esc 是候选确认与取消，不能当作发送/中断
+  if (ev.isComposing || ev.keyCode === 229) return;
   if (S.sugItems.length) {
     if (ev.key === 'ArrowDown') { ev.preventDefault(); moveSuggest(1); return; }
     if (ev.key === 'ArrowUp') { ev.preventDefault(); moveSuggest(-1); return; }

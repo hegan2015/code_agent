@@ -346,6 +346,9 @@ final class AppState {
     /// 整段回放时服务端 replay_notice 给出的总帧数；用于跳过注定被时间线截断的头部历史
     private var replayTotal = 0
     private var replaySeen = 0
+    /// 时间线本地快照：select 时异步读取，读到即上屏；每次整段回放开始（replay_notice）作废
+    private var cacheToken = UUID()
+    private var cacheSaveTask: Task<Void, Never>?
 
     /// 手写 Binding：@Observable 的属性直接读写即可触发视图更新。
     func binding<T>(_ kp: ReferenceWritableKeyPath<AppState, T>) -> Binding<T> {
@@ -384,7 +387,32 @@ final class AppState {
     func shutdown() {
         pollTask?.cancel()
         stream?.stop()
+        cacheSaveTask?.cancel()
+        // 退出前同步落盘最后一次时间线，下次启动直接上屏
+        if let id = selectedID, !timeline.isEmpty {
+            TimelineCache.saveNow(makeCacheSnapshot(), sessionID: id)
+        }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
+    }
+
+    private func makeCacheSnapshot() -> TimelineCache.Snapshot {
+        TimelineCache.Snapshot(items: timeline, lastEventID: stream?.cacheResumeID,
+                               budget: liveBudget, cumRounds: liveCumRounds,
+                               turnStartRound: turnStartRound, compactAggIndex: compactAggIndex,
+                               savedAt: Date())
+    }
+
+    /// 时间线变化后延迟落盘：回放/流式期间不反复写大文件，静止 1.5s 再写一次
+    private func scheduleCacheSave(_ id: String) {
+        guard !timeline.isEmpty else { return }
+        cacheSaveTask?.cancel()
+        let token = cacheToken
+        cacheSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled,
+                  self.selectedID == id, self.cacheToken == token else { return }
+            TimelineCache.saveAsync(self.makeCacheSnapshot(), sessionID: id)
+        }
     }
 
     private func startPolling() {
@@ -418,7 +446,9 @@ final class AppState {
             // 对齐 Qoder：启动自动回到最近会话（RUNNING/待审批优先），只做一次。
             if !autoPickDone {
                 autoPickDone = true
-                if selectedID == nil, let pick = defaultSessionPick() {
+                // 探针实例跳过自动选会话：只打开 CA_OPEN 指定的会话，避免顺带回放用户正在看的长会话
+                if ProcessInfo.processInfo.environment["CA_NO_AUTOPICK"] != "1",
+                   selectedID == nil, let pick = defaultSessionPick() {
                     if pick.isLive {
                         select(pick.id)
                     } else {
@@ -506,6 +536,8 @@ final class AppState {
             stream?.stop()
             stream = nil
             clearPending()
+            cacheSaveTask?.cancel()
+            cacheToken = UUID()
             timeline = []
             subIdx = [:]
             compactAggIndex = nil
@@ -540,7 +572,30 @@ final class AppState {
         ui.sugDismissed = false
         commands = []
         pendingApprovalIDs = []
-        startStream(id)
+        // 先读本地时间线快照（Qoder 同思路）：读到即上屏，再用快照里的数字事件 id 续传；
+        // 服务端缓冲不覆盖时会回落整段回放，replay_notice 到达即作废缓存重建。
+        cacheSaveTask?.cancel()
+        let token = UUID()
+        cacheToken = token
+        let cacheT0 = ProcessInfo.processInfo.systemUptime
+        TimelineCache.loadAsync(id) { [weak self] snap in
+            Task { @MainActor in
+                guard let self, self.cacheToken == token, self.selectedID == id else { return }
+                if let snap {
+                    self.timeline = snap.items
+                    self.rebuildTimelineIndexes(compact: snap.compactAggIndex)
+                    if let b = snap.budget { self.liveBudget = b }
+                    self.liveCumRounds = snap.cumRounds
+                    if let tr = snap.turnStartRound { self.turnStartRound = tr }
+                    let ms = Int((ProcessInfo.processInfo.systemUptime - cacheT0) * 1000)
+                    Trace.log("cache_hit \(id) items=\(snap.items.count) last=\(snap.lastEventID ?? "-") load=\(ms)ms")
+                    if Self.debugEvents {
+                        print("[cache] load=\(ms)ms items=\(snap.items.count) last=\(snap.lastEventID ?? "-")")
+                    }
+                }
+                self.startStream(id, resumeFrom: snap?.lastEventID)
+            }
+        }
         Task {
             await loadSnapshot(id)
             await refreshApprovals(id)
@@ -548,13 +603,22 @@ final class AppState {
         }
     }
 
+    /// 缓存时间线恢复到内存后重建派生下标（子代理卡定位 / 压缩聚合行）
+    private func rebuildTimelineIndexes(compact: Int?) {
+        subIdx = [:]
+        for (i, it) in timeline.enumerated() {
+            if let sid = it.subID { subIdx[sid] = i }
+        }
+        compactAggIndex = compact
+    }
+
     /// 重建选中会话的 SSE 连接（select 与后端重启后的恢复共用）。
-    /// 新连接不带 lastEventID，等价于 from=0：服务端从轨迹文件整段回放。
-    private func startStream(_ id: String) {
+    /// 不带 resumeFrom 等价于 from=0：服务端从轨迹文件整段回放。
+    private func startStream(_ id: String, resumeFrom: String? = nil) {
         stream?.stop()
         replayTotal = 0
         replaySeen = 0
-        let s = EventStream(backend: backend, sessionID: id)
+        let s = EventStream(backend: backend, sessionID: id, resumeFrom: resumeFrom)
         s.onState = { [weak self] st in
             Task { @MainActor in self?.streamState = st }
         }
@@ -623,6 +687,15 @@ final class AppState {
         for i in batch.indices where !skip[i] {
             let (name, payload) = batch[i]
             if name == "replay_notice" {
+                if payload["tail"].boolOr() {
+                    // 按本地快照续发的尾段：缓存仍然有效，直接在其上追加，不做头部跳过
+                    replayTotal = 0
+                    replaySeen = 0
+                    continue
+                }
+                // 服务端走整段回放：本地快照已不可续（轨迹被重写/缓存过期），丢弃缓存重建
+                cacheToken = UUID()
+                if !timeline.isEmpty { clearTimeline() }
                 replayTotal = payload["total"].int ?? 0
                 replaySeen = 0
                 continue
@@ -637,6 +710,7 @@ final class AppState {
         for (i, ev) in batch.enumerated() where !skip[i] {
             handle(event: ev.0, payload: ev.1, sessionID: id)
         }
+        scheduleCacheSave(id)
         if Self.debugEvents {
             let now = ProcessInfo.processInfo.systemUptime
             let ms = Int(Date().timeIntervalSince1970 * 1000)
@@ -796,8 +870,11 @@ final class AppState {
 
     private func handle(event name: String, payload p: J, sessionID id: String) {
         guard id == selectedID else { return }
+        // 尾段续发的通知不渲染（缓存已经在屏，插入提示行反而打断）
+        if name == "replay_notice", p["tail"].boolOr() { return }
         // queue_changed 只是队列状态通知：与 B/S 一致，不进时间线，避免刷屏
-        if name != "queue_changed" {
+        // hello 每次连接都会下发且不落盘：进时间线会随缓存逐次启动累积「事件流已连接」行
+        if name != "queue_changed" && name != "hello" {
             appendTimeline(name, p)
         }
         switch name {
