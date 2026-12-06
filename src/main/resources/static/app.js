@@ -21,6 +21,10 @@ const suggest = $('suggest');
 let replaying = false;
 let replayIdleTimer = 0;
 let summaryDirty = false;
+/* SSE 自建重连：浏览器 EventSource 自动重连会沿用打开时的 URL（含旧 f<seq>），
+   服务端优先 query 续传点，会从打开时重放已渲染事件。这里关掉自动重连，自己退避重连。 */
+let sseRetryTimer = 0;
+let sseAttempt = 0;
 
 function markReplay(p) {
   if (!p || !p.replayed) return;
@@ -1838,11 +1842,27 @@ async function refresh() {
 }
 
 function connect() {
+  if (sseRetryTimer) { clearTimeout(sseRetryTimer); sseRetryTimer = 0; }
   if (S.es) S.es.close();
   const url = '/api/sessions/' + S.id + '/events' + (S.lastEventId ? '?last_event_id=' + S.lastEventId : '');
   const es = new EventSource(url);
   S.es = es;
-  es.onerror = () => { };
+  es.onopen = () => { sseAttempt = 0; };
+  es.onerror = () => {
+    if (S.es !== es) return;
+    // 关掉 EventSource 的自动重连（它不更新 URL），按最新 S.lastEventId 自己连：
+    // 服务端只补发真缺口，不会把本次打开以来的事件再发一遍造成时间线重复。
+    es.close();
+    S.es = null;
+    const sid = S.id;
+    if (!sid) return;
+    sseAttempt += 1;
+    const delay = Math.min(20000, 1000 * Math.pow(2, Math.min(sseAttempt - 1, 4)));
+    sseRetryTimer = setTimeout(() => {
+      sseRetryTimer = 0;
+      if (S.id === sid) connect();
+    }, delay);
+  };
   const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
     'message', 'budget', 'compacting', 'compressed', 'workspace_lock', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
@@ -2494,6 +2514,7 @@ async function startFresh() {
   input.focus();
 }
 function clearCurrentSession() {
+  if (sseRetryTimer) { clearTimeout(sseRetryTimer); sseRetryTimer = 0; }
   if (S.es) { S.es.close(); S.es = null; }
   S.id = null; S.lastEventId = 0; S.workspace = null; S.busy = false; S.continueBtn = null;
   S.turnRounds = null; S.maxRounds = null;

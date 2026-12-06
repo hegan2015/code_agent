@@ -53,7 +53,10 @@ if [[ -n "${CODEAGENT_MODEL:-}" ]]; then
   MODEL_ARGS+=(--codeagent.model="$CODEAGENT_MODEL")
 fi
 
-nohup "$JAVA_HOME/bin/java" -jar "$JAR" \
+# 用独立会话（setsid）启动：nohup 只挡 SIGHUP，进程仍在启动它的 shell 进程组里，
+# Qoder/终端退出时按进程组清理会把后端一起带走；新会话后与启动方彻底解耦。
+nohup python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
+  "$JAVA_HOME/bin/java" -jar "$JAR" \
   --server.port="$PORT" \
   --codeagent.home="$HOME_DIR" \
   --codeagent.workspace="$WORKSPACE" \

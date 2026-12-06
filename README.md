@@ -17,7 +17,7 @@ open http://127.0.0.1:8104
 ./stop.sh
 ```
 
-首次构建约 1–2 分钟。**默认真实模型需先按 §6 配置 Key**；离线体验可显式使用 `CODEAGENT_MODEL=local-stub ./run.sh`。不需要 Docker，服务默认仅绑定本机。
+首次构建约 1–2 分钟。**默认真实模型需先按 §6 配置 Key**；离线体验可显式使用 `CODEAGENT_MODEL=local-stub ./run.sh`。不需要 Docker，服务默认仅绑定本机。后端以独立会话（setsid，PPID=1）常驻：从 Qoder/终端启动后，退出启动方不会连带停掉服务；停止用 `./stop.sh`（只认 `logs/app.pid`）。
 
 | 项 | 实际值 |
 |---|---|
