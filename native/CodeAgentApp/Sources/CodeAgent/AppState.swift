@@ -1557,6 +1557,10 @@ final class AppState {
     /// 切模式不验指纹，走 /mode 命令：settings 接口不处理 mode，升权由服务端审批链决定。
     func switchMode(_ mode: String) async {
         guard let id = selectedID else { return }
+        guard ["READ_ONLY", "PLAN", "ASK", "AUTO"].contains(mode) else {
+            failure = "无效模式：\(mode)"
+            return
+        }
         do {
             let r = try await backend.slash(id, input: "/mode \(mode)")
             if !r["ok"].boolOr(true) {
