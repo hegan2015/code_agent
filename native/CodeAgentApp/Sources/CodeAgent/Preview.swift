@@ -52,13 +52,41 @@ enum Highlight {
     }
 
     static func attributed(_ raw: String, path: String) -> AttributedString {
+        let key = "\((path as NSString).pathExtension.lowercased())\u{1}\(raw)" as NSString
+        if let hit = lineCache.object(forKey: key) { return hit.v }
+        let v = compute(raw, path: path)
+        lineCache.setObject(AttrBox(v), forKey: key)
+        return v
+    }
+
+    /// 按行缓存着色结果：会话流式刷新时 body 每秒重入多次，
+    /// 不缓存就要对每个可见行重跑 9 条正则（且正则每次都重新编译）
+    private final class AttrBox {
+        let v: AttributedString
+        init(_ v: AttributedString) { self.v = v }
+    }
+    private static let lineCache: NSCache<NSString, AttrBox> = {
+        let c = NSCache<NSString, AttrBox>()
+        c.countLimit = 5_000
+        return c
+    }()
+    private static let regexCache = NSCache<NSString, NSRegularExpression>()
+
+    private static func compiled(_ pattern: String) -> NSRegularExpression? {
+        if let hit = regexCache.object(forKey: pattern as NSString) { return hit }
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
+        regexCache.setObject(re, forKey: pattern as NSString)
+        return re
+    }
+
+    private static func compute(_ raw: String, path: String) -> AttributedString {
         let text = raw.count > maxChars ? String(raw.prefix(maxChars)) + "\n…（过长，仅着色前 20 万字符）" : raw
         var out = AttributedString(text)
         out.foregroundColor = DS.fg
         let ns = text as NSString
 
-        func apply(_ pattern: String, _ color: Color, _ options: NSRegularExpression.Options = []) {
-            guard let re = try? NSRegularExpression(pattern: pattern, options: options) else { return }
+        func apply(_ pattern: String, _ color: Color) {
+            guard let re = compiled(pattern) else { return }
             let range = NSRange(location: 0, length: ns.length)
             for m in re.matches(in: text, options: [], range: range) {
                 guard let r = Range(m.range, in: text), let ar = Range(r, in: out) else { continue }
@@ -96,10 +124,13 @@ struct CodeText: View {
 
     /// 按行渲染并自动换行：此前横向 ScrollView 会把长行裁在窗口边缘，
     /// 且行号列（固定 16pt/行）与正文行高错位，看起来像“只有一半”。
+    /// 行数组只切一次：原先 lines 是计算属性，每个可见行访问都重新切分全文，大文件直接卡死主线程。
     var body: some View {
+        let lines = text.components(separatedBy: "\n")
+        let count = min(lines.count, 20_000)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(0..<min(lineCount, 50_000), id: \.self) { i in
+                ForEach(0..<count, id: \.self) { i in
                     HStack(alignment: .top, spacing: 0) {
                         if numbered {
                             Text("\(i + 1)")
@@ -109,7 +140,7 @@ struct CodeText: View {
                                 .padding(.trailing, 8)
                                 .background(DS.bg)
                         }
-                        Text(Highlight.attributed(String(lines[i]), path: path))
+                        Text(Highlight.attributed(lines[i], path: path))
                             .font(DS.mono(12))
                             .lineSpacing(3)
                             .fixedSize(horizontal: false, vertical: true)
@@ -123,14 +154,6 @@ struct CodeText: View {
             .padding(.vertical, 8)
         }
         .background(DS.bg2)
-    }
-
-    private var lines: [Substring] {
-        text.split(separator: "\n", omittingEmptySubsequences: false)
-    }
-
-    private var lineCount: Int {
-        min(lines.count, 20_000)
     }
 }
 
@@ -245,7 +268,9 @@ enum DiffMode: String, CaseIterable, Identifiable {
 }
 
 struct DiffLine: Identifiable {
-    let id = UUID()
+    // 序号身份：同一对内容重复构建得到相同 id，避免父视图每次重绘都整批重建行视图
+    var seq = 0
+    var id: Int { seq }
     let mark: String      // " " / "+" / "-"
     let left: String
     let right: String
@@ -264,13 +289,12 @@ struct DiffViewer: View {
     var resetKey: String = ""
 
     var body: some View {
-        let all = Self.build(before, after)
-        let rows = onlyChanged ? all.filter { $0.mark != " " } : all
+        let rows = Self.cachedBuild(before, after, onlyChanged: onlyChanged)
         VStack(alignment: .leading, spacing: 0) {
             header(rows)
             // 并排模式禁横向滚动：两列各占一半宽度、长行折行，否则右列（源文件写后）被推出屏外
             ScrollView(mode == .split ? .vertical : [.horizontal, .vertical]) {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(rows) { r in row(r) }
                 }
                 .padding(.vertical, 4)
@@ -281,6 +305,27 @@ struct DiffViewer: View {
         }
         .background(DS.bg2, in: RoundedRectangle(cornerRadius: DS.rMD, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: DS.rMD, style: .continuous).stroke(DS.line, lineWidth: 1))
+    }
+
+    /// 对比结果按内容缓存：会话流式刷新时父视图每秒重绘多次，
+    /// 不缓存每次都要在主线程重跑 O(行数²) 的 LCS。
+    private final class RowsBox {
+        let rows: [DiffLine]
+        init(_ r: [DiffLine]) { rows = r }
+    }
+    private static let rowsCache: NSCache<NSString, RowsBox> = {
+        let c = NSCache<NSString, RowsBox>()
+        c.countLimit = 24
+        return c
+    }()
+
+    static func cachedBuild(_ a: String, _ b: String, onlyChanged: Bool) -> [DiffLine] {
+        let key = "\(a.count):\(a.hashValue):\(b.count):\(b.hashValue):\(onlyChanged)" as NSString
+        if let hit = rowsCache.object(forKey: key) { return hit.rows }
+        var out = build(a, b)
+        if onlyChanged { out = out.filter { $0.mark != " " } }
+        rowsCache.setObject(RowsBox(out), forKey: key)
+        return out
     }
 
     private func header(_ rows: [DiffLine]) -> some View {
@@ -420,6 +465,7 @@ struct DiffViewer: View {
                                     rightNo: hasR ? rn : nil))
             }
         }
+        for i in out.indices { out[i].seq = i }
         return out
     }
 }
