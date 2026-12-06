@@ -1554,11 +1554,14 @@ final class AppState {
         catch { failure = error.localizedDescription }
     }
 
-    /// 切模式不验指纹：AUTO 只受 deny 与高危识别约束。
+    /// 切模式不验指纹，走 /mode 命令：settings 接口不处理 mode，升权由服务端审批链决定。
     func switchMode(_ mode: String) async {
         guard let id = selectedID else { return }
         do {
-            _ = try await backend.updateSettings(id, body: ["mode": mode])
+            let r = try await backend.slash(id, input: "/mode \(mode)")
+            if !r["ok"].boolOr(true) {
+                failure = r["text"].text.isEmpty ? "切换模式失败" : r["text"].text
+            }
             await loadSnapshot(id)
             await refreshSessions()
         } catch { failure = error.localizedDescription }
