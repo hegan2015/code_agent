@@ -236,6 +236,9 @@ public class AgentLoop {
                 budgetPayload.put("max_rounds", maxRounds);
                 // 即将执行的这一轮计入累计（下面才自增）：前端不用等快照就能刷「累计 N」
                 budgetPayload.put("rounds", s.rounds.get() + 1);
+                // 本轮起始轮次每轮都下发：没有 TaskUpdate 的轮次也要让客户端把「本轮任务」窗口翻到新轮，
+                // 否则会一直停留在上一次 tasks 事件带来的旧窗口（历史任务被当本轮展示）
+                budgetPayload.put("turn_start_round", s.turnStartRound);
                 budgetPayload.put("round_warning", roundWarnAt > 0 && turnRounds >= roundWarnAt);
                 bus.emit(s.id, "budget", budgetPayload);
 

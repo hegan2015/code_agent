@@ -799,9 +799,10 @@ final class AppState {
         }
     }
 
-    /// B/S turnScopedTasks：本轮概览只展示本轮创建或更新过的任务
+    /// B/S turnScopedTasks：本轮概览只展示本轮创建或更新过的任务。
+    /// 本轮起点未知时返回空——整本台账是历史，不能冒充本轮（起点由 budget/tasks/快照给出）
     var scopedTasks: [TurnStep] {
-        guard let start = turnStartRound else { return tasks }
+        guard let start = turnStartRound else { return [] }
         return tasks.filter { $0.updatedRound > start }
     }
 
@@ -934,6 +935,11 @@ final class AppState {
             // 每轮开始下发：头部上下文条/轮次/累计即时更新，和 B/S paintBudget 一致
             liveBudget = p
             if let r = p["rounds"].int { liveCumRounds = r }
+            // 每轮都校准「本轮任务」窗口：本轮若没有 TaskUpdate，只能靠 budget 把起点翻到新轮
+            if let tr = p["turn_start_round"].int, tr != turnStartRound {
+                turnStartRound = tr
+                turnTasks = scopedTasks
+            }
             if Self.debugEvents {
                 print("[hdr] budget turn=\(p["turn_rounds"].intOr(0))/\(p["max_rounds"].intOr(0)) rounds=\(p["rounds"].int ?? -1)")
             }
@@ -975,8 +981,8 @@ final class AppState {
                 }
             }
         case "user_message":
-            // B/S：queued 消息只进队列，不重置轮次统计
-            guard !p["queued"].boolOr() else { break }
+            // B/S：queued 只进队列；steered 是同一轮内的插话，都不开启新轮
+            guard !p["queued"].boolOr(), !p["steered"].boolOr() else { break }
             turnSteps = []
             turnTasks = []
             turnStartRound = nil

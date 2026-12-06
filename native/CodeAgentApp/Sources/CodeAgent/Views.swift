@@ -1747,7 +1747,12 @@ struct TurnSummaryBar: View {
     var body: some View {
         VStack(spacing: 0) {
             Button {
-                withAnimation(.easeOut(duration: 0.12)) { state.ui.turnSummaryOpen.toggle() }
+                let opening = !state.ui.turnSummaryOpen
+                withAnimation(.easeOut(duration: 0.12)) { state.ui.turnSummaryOpen = opening }
+                // 打开时校准一次快照：空闲会话自上次轮末后可能没再收到事件，起点停在上上轮
+                if opening, let id = state.selectedID {
+                    Task { await state.loadSnapshot(id, quiet: true) }
+                }
             } label: {
                 HStack(spacing: 10) {
                     if running {

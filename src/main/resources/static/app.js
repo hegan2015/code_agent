@@ -578,7 +578,8 @@ function renderTurnSummaryFiles(files) {
 /* 任务台账跨轮持久化；「本轮概览」只展示本轮创建或更新过的任务。完整台账看 /tasks。 */
 function turnScopedTasks() {
   const all = Array.isArray(S.tasks) ? S.tasks : [];
-  if (S.turnStartRound == null) return all;
+  // 本轮起点未知时不能把整本台账当本轮：那是历史任务，等 budget/tasks/快照给出起点后再展示
+  if (S.turnStartRound == null) return [];
   return all.filter((t) => t && Number(t.updated_round || 0) > S.turnStartRound);
 }
 function updateTurnSummary() {
@@ -637,6 +638,8 @@ function toggleTurnSummary() {
   const open = $('turnSummaryPopover').classList.contains('hidden');
   $('turnSummaryPopover').classList.toggle('hidden', !open);
   $('turnSummaryToggle').setAttribute('aria-expanded', String(open));
+  // 打开时校准一次快照：空闲会话可能自上次轮末后没再收到事件，起点停在上上轮
+  if (open) refresh();
 }
 function toggleAllSteps() {
   const steps = [...document.querySelectorAll('#stream .run-timeline'), ...S.stepList, ...S.turnTools];
@@ -1541,6 +1544,12 @@ function paintBudget(b) {
     S.turnRounds = b.turn_rounds; S.maxRounds = b.max_rounds;
     $('roundText').textContent = '轮 ' + b.turn_rounds + '/' + b.max_rounds;
   }
+  /* 每轮都校准「本轮任务」窗口：没有 TaskUpdate 的轮次只能靠这里把起点翻到新轮，
+     否则上一轮的任务会一直被当成本轮任务（历史任务串轮）。 */
+  if (b.turn_start_round != null && b.turn_start_round !== S.turnStartRound) {
+    S.turnStartRound = b.turn_start_round;
+    updateTurnSummary();
+  }
   $('roundText').title = b.turn_rounds == null ? '' : '本轮 ' + b.turn_rounds + ' / ' + b.max_rounds + ' 轮';
 }
 
@@ -1943,7 +1952,8 @@ function handle(name, p) {
     case 'phase': paintState(p.state); break;
     case 'queue_changed': renderQueue(p.queued_messages || []); break;
     case 'user_message':
-      if (p.queued) break;
+      // steered = 同一轮内的高优先级插话，不开启新轮，不能重置「本轮任务」窗口
+      if (p.queued || p.steered) break;
       hideWelcome();
       resetStepTracking();
       /* 新一轮开始：上一轮的任务不再算「本轮任务」，等本轮 TaskUpdate 事件重新带回。 */
