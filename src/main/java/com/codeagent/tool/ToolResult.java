@@ -52,6 +52,24 @@ public class ToolResult {
         return this;
     }
 
+    /** 公共前后缀行匹配后的增删行数，与总览/回放的统计口径一致（前端 lineChangeStat 同算法）。 */
+    public static int[] lineStat(String before, String after) {
+        String a = before == null ? "" : before;
+        String b = after == null ? "" : after;
+        String[] xs = a.isEmpty() ? new String[0] : a.split("\n", -1);
+        String[] ys = b.isEmpty() ? new String[0] : b.split("\n", -1);
+        int m = Math.min(xs.length, ys.length);
+        int p = 0;
+        while (p < m && xs[p].equals(ys[p])) {
+            p++;
+        }
+        int s = 0;
+        while (s < m - p && xs[xs.length - 1 - s].equals(ys[ys.length - 1 - s])) {
+            s++;
+        }
+        return new int[]{ys.length - p - s, xs.length - p - s};
+    }
+
     /** 图片产物（截图等）：url 由宿主受控端点提供，界面按 url 渲染。 */
     public ToolResult image(String name, String url, String alt) {
         if (this.images == null) {

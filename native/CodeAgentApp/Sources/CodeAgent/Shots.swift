@@ -40,7 +40,11 @@ func runShot() {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             print("[shot] live timeline=\(s.timeline.count) turnSteps=\(s.turnSteps.count) "
                   + "turnTasks=\(s.turnTasks.count) tasks=\(s.tasks.count) startRound=\(String(describing: s.turnStartRound)) "
+                  + "turnFiles=\(s.turnFiles.count) \(s.turnFiles.map(\.path).prefix(6)) "
                   + s.turnTasks.prefix(3).map { "[\($0.status)|\($0.text.prefix(18))]" }.joined())
+            let cards = s.timeline.filter { $0.event == "result" }
+            print("[shot] result cards=\(cards.count) last=\(cards.last.map { "\($0.turnFilesSnap.count) files" } ?? "-") "
+                  + "history=\(s.turnHistory.count)")
         } else {
             ShotData.fill(s)
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -263,6 +267,15 @@ enum ShotData {
                 s.timeline = Array(s.timeline[u...r])
             }
             shot(SessionDetailView(state: s).frame(width: 1180, height: 800), "ca_live_done", 1180, 800)
+        case "live-result-turn":
+            // 指定轮次的结果卡（CA_TURN，默认 229）：「变更文件 · N」必须来自服务端权威清单，
+            // 而不是本地事件累计——重启/续传后同一张卡不能变数
+            s.ui.tab = 0
+            let want = Int(ProcessInfo.processInfo.environment["CA_TURN"] ?? "229") ?? 229
+            s.timeline = s.timeline.filter {
+                $0.event == "result" && $0.payload["turn_rounds"].int == want
+            }
+            shot(SessionDetailView(state: s).frame(width: 1180, height: 1700), "ca_result_turn", 1180, 1700)
         case "live-summary":
             // 实时会话的「本轮概览」浮层：台账是跨轮全量，必须按 turn_start_round 过滤
             s.ui.tab = 0

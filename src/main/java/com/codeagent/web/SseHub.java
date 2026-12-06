@@ -2,6 +2,7 @@ package com.codeagent.web;
 
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.store.SessionStore;
+import com.codeagent.tool.ToolResult;
 import com.codeagent.util.Json;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -383,6 +384,8 @@ public class SseHub {
             return;
         }
         Map<String, Long> lastProgress = new HashMap<>();
+        Map<Long, List<Map<String, Object>>> resultFiles = new HashMap<>();
+        LinkedHashMap<String, Map<String, Object>> turnFiles = new LinkedHashMap<>();
         long tailLines = 0;
         long progressLines = 0;
         try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
@@ -393,6 +396,8 @@ public class SseHub {
                 if (line.isBlank()) {
                     continue;
                 }
+                // 变更累计看全文件：尾段首个 result 可能属于接续前就开始的轮
+                accumulateTurnFiles(line, turnFiles, resultFiles);
                 long seq = lineSeq(line);
                 if (seq < 0 || seq <= afterSeq) {
                     continue;
@@ -432,7 +437,11 @@ public class SseHub {
                         continue;
                     }
                 }
-                emitter.send(frameOf(line));
+                if (line.contains("\"event\":\"result\"")) {
+                    emitter.send(frameOf(line, resultFiles.get(lineSeq(line))));
+                } else {
+                    emitter.send(frameOf(line));
+                }
             }
         }
     }
@@ -458,8 +467,12 @@ public class SseHub {
         store.flush(sessionId);
         // subagent_progress 能占到历史总量的九成（一次回放 21 万里 18.6 万条），
         // 但前端每张子代理卡只认最新状态：补发时只保留每个 task_id 的最后一条。
-        // 两遍流式扫描：第一遍只记每个任务最后一行的行号，第二遍边读边发，不再整份读入内存。
+        // 两遍流式扫描：第一遍只记每个任务最后一行的行号，不再整份读入内存。
+        // 同一遍顺带按轮累计 tool_result.change：旧轨迹的 result 没带变更清单，
+        // 补发时按服务端口径补上，客户端重启/换机都能得到同一个「变更文件 · N」。
         Map<String, Long> lastProgress = new HashMap<>();
+        Map<Long, List<Map<String, Object>>> resultFiles = new HashMap<>();
+        LinkedHashMap<String, Map<String, Object>> turnFiles = new LinkedHashMap<>();
         long totalLines = 0;
         long progressLines = 0;
         try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
@@ -470,6 +483,7 @@ public class SseHub {
                 if (line.isBlank()) {
                     continue;
                 }
+                accumulateTurnFiles(line, turnFiles, resultFiles);
                 totalLines++;
                 if (line.contains("\"subagent_progress\"")) {
                     progressLines++;
@@ -502,9 +516,46 @@ public class SseHub {
                         continue;
                     }
                 }
-                emitter.send(frameOf(line));
+                if (line.contains("\"event\":\"result\"")) {
+                    emitter.send(frameOf(line, resultFiles.get(lineSeq(line))));
+                } else {
+                    emitter.send(frameOf(line));
+                }
             }
         }
+    }
+
+    /** 旧轨迹的 result 不带变更清单：按本轮 tool_result.change 累计，补发时附到 result 帧上。 */
+    private static void accumulateTurnFiles(String line, LinkedHashMap<String, Map<String, Object>> cur,
+                                            Map<Long, List<Map<String, Object>>> byResult) {
+        if (line.contains("\"event\":\"result\"")) {
+            long seq = lineSeq(line);
+            if (seq >= 0 && !line.contains("\"changed_files\"") && !cur.isEmpty()) {
+                byResult.put(seq, new ArrayList<>(cur.values()));
+            }
+            cur.clear();
+            return;
+        }
+        if (!line.contains("\"event\":\"tool_result\"") || !line.contains("\"change\":{")) {
+            return;
+        }
+        Map<String, Object> rec = Json.readMap(line);
+        if (!(rec.get("change") instanceof Map<?, ?> ch)) {
+            return;
+        }
+        Object p = ch.get("path");
+        if (!(p instanceof String path) || path.isBlank()) {
+            return;
+        }
+        int[] stat = ToolResult.lineStat(
+                ch.get("before") instanceof String b ? b : "",
+                ch.get("after") instanceof String a ? a : "");
+        Map<String, Object> f = new LinkedHashMap<>();
+        f.put("path", path);
+        f.put("kind", ch.get("kind") instanceof String k ? k : "modified");
+        f.put("add", stat[0]);
+        f.put("del", stat[1]);
+        cur.put(path, f);
     }
 
     /**
@@ -539,6 +590,20 @@ public class SseHub {
         String event = String.valueOf(rec.get("event"));
         rec.remove("seq");
         rec.put("replayed", true);
+        return SseEmitter.event().id("f" + seq).name(event).data(Json.write(rec));
+    }
+
+    /** 补发旧 result 帧时把按轮重算的变更清单插进去（已有 changed_files 的新帧不走到这里）。 */
+    private static SseEmitter.SseEventBuilder frameOf(String line, List<Map<String, Object>> changedFiles) {
+        if (changedFiles == null || changedFiles.isEmpty()) {
+            return frameOf(line);
+        }
+        Map<String, Object> rec = Json.readMap(line);
+        long seq = rec.get("seq") instanceof Number n ? n.longValue() : 0;
+        String event = String.valueOf(rec.get("event"));
+        rec.remove("seq");
+        rec.put("replayed", true);
+        rec.put("changed_files", changedFiles);
         return SseEmitter.event().id("f" + seq).name(event).data(Json.write(rec));
     }
 

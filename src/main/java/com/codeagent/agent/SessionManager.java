@@ -563,8 +563,12 @@ public class SessionManager {
         s.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : 0;
         s.activeMs = r.activeMs();
         s.rounds.set(r.rounds());
-        /* 恢复的历史会话没有「本轮」：历史台账不当作本轮任务展示。 */
-        s.turnStartRound = r.rounds();
+        // 后端重启丢了内存态：从轨迹尾部还原最后一轮（含未收口的在跑轮）的起点、轮数与变更文件，
+        // 「本轮概览」和结果卡按落盘实况展示，而不是一律当成「没有本轮」
+        SessionStore.LastTurn lt = store.lastTurn(id, r.rounds());
+        s.lastTurnRounds = lt.turnRounds();
+        s.turnStartRound = lt.turnStartRound();
+        s.turnFiles = lt.files();
         s.loadedSkills.addAll(r.loadedSkills());
         s.title = store.readTitle(id);
         s.state = SessionState.IDLE;

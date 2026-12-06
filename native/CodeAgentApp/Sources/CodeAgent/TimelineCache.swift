@@ -3,8 +3,9 @@ import Foundation
 /// 时间线本地快照：启动先画缓存（Qoder 同思路），SSE 到达后增量补齐。
 /// 只缓存渲染需要的数据 + 续传用的最后一个数字事件 id；老后端/缓冲不覆盖时
 /// 服务端会回落整段回放，客户端收到 replay_notice 即丢弃缓存重建。
+/// 本轮任务/步骤/变更/轮次历史也一并落盘：重启后概览与结果卡不能靠事件重放重建。
 enum TimelineCache {
-    static let version = 1
+    static let version = 2
 
     struct Snapshot {
         var items: [TimelineItem]
@@ -14,6 +15,10 @@ enum TimelineCache {
         var turnStartRound: Int?
         var compactAggIndex: Int?
         var savedAt: Date
+        var turnFiles: [TurnFile] = []
+        var turnSteps: [TurnStep] = []
+        var turnTasks: [TurnStep] = []
+        var turnHistory: [TurnChangeSet] = []
     }
 
     private static var dir: URL {
@@ -60,7 +65,24 @@ enum TimelineCache {
             cumRounds: int(obj["cum_rounds"]),
             turnStartRound: int(obj["turn_start_round"]),
             compactAggIndex: int(obj["compact_agg"]),
-            savedAt: Date(timeIntervalSince1970: (double(obj["saved_at"]) ?? 0) / 1000))
+            savedAt: Date(timeIntervalSince1970: (double(obj["saved_at"]) ?? 0) / 1000),
+            turnFiles: (obj["turn_files"] as? [[String: Any]] ?? []).map { t in
+                TurnFile(path: string(t["path"]) ?? "", add: int(t["add"]) ?? 0, del: int(t["del"]) ?? 0,
+                         before: string(t["before"]), after: string(t["after"]),
+                         kind: string(t["kind"]) ?? "")
+            },
+            turnSteps: (obj["turn_steps"] as? [[String: Any]] ?? []).map(step),
+            turnTasks: (obj["turn_tasks"] as? [[String: Any]] ?? []).map(step),
+            turnHistory: (obj["turn_history"] as? [[String: Any]] ?? []).map { t in
+                TurnChangeSet(time: string(t["time"]) ?? "",
+                              rounds: int(t["rounds"]) ?? 0,
+                              endRound: int(t["end_round"]) ?? 0,
+                              files: (t["files"] as? [[String: Any]] ?? []).map { f in
+                                  TurnFile(path: string(f["path"]) ?? "", add: int(f["add"]) ?? 0,
+                                           del: int(f["del"]) ?? 0, before: string(f["before"]),
+                                           after: string(f["after"]), kind: string(f["kind"]) ?? "")
+                              })
+            })
     }
 
     static func saveAsync(_ snap: Snapshot, sessionID: String) {
@@ -91,8 +113,26 @@ enum TimelineCache {
         if let r = snap.cumRounds { obj["cum_rounds"] = r }
         if let r = snap.turnStartRound { obj["turn_start_round"] = r }
         if let ci = snap.compactAggIndex { obj["compact_agg"] = ci }
+        if !snap.turnFiles.isEmpty { obj["turn_files"] = snap.turnFiles.map(turnFileDict) }
+        if !snap.turnSteps.isEmpty { obj["turn_steps"] = snap.turnSteps.map(stepDict) }
+        if !snap.turnTasks.isEmpty { obj["turn_tasks"] = snap.turnTasks.map(stepDict) }
+        if !snap.turnHistory.isEmpty {
+            obj["turn_history"] = snap.turnHistory.map { s in
+                ["time": s.time, "rounds": s.rounds, "end_round": s.endRound,
+                 "files": s.files.map(turnFileDict)] as [String: Any]
+            }
+        }
         guard JSONSerialization.isValidJSONObject(obj) else { return nil }
         return try? JSONSerialization.data(withJSONObject: obj)
+    }
+
+    private static func stepDict(_ s: TurnStep) -> [String: Any] {
+        ["status": s.status, "text": s.text, "updated": s.updatedRound, "created": s.createdRound]
+    }
+
+    private static func step(_ d: [String: Any]) -> TurnStep {
+        TurnStep(status: string(d["status"]) ?? "", text: string(d["text"]) ?? "",
+                 updatedRound: int(d["updated"]) ?? 0, createdRound: int(d["created"]) ?? 0)
     }
 
     private static func dict(_ it: TimelineItem) -> [String: Any] {
@@ -135,6 +175,7 @@ enum TimelineCache {
         var d: [String: Any] = ["path": f.path, "add": f.add, "del": f.del]
         if let b = f.before { d["before"] = b }
         if let a = f.after { d["after"] = a }
+        if !f.kind.isEmpty { d["kind"] = f.kind }
         return d
     }
 
@@ -158,7 +199,8 @@ enum TimelineCache {
             subID: string(d["sub_id"]),
             turnFilesSnap: (d["turn_files"] as? [[String: Any]] ?? []).map { t in
                 TurnFile(path: string(t["path"]) ?? "", add: int(t["add"]) ?? 0, del: int(t["del"]) ?? 0,
-                         before: string(t["before"]), after: string(t["after"]))
+                         before: string(t["before"]), after: string(t["after"]),
+                         kind: string(t["kind"]) ?? "")
             },
             toolName: string(d["tool"]),
             toolUseID: string(d["tool_use_id"]),

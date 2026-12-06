@@ -256,6 +256,81 @@ public class SessionStore {
         return baseOf(sessionId).resolve(sessionId + ".jsonl");
     }
 
+    public record LastTurn(int turnStartRound, int turnRounds, List<Map<String, Object>> files) {
+    }
+
+    /**
+     * 轨迹尾部的「最后一轮」：起始轮次、轮数与按轮累计的变更文件（path/kind/add/del）。
+     * 后端重启后内存态的轮次/变更清单已丢，重载会话靠它把汇总与「本轮概览」还原到落盘实况：
+     * 有未收口的新轮（最后一条 user_message 之后没有 result）返回该轮，否则返回最后完成的轮。
+     */
+    public LastTurn lastTurn(String sessionId, int totalRounds) {
+        checkId(sessionId);
+        Path f = baseOf(sessionId).resolve(sessionId + ".jsonl");
+        if (!Files.exists(f)) {
+            return new LastTurn(totalRounds, 0, List.of());
+        }
+        boolean running = false;
+        int resultRounds = 0;
+        int resultTurnRounds = 0;
+        int budgetStart = -1;
+        int budgetTurnRounds = 0;
+        LinkedHashMap<String, Map<String, Object>> cur = new LinkedHashMap<>();
+        LinkedHashMap<String, Map<String, Object>> last = new LinkedHashMap<>();
+        try (java.io.BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                if (line.contains("\"event\":\"result\"")) {
+                    Map<String, Object> rec = Json.readMap(line);
+                    resultRounds = rec.get("rounds") instanceof Number n ? n.intValue() : resultRounds;
+                    resultTurnRounds = rec.get("turn_rounds") instanceof Number n ? n.intValue() : resultTurnRounds;
+                    running = false;
+                    last = new LinkedHashMap<>(cur);
+                    cur.clear();
+                } else if (line.contains("\"event\":\"user_message\"")) {
+                    Map<String, Object> rec = Json.readMap(line);
+                    if (!Boolean.TRUE.equals(rec.get("queued")) && !Boolean.TRUE.equals(rec.get("steered"))) {
+                        running = true;
+                    }
+                } else if (line.contains("\"event\":\"budget\"")) {
+                    Map<String, Object> rec = Json.readMap(line);
+                    if (rec.get("turn_start_round") instanceof Number n) {
+                        budgetStart = n.intValue();
+                    }
+                    if (rec.get("turn_rounds") instanceof Number n) {
+                        budgetTurnRounds = n.intValue();
+                    }
+                } else if (line.contains("\"event\":\"tool_result\"") && line.contains("\"change\":{")) {
+                    Map<String, Object> rec = Json.readMap(line);
+                    if (!(rec.get("change") instanceof Map<?, ?> ch)
+                            || !(ch.get("path") instanceof String path) || path.isBlank()) {
+                        continue;
+                    }
+                    int[] stat = com.codeagent.tool.ToolResult.lineStat(
+                            ch.get("before") instanceof String b ? b : "",
+                            ch.get("after") instanceof String a ? a : "");
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("path", path);
+                    item.put("kind", ch.get("kind") instanceof String k ? k : "modified");
+                    item.put("add", stat[0]);
+                    item.put("del", stat[1]);
+                    cur.put(path, item);
+                }
+            }
+        } catch (Exception e) {
+            // 轨迹读一半也不能让重载失败：按已完成轮返回
+        }
+        if (running) {
+            int start = budgetStart >= 0 ? budgetStart : Math.max(0, totalRounds - budgetTurnRounds);
+            return new LastTurn(start, budgetTurnRounds, List.copyOf(cur.values()));
+        }
+        int end = resultRounds > 0 ? resultRounds : totalRounds;
+        return new LastTurn(Math.max(0, end - resultTurnRounds), resultTurnRounds, List.copyOf(last.values()));
+    }
+
     public Path titleFile(String sessionId) {
         // 防目录遍历:标题侧车只接受内部生成的字母数字_- id(saveTitle/readTitle 对非法 id 静默不落盘)
         checkId(sessionId);

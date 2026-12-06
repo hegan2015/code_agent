@@ -49,6 +49,13 @@ struct TurnFile: Identifiable, Equatable {
     var del: Int
     var before: String?
     var after: String?
+    /// 后端 change.kind（created/modified）：没有 before 快照时也能区分新增与修改
+    var kind: String = ""
+
+    var created: Bool {
+        if !kind.isEmpty { return kind == "created" }
+        return (before ?? "").isEmpty
+    }
 }
 
 /// 一轮结束时的变更快照：改动面板按轮次切换 diff 范围（对应 B/S 端 turnChanges）
@@ -145,7 +152,7 @@ extension SessionInfo {
             currency: j["cost_currency"].text.isEmpty
                 ? (j["cost"]["display_currency"].text.isEmpty ? "CNY" : j["cost"]["display_currency"].text)
                 : j["cost_currency"].text,
-            pending: j["pending_approvals"].array.count,
+            pending: pendingCount(j["pending_approvals"]),
             queued: j["queued"].intOr(),
             isolated: j["isolated"].boolOr(),
             pinned: j["meta"]["pinned"].boolOr(),
@@ -154,6 +161,12 @@ extension SessionInfo {
             createdAt: Int64(j["created_at"].doubleOr(0)),
             updatedAt: Int64(j["updated_at"].doubleOr(j["created_at"].doubleOr(0)))
         )
+    }
+
+    /// /api/sessions 给的是数字（条数），SSE hello/快照给的是 request_id 数组，两种都要认。
+    private static func pendingCount(_ v: J) -> Int {
+        let ids = v.array
+        return ids.isEmpty ? v.intOr() : ids.count
     }
 }
 
@@ -398,7 +411,8 @@ final class AppState {
         TimelineCache.Snapshot(items: timeline, lastEventID: stream?.cacheResumeID,
                                budget: liveBudget, cumRounds: liveCumRounds,
                                turnStartRound: turnStartRound, compactAggIndex: compactAggIndex,
-                               savedAt: Date())
+                               savedAt: Date(), turnFiles: turnFiles, turnSteps: turnSteps,
+                               turnTasks: turnTasks, turnHistory: turnHistory)
     }
 
     /// 时间线变化后延迟落盘：回放/流式期间不反复写大文件，静止 1.5s 再写一次
@@ -586,6 +600,11 @@ final class AppState {
                     if let b = snap.budget { self.liveBudget = b }
                     self.liveCumRounds = snap.cumRounds
                     if let tr = snap.turnStartRound { self.turnStartRound = tr }
+                    // 本轮概览/结果卡不靠事件重放重建：任务、步骤、变更、轮次历史一并还原
+                    self.turnFiles = snap.turnFiles
+                    self.turnSteps = snap.turnSteps
+                    self.turnTasks = snap.turnTasks
+                    self.turnHistory = snap.turnHistory
                     let ms = Int((ProcessInfo.processInfo.systemUptime - cacheT0) * 1000)
                     Trace.log("cache_hit \(id) items=\(snap.items.count) last=\(snap.lastEventID ?? "-") load=\(ms)ms")
                     if Self.debugEvents {
@@ -768,13 +787,18 @@ final class AppState {
             snapshot = s
             // B/S syncSnapshot：台账快照是跨轮全量，按 turn_start_round 过滤后再给本轮概览
             if let tr = s["turn_start_round"].int { turnStartRound = tr }
+            // 本轮变更文件由后端按轨迹固化：重启/续传后概览与结果卡仍是同一份
+            let tf = Self.fileList(s["turn_files"])
+            if !tf.isEmpty { turnFiles = tf }
             let rows = s["tasks"].array
             if !rows.isEmpty {
                 tasks = rows.map { TurnStep(status: $0["status"].text, text: $0["content"].text,
                                             updatedRound: $0["updated_round"].intOr(0),
                                             createdRound: $0["created_round"].intOr(0)) }
                     .filter { !$0.text.isEmpty }
-                turnTasks = scopedTasks
+                // 快照给不出本轮条目时不覆盖本地恢复值：后端重启后一轮也可能确实没有台账更新
+                let scoped = scopedTasks
+                if !scoped.isEmpty { turnTasks = scoped }
             }
         } catch { if !quiet { failure = error.localizedDescription } }
     }
@@ -925,6 +949,13 @@ final class AppState {
             }
             // 轮末把本轮变更固化成历史范围，供改动面板切换（对应 B/S turnChanges）
             // result 事件的 rounds=会话绝对轮次、turn_rounds=本轮轮数，回放与直播同源
+            // changed_files 是服务端按轮固化的权威清单：客户端重启/续传后也能还原同一份
+            if let auth = Self.turnFiles(from: p) {
+                turnFiles = auth
+                if let idx = timeline.lastIndex(where: { $0.event == "result" }) {
+                    timeline[idx].turnFilesSnap = auth
+                }
+            }
             if !turnFiles.isEmpty {
                 let df = DateFormatter()
                 df.dateFormat = "HH:mm"
@@ -978,14 +1009,17 @@ final class AppState {
             if ch.exists, !ch["path"].text.isEmpty {
                 let path = ch["path"].text
                 let (add, del) = TimelineItem.lineChangeStat(ch["before"].string ?? "", ch["after"].string ?? "")
+                let kind = ch["kind"].text
                 if let i = turnFiles.firstIndex(where: { $0.path == path }) {
                     turnFiles[i].add = add
                     turnFiles[i].del = del
                     turnFiles[i].before = ch["before"].string
                     turnFiles[i].after = ch["after"].string
+                    if !kind.isEmpty { turnFiles[i].kind = kind }
                 } else {
                     turnFiles.append(TurnFile(path: path, add: add, del: del,
-                                              before: ch["before"].string, after: ch["after"].string))
+                                              before: ch["before"].string, after: ch["after"].string,
+                                              kind: kind))
                 }
             }
         case "user_message":
@@ -1005,6 +1039,22 @@ final class AppState {
     private static func steps(from rows: [J]) -> [TurnStep] {
         rows.map { TurnStep(status: $0["status"].text,
                             text: $0["content"].text.isEmpty ? $0["title"].text : $0["content"].text) }
+    }
+
+    /// result / 快照里的文件清单（path/kind/add/del）：行数由后端统一口径给出
+    private static func turnFiles(from p: J) -> [TurnFile]? {
+        guard p["changed_files"].exists else { return nil }
+        return fileList(p["changed_files"])
+    }
+
+    private static func fileList(_ j: J) -> [TurnFile] {
+        j.array.compactMap { f in
+            let path = f["path"].text
+            guard !path.isEmpty else { return nil }
+            let kind = f["kind"].text
+            return TurnFile(path: path, add: f["add"].intOr(0), del: f["del"].intOr(0),
+                            before: kind == "created" ? "" : nil, after: nil, kind: kind)
+        }
     }
 
     private func appendTimeline(_ name: String, _ p: J) {
@@ -1393,6 +1443,12 @@ final class AppState {
                 ui.changePath = f.path
                 ui.changeBefore = f.before ?? ""
                 ui.changeAfter = f.after ?? ""
+                // 权威清单只带 path/kind/加减行：内容回落到本轮最近一次 change 事件快照
+                if (ui.changeBefore ?? "").isEmpty && (ui.changeAfter ?? "").isEmpty,
+                   let it = timeline.last(where: { $0.changePath == f.path }) {
+                    ui.changeBefore = it.before ?? ""
+                    ui.changeAfter = it.after ?? ""
+                }
                 // 不在 vs HEAD 列表（非 git 工作区/已提交）：落到事件快照范围并补全整份源码
                 if let agg = allHistoryFiles.first(where: { $0.file.path == f.path }) {
                     ui.chgScope = -2

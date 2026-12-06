@@ -107,6 +107,7 @@ public class AgentLoop {
         }
         m.put("rounds", s.rounds.get());
         m.put("turn_start_round", s.turnStartRound);
+        m.put("turn_files", s.turnFiles);
         m.put("last_turn_rounds", s.lastTurnRounds);
         m.put("last_max_rounds", s.lastMaxRounds);
         m.put("last_stop_reason", s.lastStopReason);
@@ -150,6 +151,8 @@ public class AgentLoop {
         int turnRounds = 0;
         List<Map<String, Object>> turnDone = new ArrayList<>();
         List<Map<String, Object>> turnFailed = new ArrayList<>();
+        // 本轮变更文件以服务端口径固化：客户端重启/续传/回放都拿同一份，不靠事件积累重建
+        LinkedHashMap<String, Map<String, Object>> turnFiles = new LinkedHashMap<>();
         int maxRounds = s.extra.get("max_rounds") instanceof Number n ? n.intValue() : props.getMaxRounds();
         int roundWarnAt = maxRounds >= 3 ? maxRounds * 7 / 10 : -1;
         boolean roundWarned = false;
@@ -171,6 +174,7 @@ public class AgentLoop {
             s.consecutiveFailures = 0;
             s.extra.remove("auto_excluded");
             s.turnStartRound = s.rounds.get();
+            s.turnFiles = List.of();
             s.enterRunning();
             bus.emit(s.id, "phase", Map.of("state", SessionState.RUNNING.name()));
 
@@ -315,6 +319,10 @@ public class AgentLoop {
                     bus.emit(s.id, "tool_call", tc);
                 }
                 List<ToolResult> results = executeRound(s, ctx, assistant.toolCalls, turnRounds, out);
+                for (ToolResult r : results) {
+                    recordTurnFile(r, turnFiles);
+                }
+                s.turnFiles = List.copyOf(turnFiles.values());
                 for (int i = 0; i < assistant.toolCalls.size(); i++) {
                     ToolCall call = assistant.toolCalls.get(i);
                     ToolResult r = results.get(i);
@@ -381,6 +389,7 @@ public class AgentLoop {
             }
             rp.put("active_ms", s.activeMillis());
             rp.put("final_text", finalText);
+            rp.put("changed_files", new ArrayList<>(turnFiles.values()));
             if (reason.status() == ResultStatus.partial) {
                 rp.put("completed", turnDone);
                 Map<String, Object> remaining = new LinkedHashMap<>();
@@ -404,6 +413,28 @@ public class AgentLoop {
             }
         }
         return new Turn(reason, finalText, turnRounds);
+    }
+
+    /** 把本轮工具产生的文件变更并入清单（同路径后写覆盖，保留首次出现顺序）。 */
+    private static void recordTurnFile(ToolResult r, LinkedHashMap<String, Map<String, Object>> files) {
+        if (r == null || r.change == null) {
+            return;
+        }
+        Object p = r.change.get("path");
+        if (!(p instanceof String path) || path.isBlank()) {
+            return;
+        }
+        Object before = r.change.get("before");
+        Object after = r.change.get("after");
+        int[] stat = ToolResult.lineStat(
+                before instanceof String b ? b : "",
+                after instanceof String a ? a : "");
+        Map<String, Object> f = new LinkedHashMap<>();
+        f.put("path", path);
+        f.put("kind", r.change.get("kind") instanceof String k ? k : "modified");
+        f.put("add", stat[0]);
+        f.put("del", stat[1]);
+        files.put(path, f);
     }
 
     /** 只读且路径无交集的调用并行；任何写工具串行。结果按原序回填。 */

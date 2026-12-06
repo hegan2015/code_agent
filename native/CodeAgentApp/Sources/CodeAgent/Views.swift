@@ -1974,7 +1974,7 @@ struct TurnSummaryPopover: View {
     }
 
     private func fileRow(_ f: TurnFile) -> some View {
-        let created = (f.before ?? "").isEmpty
+        let created = f.created
         return HStack(spacing: 10) {
             Text(created ? "新增" : "修改")
                 .font(DS.mono(10, .medium))
@@ -2943,7 +2943,7 @@ struct TimelineRow: View {
                 .font(.system(size: 10, weight: .semibold)).foregroundStyle(DS.dim)
             ForEach(files) { f in
                 HStack(spacing: 8) {
-                    let created = f.before.map { $0.isEmpty } ?? true
+                    let created = f.created
                     Text(created ? "新增" : "修改")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(created ? DS.ok : DS.accent2)

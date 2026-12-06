@@ -66,6 +66,8 @@ public class AgentSession {
     public volatile int lastTurnRounds = 0;
     public volatile int lastMaxRounds = 0;
     public volatile String lastStopReason = "completed";
+    /** 本轮已改动的文件（path/kind/add/del）：快照与结果事件共用，客户端重启后仍能还原汇总。 */
+    public volatile List<Map<String, Object>> turnFiles = List.of();
     public volatile int consecutiveFailures = 0;
     public volatile boolean toolsWithdrawn = false;
 
