@@ -1,7 +1,7 @@
 import Foundation
 import LocalAuthentication
 
-/// Touch ID 门控：AUTO 模式切换、检查点回退这类「一次点错就出事」的操作前先验身份；审批不门控。
+/// Touch ID 门控：检查点回退这类「一次点错就出事」的操作前先验身份；切模式与审批不门控。
 /// 没有 Touch ID 的机器（外接键盘的 Mac mini）退化为口令策略，再不行就交给调用方决定。
 enum BiometricGate {
     static var biometricsAvailable: Bool {

@@ -1554,15 +1554,9 @@ final class AppState {
         catch { failure = error.localizedDescription }
     }
 
-    /// 切模式到 AUTO 前必须验身份：AUTO 只受 deny 与高危识别约束。
+    /// 切模式不验指纹：AUTO 只受 deny 与高危识别约束。
     func switchMode(_ mode: String) async {
         guard let id = selectedID else { return }
-        if mode == "AUTO" && touchIDEnabled && BiometricGate.biometricsAvailable {
-            guard await BiometricGate.request(reason: "切到 AUTO 模式（命令免逐条审批）") else {
-                failure = "Touch ID 未通过，保持原模式"
-                return
-            }
-        }
         do {
             _ = try await backend.updateSettings(id, body: ["mode": mode])
             await loadSnapshot(id)

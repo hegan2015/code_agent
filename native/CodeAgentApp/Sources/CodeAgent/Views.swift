@@ -4014,7 +4014,7 @@ struct NewSessionSheet: View {
             }
             .toggleStyle(.switch)
             if state.ui.newMode == "AUTO" {
-                Label("AUTO 只受 deny 规则与高危识别约束；切换前需要 Touch ID。",
+                Label("AUTO 只受 deny 规则与高危识别约束。",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 11)).foregroundStyle(DS.warn)
                     .padding(DS.gapS)
@@ -4153,8 +4153,8 @@ struct SettingsSheet: View {
     private var securityTab: some View {
         Form {
             Section("Touch ID 门控") {
-                Toggle("切 AUTO 与检查点回退前验指纹", isOn: state.binding(\.touchIDEnabled))
-                Text("生效场景：切 AUTO 模式、检查点回退；审批不再验指纹。")
+                Toggle("检查点回退前验指纹", isOn: state.binding(\.touchIDEnabled))
+                Text("生效场景：检查点回退；切模式与审批不验指纹。")
                     .font(.system(size: 11)).foregroundStyle(DS.sub)
                 LabeledContent("本机生物识别") {
                     Text(BiometricGate.biometricsAvailable ? "可用" : "不可用（退化为口令）")
