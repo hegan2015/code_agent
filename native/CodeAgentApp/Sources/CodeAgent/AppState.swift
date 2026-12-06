@@ -245,11 +245,8 @@ struct UIState {
     // 斜杠命令补全：选中项与 Esc 关闭标记（输入变化时复位）
     var sugIdx = 0
     var sugDismissed = false
-    // 事件流贴底跟随：上翻解除，发送/切换会话重新吸底
+    // 事件流贴底跟随：上翻解除，发送/切换会话重新吸底（由 NSScrollView 真实滚动驱动）
     var tlFollow = true
-    var tlViewH: CGFloat = 0
-    // 上次贴底检测时的事件数：区分「内容增长」与「用户滚动」，回放洪峰期间不误摘跟随
-    var tlSeenCount = 0
     // 手动重绘代次：递增即整段重建时间线（空白时兜底恢复）
     var repaintEpoch = 0
     var monitorTasks: [J] = []

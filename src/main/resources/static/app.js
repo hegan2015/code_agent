@@ -42,7 +42,9 @@ function finishReplay() {
   replaying = false;
   closeCompletedSteps(true);
   if (summaryDirty) { summaryDirty = false; updateTurnSummary(); }
-  stream.scrollTop = stream.scrollHeight;
+  /* 回放收尾只给「仍在贴底」的用户补一次贴底；回放/续传期间用户已上翻回看时保持原位，
+     不能被这次强制滚动拽回底部（断线重连补发尾段时尤其明显）。 */
+  if (followBottom) stream.scrollTop = stream.scrollHeight;
 }
 
 const S = {

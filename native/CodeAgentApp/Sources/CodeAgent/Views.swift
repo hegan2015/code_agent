@@ -1449,14 +1449,75 @@ struct SidebarToggleBtn: View {
 
 // MARK: - 时间线
 
-/// 事件流贴底检测：底部标记在视口坐标系的 y 与视口高度
-private struct TLBottomKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = min(value, nextValue()) }
-}
-private struct TLHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+/// 时间线用户滚动探针：内容撑高/布局重排同样会移动底部锚点，单看几何变化分不清
+/// 「用户上翻」与「流式增长」。直接挂到外层 NSScrollView，只有真实滚动（触控板/滚轮/
+/// 滚动条/键盘翻页）才会改 contentView 的 bounds——用它判定贴底，内容增长不会把
+/// 正在回看的用户拽回底部。
+private struct TimelineScrollProbe: NSViewRepresentable {
+    let onScroll: (_ atBottom: Bool) -> Void
+
+    final class ProbeView: NSView {
+        var onScroll: ((Bool) -> Void)?
+        private weak var scrollView: NSScrollView?
+        private var tokens: [NSObjectProtocol] = []
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            bind()
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            bind()
+        }
+
+        deinit { unbind() }
+
+        private func bind() {
+            unbind()
+            guard window != nil, let sv = enclosingScrollView else { return }
+            scrollView = sv
+            sv.contentView.postsBoundsChangedNotifications = true
+            let center = NotificationCenter.default
+            tokens.append(center.addObserver(forName: NSView.boundsDidChangeNotification,
+                                             object: sv.contentView, queue: .main) { [weak self] _ in
+                self?.report()
+            })
+            for name in [NSScrollView.willStartLiveScrollNotification,
+                         NSScrollView.didLiveScrollNotification,
+                         NSScrollView.didEndLiveScrollNotification] {
+                tokens.append(center.addObserver(forName: name, object: sv, queue: .main) { [weak self] _ in
+                    self?.report()
+                })
+            }
+        }
+
+        private func unbind() {
+            let center = NotificationCenter.default
+            tokens.forEach { center.removeObserver($0) }
+            tokens.removeAll()
+            scrollView = nil
+        }
+
+        private func report() {
+            guard let sv = scrollView, let doc = sv.documentView else { return }
+            let vis = sv.contentView.documentVisibleRect
+            let gap = doc.isFlipped
+                ? doc.bounds.height - vis.maxY
+                : vis.minY - doc.bounds.minY
+            onScroll?(gap <= 40)
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let v = ProbeView()
+        v.onScroll = onScroll
+        return v
+    }
+
+    func updateNSView(_ v: ProbeView, context: Context) {
+        v.onScroll = onScroll
+    }
 }
 
 struct TimelinePane: View {
@@ -1533,30 +1594,17 @@ struct TimelinePane: View {
                         // 过滤切换/结构缩行时换身份强制重建：LazyVStack 会复用旧的惰性布局
                         // 缓存，行集合被整体替换后容易停在未实例化状态（整片空白）
                         .id("tl-\(state.ui.onlyImportant ? "imp" : "all")-\(state.ui.repaintEpoch)")
-                        GeometryReader { g in
-                            Color.clear.preference(key: TLBottomKey.self,
-                                                   value: g.frame(in: .named("tl")).minY)
-                        }
-                        .frame(height: 1)
-                        .id(Self.bottomAnchorID)
+                        Color.clear.frame(height: 1).id(Self.bottomAnchorID)
                     }
                     .padding(.horizontal, DS.gapM).padding(.vertical, DS.gapS)
-                }
-                .coordinateSpace(name: "tl")
-                .background(GeometryReader { g in
-                    Color.clear.preference(key: TLHeightKey.self, value: g.size.height)
-                })
-                .onPreferenceChange(TLBottomKey.self) { y in
-                    // 回放洪峰里内容增长会把底部标记推出视口——那不是用户上翻，不能摘跟随；
-                    // 只有事件数没变而 y 离开底部，才判定为用户滚动
-                    let grew = state.timeline.count != state.ui.tlSeenCount
-                    state.ui.tlSeenCount = state.timeline.count
-                    let at = y <= state.ui.tlViewH + 40
-                    if at { state.ui.tlFollow = true }
-                    else if !grew { state.ui.tlFollow = false }
-                }
-                .onPreferenceChange(TLHeightKey.self) { h in
-                    if abs(state.ui.tlViewH - h) > 0.5 { state.ui.tlViewH = h }
+                    .background(TimelineScrollProbe { at in
+                        // 只有用户滚动会走到这里：上翻摘跟随、回底恢复；异步落状态避免改在视图更新中
+                        DispatchQueue.main.async {
+                            guard state.ui.tlFollow != at else { return }
+                            state.ui.tlFollow = at
+                            Trace.log("tl_follow \(at ? 1 : 0)")
+                        }
+                    })
                 }
                 .background(DS.bg)
                 .onChange(of: state.selectedID) { _, _ in
@@ -1598,10 +1646,10 @@ struct TimelinePane: View {
                 }
                 .onChange(of: groups.count) { old, new in
                     Trace.log("groups \(old)->\(new) follow=\(state.ui.tlFollow) events=\(state.timeline.count)")
-                    guard new < old, !groups.isEmpty else { return }
-                    // 上下文压缩/历史裁剪会把一批行合并或删除：行集合整体缩小时
-                    // 惰性布局容易停在未实例化空白带，跟随态直接重建并贴底
-                    if state.ui.tlFollow { state.ui.repaintEpoch &+= 1 }
+                    // 上下文压缩/历史裁剪会把一批行合并或删除：只有跟随态才重建并贴底，
+                    // 上翻回看的用户不能被拽回底部
+                    guard new < old, !groups.isEmpty, state.ui.tlFollow else { return }
+                    state.ui.repaintEpoch &+= 1
                     DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { _ in
