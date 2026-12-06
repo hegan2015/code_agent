@@ -575,12 +575,14 @@ function renderTurnSummaryFiles(files) {
     list.appendChild(row);
   });
 }
-/* 任务台账跨轮持久化；「本轮概览」只展示本轮创建或更新过的任务。完整台账看 /tasks。 */
+/* 任务台账跨轮持久化；「本轮概览」只展示本轮新建或本轮有实质推进（非 pending）的任务。
+   「顺手改备注把历史条目降回 pending」不算本轮，历史沿用项不出现。完整台账看 /tasks。 */
 function turnScopedTasks() {
   const all = Array.isArray(S.tasks) ? S.tasks : [];
   // 本轮起点未知时不能把整本台账当本轮：那是历史任务，等 budget/tasks/快照给出起点后再展示
   if (S.turnStartRound == null) return [];
-  return all.filter((t) => t && Number(t.updated_round || 0) > S.turnStartRound);
+  return all.filter((t) => t && (Number(t.created_round || 0) > S.turnStartRound
+    || (Number(t.updated_round || 0) > S.turnStartRound && t.status !== 'pending')));
 }
 function updateTurnSummary() {
   if (replaying) { summaryDirty = true; return; }

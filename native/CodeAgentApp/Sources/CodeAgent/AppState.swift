@@ -38,6 +38,8 @@ struct TurnStep: Identifiable, Equatable {
     var text: String
     /// 台账条目最后被更新的轮次：「本轮概览」按 turn_start_round 用它过滤跨轮台账
     var updatedRound: Int = 0
+    /// 台账条目创建轮次：历史 pending 条目被「顺手改备注」不算本轮，只有本轮新建才认
+    var createdRound: Int = 0
 }
 
 struct TurnFile: Identifiable, Equatable {
@@ -766,7 +768,8 @@ final class AppState {
             let rows = s["tasks"].array
             if !rows.isEmpty {
                 tasks = rows.map { TurnStep(status: $0["status"].text, text: $0["content"].text,
-                                            updatedRound: $0["updated_round"].intOr(0)) }
+                                            updatedRound: $0["updated_round"].intOr(0),
+                                            createdRound: $0["created_round"].intOr(0)) }
                     .filter { !$0.text.isEmpty }
                 turnTasks = scopedTasks
             }
@@ -799,11 +802,12 @@ final class AppState {
         }
     }
 
-    /// B/S turnScopedTasks：本轮概览只展示本轮创建或更新过的任务。
+    /// B/S turnScopedTasks：本轮概览只展示本轮新建，或本轮有实质推进（非 pending）的任务。
+    /// 「顺手改备注把历史条目降回 pending」不算本轮，历史沿用项不出现。
     /// 本轮起点未知时返回空——整本台账是历史，不能冒充本轮（起点由 budget/tasks/快照给出）
     var scopedTasks: [TurnStep] {
         guard let start = turnStartRound else { return [] }
-        return tasks.filter { $0.updatedRound > start }
+        return tasks.filter { $0.createdRound > start || ($0.updatedRound > start && $0.status != "pending") }
     }
 
     // MARK: 斜杠命令补全（B/S triggerSuggest 同构）
@@ -961,7 +965,8 @@ final class AppState {
             }
             if let tr = p["turn_start_round"].int { turnStartRound = tr }
             tasks = all.map { TurnStep(status: $0["status"].text, text: $0["content"].text,
-                                       updatedRound: $0["updated_round"].intOr(0)) }
+                                       updatedRound: $0["updated_round"].intOr(0),
+                                       createdRound: $0["created_round"].intOr(0)) }
                 .filter { !$0.text.isEmpty }
             turnTasks = scopedTasks
         case "tool_result":
