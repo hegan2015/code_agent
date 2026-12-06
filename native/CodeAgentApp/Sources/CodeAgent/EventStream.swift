@@ -68,6 +68,14 @@ final class EventStream {
         while !Task.isCancelled {
             await connectOnce()
             if Task.isCancelled { return }
+            // 断流后先探测会话是否还在后端内存：重启/归档后 /events 恒 400，
+            // 盲退避只会让界面一直停在「连接中 / Ns 后重连」空转。确定不在就停下，
+            // 等 AppState 的复活逻辑或用户从列表重新打开（都会 startStream 建新连接）。
+            if await sessionGone() {
+                Trace.log("sse_gone \(sessionID)")
+                onState?(.closed("会话已暂停，可从列表重新打开"))
+                return
+            }
             attempt += 1
             let delay = min(20.0, pow(2.0, Double(min(attempt, 4))))
             onState?(.closed("\(Int(delay))s 后重连"))
@@ -87,6 +95,9 @@ final class EventStream {
         }
         guard let url = comps.url else { return }
         var req = URLRequest(url: url)
+        // 握手超时压到 30s：URLSession 默认 300s，服务端若迟迟不回响应头，
+        // 界面会一直停在「连接中」五分钟。正常心跳 10s 一次，30s 足够宽松。
+        req.timeoutInterval = 30
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         if let id = lastEventID { req.setValue(id, forHTTPHeaderField: "Last-Event-ID") }
         if let t = backend.token, !t.isEmpty { req.setValue("Bearer " + t, forHTTPHeaderField: "Authorization") }
@@ -160,6 +171,19 @@ final class EventStream {
         } catch {
             if Task.isCancelled { return }
             onState?(.closed((error as NSError).localizedDescription))
+        }
+    }
+
+    /// 探测会话是否还在后端内存：只有拿到 400/404 才判定「确定不在」，
+    /// 探测本身断网/超时都按未知处理，继续走退避重试。
+    private func sessionGone() async -> Bool {
+        do {
+            _ = try await backend.session(sessionID)
+            return false
+        } catch let APIError.http(code, _) where code == 400 || code == 404 {
+            return true
+        } catch {
+            return false
         }
     }
 }

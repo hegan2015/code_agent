@@ -220,7 +220,14 @@ public class ApiController {
     public SseEmitter events(@PathVariable String id,
                              @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
                              @RequestParam(value = "last_event_id", required = false) String query) {
-        AgentSession session = sessions.get(id);
+        AgentSession session;
+        try {
+            session = sessions.get(id);
+        } catch (IllegalArgumentException e) {
+            // 会话不在内存：SSE 的 Accept 是 text/event-stream，抛出去错误处理器写不了 JSON
+            // 会退化成 500 空响应，客户端只能盲重试。回一帧 session_gone 后正常结束。
+            return gone(id, e.getMessage());
+        }
         List<String> pendingApprovals = session.approvals.values().stream()
                 .filter(r -> "pending".equals(r.status))
                 .map(r -> r.requestId)
@@ -230,6 +237,22 @@ public class ApiController {
         String resume = lastEventId;
         if (query != null && query.startsWith("f")) resume = query;
         return hub.open(id, resume, pendingApprovals);
+    }
+
+    /** 会话不在内存时给 SSE 一个明确的收尾帧，客户端据此停止重连并提示重新加载。 */
+    private SseEmitter gone(String id, String message) {
+        SseEmitter em = new SseEmitter(0L);
+        try {
+            em.send(SseEmitter.event().name("session_gone").data(Json.write(Map.of(
+                    "code", "E_SESSION_NOT_FOUND",
+                    "session_id", id,
+                    "message", message == null ? "" : message,
+                    "recoverable", false))));
+        } catch (java.io.IOException ignored) {
+            // 对端已断开
+        }
+        em.complete();
+        return em;
     }
 
     @PostMapping("/sessions/{id}/message")

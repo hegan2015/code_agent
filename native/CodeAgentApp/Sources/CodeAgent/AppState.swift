@@ -621,8 +621,14 @@ final class AppState {
         replayTotal = 0
         replaySeen = 0
         let s = EventStream(backend: backend, sessionID: id, resumeFrom: resumeFrom)
-        s.onState = { [weak self] st in
-            Task { @MainActor in self?.streamState = st }
+        s.onState = { [weak self, weak s] st in
+            Trace.log("sse_state \(st) \(id)")
+            Task { @MainActor in
+                // 只认当前流的状态：被替换/停掉的老流晚到的 connecting 不能盖住新流的 open，
+                // 否则界面会卡在「连接中」而实际连接是好的
+                guard let self, let s, self.stream === s else { return }
+                self.streamState = st
+            }
         }
         s.onEvents = { [weak self] batch in
             Task { @MainActor in
@@ -879,7 +885,7 @@ final class AppState {
         if name == "replay_notice", p["tail"].boolOr() { return }
         // queue_changed 只是队列状态通知：与 B/S 一致，不进时间线，避免刷屏
         // hello 每次连接都会下发且不落盘：进时间线会随缓存逐次启动累积「事件流已连接」行
-        if name != "queue_changed" && name != "hello" {
+        if name != "queue_changed" && name != "hello" && name != "session_gone" {
             appendTimeline(name, p)
         }
         switch name {

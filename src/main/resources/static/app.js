@@ -25,6 +25,9 @@ let summaryDirty = false;
    服务端优先 query 续传点，会从打开时重放已渲染事件。这里关掉自动重连，自己退避重连。 */
 let sseRetryTimer = 0;
 let sseAttempt = 0;
+/* 非活跃会话的 /events 会一直 400：探测到就停止自动重连，挂常驻提示等用户点加载 */
+let ssePausedToast = null;
+let ssePausedSid = '';
 
 function markReplay(p) {
   if (!p || !p.replayed) return;
@@ -1847,7 +1850,7 @@ function connect() {
   const url = '/api/sessions/' + S.id + '/events' + (S.lastEventId ? '?last_event_id=' + S.lastEventId : '');
   const es = new EventSource(url);
   S.es = es;
-  es.onopen = () => { sseAttempt = 0; };
+  es.onopen = () => { sseAttempt = 0; clearSsePaused(); };
   es.onerror = () => {
     if (S.es !== es) return;
     // 关掉 EventSource 的自动重连（它不更新 URL），按最新 S.lastEventId 自己连：
@@ -1856,13 +1859,18 @@ function connect() {
     S.es = null;
     const sid = S.id;
     if (!sid) return;
-    sseAttempt += 1;
-    const delay = Math.min(20000, 1000 * Math.pow(2, Math.min(sseAttempt - 1, 4)));
-    sseRetryTimer = setTimeout(() => {
-      sseRetryTimer = 0;
-      if (S.id === sid) connect();
-    }, delay);
+    // EventSource 拿不到 HTTP 状态码：主动探测会话是否还在后端内存。
+    // 后端重启/归档后 /events 恒 400，盲重试只是空转；此时停下并提示点击加载。
+    fetch('/api/sessions/' + encodeURIComponent(sid), { cache: 'no-store' })
+      .then((r) => {
+        if (S.id !== sid || S.es) return;
+        if (r.status === 400 || r.status === 404) { showSsePaused(sid); return; }
+        scheduleSseReconnect(sid);
+      })
+      .catch(() => { if (S.id === sid && !S.es) scheduleSseReconnect(sid); });
   };
+  // 后端明确回 session_gone（会话已不在内存）时立即提示，不等连接错误
+  es.addEventListener('session_gone', () => showSsePaused(S.id));
   const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
     'message', 'budget', 'compacting', 'compressed', 'workspace_lock', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
@@ -1905,6 +1913,48 @@ function connect() {
     handle(n, p);
     cacheRecord(n, p);
   }));
+}
+
+function scheduleSseReconnect(sid) {
+  sseAttempt += 1;
+  const delay = Math.min(20000, 1000 * Math.pow(2, Math.min(sseAttempt - 1, 4)));
+  sseRetryTimer = setTimeout(() => {
+    sseRetryTimer = 0;
+    if (S.id === sid) connect();
+  }, delay);
+}
+
+/* 会话已不在后端内存（重启/归档）：常驻提示，点击重新加载；加载成功后 onopen 自动撤掉 */
+function showSsePaused(sid) {
+  if (ssePausedToast && document.body.contains(ssePausedToast) && ssePausedSid === sid) return;
+  if (ssePausedToast) ssePausedToast.remove();
+  let wrap = document.getElementById('toasts');
+  if (!wrap) {
+    wrap = el('div');
+    wrap.id = 'toasts';
+    wrap.className = 'toast-wrap';
+    document.body.appendChild(wrap);
+  }
+  const t = el('div', 'toast');
+  t.appendChild(el('div', 't-title', '事件流已断开'));
+  t.appendChild(el('div', 't-body', '会话已暂停（后端可能重启过），点击此提示重新加载。'));
+  t.onclick = () => {
+    t.remove();
+    ssePausedToast = null;
+    ssePausedSid = '';
+    if (S.sessData.live.some((s) => s.session_id === sid)) switchLive(sid);
+    else openPersisted(sid);
+  };
+  wrap.appendChild(t);
+  ssePausedToast = t;
+  ssePausedSid = sid;
+  sseAttempt = 0;
+}
+
+function clearSsePaused() {
+  if (ssePausedToast) ssePausedToast.remove();
+  ssePausedToast = null;
+  ssePausedSid = '';
 }
 
 function scheduleRender(live) {
@@ -2485,6 +2535,7 @@ function adoptSession(s) {
 }
 function resetStream() {
   flushCacheSave();
+  clearSsePaused();
   resetCacheState();
   cacheHold = null;
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
