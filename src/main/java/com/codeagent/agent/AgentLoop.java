@@ -162,14 +162,6 @@ public class AgentLoop {
         boolean gateHeld = false;
 
         try {
-            // 同工作区可写轮次跨会话串行：等待期间不计活跃时长，中断/取消可退出
-            if (WorkspaceWriteGate.needsGate(s)) {
-                gateHeld = writeGate.acquire(s, bus);
-                if (!gateHeld) {
-                    reason = s.cancelled.get() ? StopReason.cancelled : StopReason.interrupted;
-                    return new Turn(reason, "", 0);
-                }
-            }
             s.toolsWithdrawn = false;
             s.consecutiveFailures = 0;
             s.extra.remove("auto_excluded");
@@ -318,7 +310,23 @@ public class AgentLoop {
                     tc.put("args", call.arguments);
                     bus.emit(s.id, "tool_call", tc);
                 }
-                List<ToolResult> results = executeRound(s, ctx, assistant.toolCalls, turnRounds, out);
+                // 工具执行段才占用工作区写锁：模型调用/压缩/审批等待期间其他同工作区会话可并行推进
+                if (WorkspaceWriteGate.needsGate(s)) {
+                    if (!writeGate.acquire(s, bus)) {
+                        reason = s.cancelled.get() ? StopReason.cancelled : StopReason.interrupted;
+                        break;
+                    }
+                    gateHeld = true;
+                }
+                List<ToolResult> results;
+                try {
+                    results = executeRound(s, ctx, assistant.toolCalls, turnRounds, out);
+                } finally {
+                    if (gateHeld) {
+                        writeGate.release(s);
+                        gateHeld = false;
+                    }
+                }
                 for (ToolResult r : results) {
                     recordTurnFile(r, turnFiles);
                 }

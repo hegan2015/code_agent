@@ -10,7 +10,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * 同一工作区的可写轮次跨会话串行（公平锁）。
+ * 同一工作区的工具执行段跨会话串行（公平锁），模型调用等非落盘阶段不占锁，
+ * 因此同工作区多个可写会话可以并行推进，只在真正执行工具时互斥。
  * 只闸顶层可写会话：子代理跟随父会话、团队成员由团队构建锁约束，不重复加锁。
  * 等待不计活跃时长，可用中断/取消唤醒；等待与获得都通过 workspace_lock 事件对 UI 可见。
  */
