@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 应用日志只收 com.codeagent：控制台全量（含 Spring 启动信息），文件只留业务日志，避免框架噪声。
+     实例隔离靠 --codeagent.home（CodeAgentApplication 会同步成同名系统属性），
+     与 BashTool 的 task_*.log 同目录但不重名。 -->
+<configuration>
+  <property name="LOG_HOME" value="${codeagent.home:-${user.home}/.codeagent}"/>
+  <property name="LOG_LEVEL" value="${codeagent.log.level:-INFO}"/>
+
+  <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <pattern>%d{HH:mm:ss.SSS} %-5level [%thread] %logger{24} - %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+    <file>${LOG_HOME}/logs/backend.log</file>
+    <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+      <fileNamePattern>${LOG_HOME}/logs/backend.%d{yyyy-MM-dd}.%i.log</fileNamePattern>
+      <maxFileSize>50MB</maxFileSize>
+      <maxHistory>14</maxHistory>
+      <totalSizeCap>2GB</totalSizeCap>
+    </rollingPolicy>
+    <encoder>
+      <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n</pattern>
+    </encoder>
+  </appender>
+
+  <root level="INFO">
+    <appender-ref ref="CONSOLE"/>
+  </root>
+
+  <logger name="com.codeagent" level="${LOG_LEVEL}">
+    <appender-ref ref="FILE"/>
+  </logger>
+</configuration>
