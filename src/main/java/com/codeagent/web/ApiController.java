@@ -145,9 +145,24 @@ public class ApiController {
                 .filter(row -> !liveIds.contains(String.valueOf(row.get("session_id"))))
                 .filter(ApiController::visibleSessionRow)
                 .map(ApiController::withUpdatedAt)
+                .map(this::withSummary)
                 .toList();
         return Map.of("live", live, "persisted", persisted,
-                "archived", store.listArchived().stream().filter(ApiController::visibleSessionRow).toList());
+                "archived", store.listArchived().stream()
+                        .filter(ApiController::visibleSessionRow)
+                        .map(this::withSummary)
+                        .toList());
+    }
+
+    /** 暂停/归档会话补金额、轮次、模型：列表行原本只有标题与大小，卡片金额恒为 0。 */
+    private Map<String, Object> withSummary(Map<String, Object> row) {
+        Map<String, Object> m = new LinkedHashMap<>(row);
+        try {
+            m.putAll(store.summary(String.valueOf(row.get("session_id"))));
+        } catch (Exception ignored) {
+            // 摘要读不到时保持原行，不影响列表
+        }
+        return m;
     }
 
     /** 最近活动时间：轨迹文件 mtime 与创建时间取大者（token/thinking 增量不落盘，不影响结算后的 mtime）。 */

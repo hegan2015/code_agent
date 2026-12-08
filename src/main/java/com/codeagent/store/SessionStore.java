@@ -74,8 +74,16 @@ public class SessionStore {
     private record ListCache(long at, List<Map<String, Object>> rows) {
     }
 
+    private record StatsCache(long mtime, long size, Map<String, Object> stats) {
+    }
+
     private static final long LIST_TTL_MS = 2_000;
+    private static final long STATS_TAIL_FAST = 512L * 1024;
+    private static final long STATS_TAIL_MAX = 32L * 1024 * 1024;
+    private static final byte[] RESULT_MARKER =
+            "\"event\":\"result\"".getBytes(java.nio.charset.StandardCharsets.UTF_8);
     private final Map<String, RowCache> rowCaches = new ConcurrentHashMap<>();
+    private final Map<String, StatsCache> statsCaches = new ConcurrentHashMap<>();
     private volatile ListCache listCache;
     private volatile ListCache archivedCache;
 
@@ -429,6 +437,7 @@ public class SessionStore {
             Files.delete(f);
             Files.deleteIfExists(base.resolve("archive").resolve(sessionId + ".title"));
             Files.deleteIfExists(base.resolve("archive").resolve(sessionId + ".meta.json"));
+            statsCaches.remove(sessionId);
             log.info("archive deleted session={}", sessionId);
         } catch (Exception e) {
             throw new IllegalStateException("删除归档失败：" + e.getMessage(), e);
@@ -845,6 +854,147 @@ public class SessionStore {
     private void invalidateLists() {
         listCache = null;
         archivedCache = null;
+    }
+
+    /**
+     * 暂停/归档会话的统计摘要：金额、币种、轮次、模型。
+     * 列表行原本只有标题与大小，卡片金额因此恒为 0；这些值都记在轮末 result 事件里，
+     * 这里只从尾部窗口倒找最后一条，按 mtime+size 缓存，列表轮询不重复读盘。
+     */
+    public Map<String, Object> summary(String sessionId) {
+        checkId(sessionId);
+        Path base = baseOf(sessionId);
+        Path f = base.resolve(sessionId + ".jsonl");
+        if (!Files.exists(f)) {
+            f = base.resolve("archive").resolve(sessionId + ".jsonl");
+        }
+        try {
+            long mtime = Files.getLastModifiedTime(f).toMillis();
+            long size = Files.size(f);
+            StatsCache c = statsCaches.get(sessionId);
+            if (c != null && c.mtime() == mtime && c.size() == size) {
+                return c.stats();
+            }
+            Map<String, Object> stats = scanSummary(f, size);
+            statsCaches.put(sessionId, new StatsCache(mtime, size, stats));
+            return stats;
+        } catch (Exception e) {
+            return Map.of();
+        }
+    }
+
+    private Map<String, Object> scanSummary(Path f, long size) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        readStartModel(f, out);
+        // 正常暂停会话最后一条 result 就在文件尾；中途暂停会被后续流式事件推远，先扫近端再放大窗口
+        for (long cap : new long[]{STATS_TAIL_FAST, STATS_TAIL_MAX}) {
+            long from = Math.max(0, size - cap);
+            try {
+                if (scanResultLine(f, from, size, out)) {
+                    return out;
+                }
+            } catch (Exception ignored) {
+                // 该窗口读不到就继续放大
+            }
+            if (from == 0) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    /** 在 [from,size) 窗口里倒找最后一条完整 result 行，命中即填摘要。 */
+    private boolean scanResultLine(Path f, long from, long size, Map<String, Object> out) throws Exception {
+        int len = (int) (size - from);
+        if (len <= 0) {
+            return false;
+        }
+        byte[] window = new byte[len];
+        try (var ch = java.nio.channels.FileChannel.open(f, StandardOpenOption.READ)) {
+            java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(window);
+            while (bb.hasRemaining() && ch.read(bb, from + bb.position()) > 0) {
+                // 读满窗口
+            }
+        }
+        byte[] marker = RESULT_MARKER;
+        int idx = lastIndexOf(window, marker, window.length);
+        while (idx >= 0) {
+            int end = indexOf(window, (byte) '\n', idx);
+            int start = lastIndexOf(window, (byte) '\n', idx - 1) + 1;
+            // 行首落在窗口外（更早还有内容）说明该行被截断；末行无换行同理不解析
+            boolean truncated = (start == 0 && from > 0) || end < 0;
+            if (!truncated) {
+                try {
+                    Map<String, Object> rec = Json.readMap(
+                            new String(window, start, end - start, StandardCharsets.UTF_8));
+                    if ("result".equals(rec.get("event"))) {
+                        if (rec.get("cost_total") instanceof Number n) {
+                            out.put("cost", n.doubleValue());
+                        }
+                        if (rec.get("currency") instanceof String cur && !cur.isBlank()) {
+                            out.put("cost_currency", cur);
+                        }
+                        if (rec.get("rounds") instanceof Number n) {
+                            out.put("rounds", n.intValue());
+                        }
+                        return true;
+                    }
+                } catch (Exception ignored) {
+                    // 残行/异常行跳过，继续向前找
+                }
+            }
+            idx = idx > 0 ? lastIndexOf(window, marker, idx - 1) : -1;
+        }
+        return false;
+    }
+
+    private static int lastIndexOf(byte[] buf, byte[] pat, int from) {
+        for (int i = Math.min(from, buf.length - pat.length); i >= 0; i--) {
+            boolean hit = true;
+            for (int j = 0; j < pat.length; j++) {
+                if (buf[i + j] != pat[j]) {
+                    hit = false;
+                    break;
+                }
+            }
+            if (hit) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int indexOf(byte[] buf, byte b, int from) {
+        for (int i = Math.max(0, from); i < buf.length; i++) {
+            if (buf[i] == b) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int lastIndexOf(byte[] buf, byte b, int from) {
+        for (int i = Math.min(from, buf.length - 1); i >= 0; i--) {
+            if (buf[i] == b) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void readStartModel(Path f, Map<String, Object> out) {
+        try (var in = Files.newInputStream(f)) {
+            byte[] head = in.readNBytes(16 * 1024);
+            String text = new String(head, StandardCharsets.UTF_8);
+            int nl = text.indexOf('\n');
+            Map<String, Object> rec = Json.readMap(nl >= 0 ? text.substring(0, nl) : text);
+            if ("session_start".equals(rec.get("event"))
+                    && rec.get("model") instanceof String model && !model.isBlank()) {
+                out.put("model", model);
+            }
+        } catch (Exception ignored) {
+            // 首行缺失/异常不影响金额摘要
+        }
     }
 
     private List<Map<String, Object>> scan(Path d) {
