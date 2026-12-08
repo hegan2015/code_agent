@@ -142,6 +142,14 @@ enum ShotData {
         s.approvals = [approval(), dangerousApproval()]
         s.ui.onlyImportant = false
         s.ui.previewPath = "snake/docs/01-requirements.md"
+        // 目录树样本与预览对齐：文件面板截图里能看到「定位到当前文件」的高亮行
+        s.ui.filePath = "snake/docs"
+        let docTree: [[String: Any]] = [
+            ["name": "01-requirements.md", "path": "snake/docs/01-requirements.md", "dir": false, "size": 2310],
+            ["name": "02-design.md", "path": "snake/docs/02-design.md", "dir": false, "size": 5120],
+            ["name": "diagrams", "path": "snake/docs/diagrams", "dir": true, "children": [] as [Any]],
+        ]
+        s.tree = J(["path": "snake/docs/", "depth": 1, "children": docTree])
         s.ui.previewData = """
         # 贪吃蛇 · 需求文档
 

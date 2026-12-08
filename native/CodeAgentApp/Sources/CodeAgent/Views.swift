@@ -3246,31 +3246,39 @@ struct FilesPane: View {
                 .padding(.horizontal, DS.gapS).padding(.vertical, 4)
                 .background(DS.panel2)
                 if !state.ui.treeCollapsed {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 1) {
-                            ForEach(treeRows, id: \.path) { row in
-                                Button {
-                                    Task { await open(row) }
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: row.isDir ? "folder.fill" : "doc")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(row.isDir ? DS.accent.opacity(0.75) : DS.faint)
-                                        Text(row.display)
-                                            .font(.system(size: 11, design: .monospaced))
-                                            .foregroundStyle(DS.sub)
-                                        Spacer(minLength: 0)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 1) {
+                                ForEach(treeRows, id: \.path) { row in
+                                    let active = row.path == state.ui.previewPath
+                                    Button {
+                                        Task { await open(row) }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: row.isDir ? "folder.fill" : "doc")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(row.isDir
+                                                    ? DS.accent.opacity(0.75) : (active ? DS.accent : DS.faint))
+                                            Text(row.display)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundStyle(active ? DS.fg : DS.sub)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .padding(.horizontal, 6).padding(.vertical, 3)
+                                        .background(active ? DS.accent.opacity(0.14) : Color.clear,
+                                                    in: RoundedRectangle(cornerRadius: 4))
+                                        .contentShape(Rectangle())
                                     }
-                                    .padding(.horizontal, 6).padding(.vertical, 3)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
+                                    .id(row.path)
                                 }
-                                .buttonStyle(.plain)
                             }
+                            .padding(DS.gapS)
                         }
-                        .padding(DS.gapS)
+                        .onChange(of: state.ui.treeScrollTick) { _, _ in scrollTree(proxy) }
+                        .frame(height: 230)
+                        .background(DS.bg)
                     }
-                    .frame(height: 230)
-                    .background(DS.bg)
                     Rectangle().fill(DS.line).frame(height: 1)
                 }
                 VStack(spacing: 0) {
@@ -3343,10 +3351,45 @@ struct FilesPane: View {
             }
         }
         .task {
-            if state.tree == nil { await state.loadTree(path: "") }
+            // 有待定位的预览文件时交给 locatePreviewFile 决定加载哪个目录，避免并发抢 tree
+            if state.tree == nil && (state.ui.previewPath.isEmpty || state.ui.previewOpenSeq == 0) {
+                await state.loadTree(path: "")
+            }
+        }
+        .task(id: state.ui.previewOpenSeq) {
+            await locatePreviewFile()
         }
         .sheet(isPresented: state.binding(\.ui.previewBig)) {
             BigFilePreview(state: state)
+        }
+    }
+
+    /// 预览文件变化时让目录树跟过去：不在当前列表就切到父目录，再滚动并高亮该行
+    private func locatePreviewFile() async {
+        guard state.ui.previewOpenSeq > 0 else { return }
+        let path = state.ui.previewPath
+        guard state.selectedID != nil, !path.isEmpty else { return }
+        if !treeRows.contains(where: { $0.path == path }) {
+            if !state.ui.fileResults.isEmpty { state.ui.fileResults = [] }
+            await state.loadTree(path: (path as NSString).deletingLastPathComponent)
+            guard state.ui.previewPath == path else { return }
+            state.ui.treeCollapsed = false
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard state.ui.previewPath == path else { return }
+        }
+        state.ui.treeScrollPath = path
+        state.ui.treeScrollTick += 1
+    }
+
+    private func scrollTree(_ proxy: ScrollViewProxy) {
+        let path = state.ui.treeScrollPath
+        guard !path.isEmpty else { return }
+        proxy.scrollTo(path, anchor: .center)
+        // 行尚未完成布局时同步滚动可能落空，双击补两次
+        for delay in [0.12, 0.35] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                withAnimation(.easeOut(duration: 0.14)) { proxy.scrollTo(path, anchor: .center) }
+            }
         }
     }
 
@@ -3407,7 +3450,8 @@ struct FilesPane: View {
         func walk(_ node: J, _ depth: Int, _ parent: String) {
             let name = node["name"].text
             let kind = node["type"].text.isEmpty ? (node["dir"].boolOr() ? "dir" : "file") : node["type"].text
-            let rel = parent.isEmpty ? name : parent + "/" + name
+            // 用后端给的完整相对路径：自行拼名会丢掉已加载目录的前缀，进子目录后点击/定位全错位
+            let rel = node["path"].text.isEmpty ? (parent.isEmpty ? name : parent + "/" + name) : node["path"].text
             let pad = String(repeating: "   ", count: depth)
             let suffix = kind == "dir" ? "/" : "  \(node["size"].intOr())B"
             if !name.isEmpty { out.append(TRow(path: rel, display: pad + name + suffix, isDir: kind == "dir")) }

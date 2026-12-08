@@ -224,6 +224,11 @@ struct UIState {
     var mdRender = true
     var diffScopeAll = true
     var treeCollapsed = false
+    // 目录树定位：treeScrollTick 递增触发滚动，treeScrollPath 是要滚动到并高亮的行
+    var treeScrollPath = ""
+    var treeScrollTick = 0
+    // 每次成功打开预览 +1，目录树据此跟到该文件（自检样本直接赋值 previewPath 不触发）
+    var previewOpenSeq = 0
     var previewBig = false
     var pendingImages: [(name: String, dataURL: String)] = []
     var planText = ""
@@ -1503,6 +1508,7 @@ final class AppState {
                     ui.previewNote = "已截断：仅前 1MB（共 \(j["bytes"].text) 字节）"
                 }
             }
+            ui.previewOpenSeq += 1
         } catch {
             guard ui.previewPath == path else { return }
             let msg = error.localizedDescription
