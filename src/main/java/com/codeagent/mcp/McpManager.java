@@ -17,6 +17,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class McpManager {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(McpManager.class);
+
     private static final int LAZY_THRESHOLD = 20;
 
     private final AppProps props;
@@ -61,6 +63,9 @@ public class McpManager {
             }
             connect(c);
         }
+        long connected = states.values().stream().filter("connected"::equals).count();
+        log.info("mcp init servers={} connected={} failed={} startup_warnings={}",
+                configs.size(), connected, errors.size(), startupWarnings.size());
     }
 
     private void connect(McpServerConfig c) {
@@ -73,10 +78,12 @@ public class McpManager {
             states.put(c.name(), "connected");
             errors.remove(c.name());
             failures.put(c.name(), 0);
+            log.info("mcp connected name={} transport={} tools={}", c.name(), c.transport(), list.size());
         } catch (Exception e) {
             client.close();
             states.put(c.name(), "unavailable");
             errors.put(c.name(), String.valueOf(e.getMessage()));
+            log.warn("mcp connect fail name={} transport={} msg={}", c.name(), c.transport(), e.getMessage());
         }
     }
 
@@ -91,6 +98,7 @@ public class McpManager {
         }
         tools.remove(name);
         connect(c);
+        log.info("mcp reconnect name={} state={} tools={}", name, states.get(name), toolCount(name));
         return "server " + name + " 状态：" + states.get(name)
                 + (errors.containsKey(name) ? "，错误：" + errors.get(name) : "，工具 " + toolCount(name) + " 个");
     }
@@ -241,6 +249,10 @@ public class McpManager {
             errors.put(parts[0], String.valueOf(e.getMessage()));
             if (n >= 3) {
                 states.put(parts[0], "degraded");
+                log.warn("mcp degraded name={} failures={} msg={}", parts[0], n, e.getMessage());
+            } else {
+                log.warn("mcp call fail name={} tool={} failures={} msg={}",
+                        parts[0], parts[1], n, e.getMessage());
             }
             return "MCP 调用失败（原文返回，不抛异常）：" + e.getMessage();
         }

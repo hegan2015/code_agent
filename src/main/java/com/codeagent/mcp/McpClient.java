@@ -13,7 +13,12 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +33,11 @@ import java.util.stream.Stream;
  * 每请求独立 POST，不假设协议级会话粘性（2026-07-28 修订）。
  */
 public class McpClient implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(McpClient.class);
+    private static final int STDERR_TAIL = 20;
+    private final Deque<String> stderrTail = new ArrayDeque<>();
+    private volatile boolean closing;
 
     private final McpServerConfig config;
     private final AtomicLong ids = new AtomicLong();
@@ -76,6 +86,10 @@ public class McpClient implements AutoCloseable {
             reader = new Thread(this::readLoop, "mcp-" + config.name());
             reader.setDaemon(true);
             reader.start();
+            // stderr 必须持续读走：不读会填满管道把 server 卡死；顺带留尾部供退出时定位
+            Thread err = new Thread(this::drainStderr, "mcp-" + config.name() + "-err");
+            err.setDaemon(true);
+            err.start();
         } else {
             http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
         }
@@ -226,7 +240,12 @@ public class McpClient implements AutoCloseable {
             }
         } catch (Exception e) {
             lastError = "stdio 读取中断：" + e.getMessage();
+            log.warn("mcp read interrupt name={} msg={}", config.name(), e.getMessage());
         } finally {
+            if (!closing && process != null) {
+                log.warn("mcp server exited name={} code={} stderr_tail={}",
+                        config.name(), process.isAlive() ? "alive" : process.exitValue(), stderrTailText());
+            }
             for (CompletableFuture<Map<String, Object>> f : pending.values()) {
                 f.completeExceptionally(new IllegalStateException("MCP server 已退出：" + config.name()));
             }
@@ -234,8 +253,38 @@ public class McpClient implements AutoCloseable {
         }
     }
 
+    private void drainStderr() {
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                log.debug("mcp stderr name={} line={}", config.name(), line);
+                synchronized (stderrTail) {
+                    stderrTail.addLast(line);
+                    if (stderrTail.size() > STDERR_TAIL) {
+                        stderrTail.removeFirst();
+                    }
+                }
+            }
+        } catch (Exception e) {
+            if (!closing) {
+                log.debug("mcp stderr closed name={} msg={}", config.name(), e.getMessage());
+            }
+        }
+    }
+
+    private String stderrTailText() {
+        synchronized (stderrTail) {
+            return stderrTail.isEmpty() ? "-" : String.join(" | ", stderrTail);
+        }
+    }
+
     @Override
     public void close() {
+        closing = true;
         if (process != null && process.isAlive()) {
             process.destroy();
             try {

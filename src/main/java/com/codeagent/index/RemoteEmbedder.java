@@ -19,6 +19,8 @@ import java.util.Map;
 /** OpenAI 兼容 embeddings 客户端；配置来自用户级 settings 的 embedding 段，密钥只从环境变量或仓库外 key 文件读。 */
 public final class RemoteEmbedder implements Embedder {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RemoteEmbedder.class);
+
     private static final int MAX_INPUT_CHARS = 8000;
     private static final int BATCH_SIZE = 64;
 
@@ -124,18 +126,24 @@ public final class RemoteEmbedder implements Embedder {
                 .POST(HttpRequest.BodyPublishers.ofString(Json.write(body), StandardCharsets.UTF_8))
                 .build();
         HttpResponse<String> resp;
+        long start = System.currentTimeMillis();
         try {
             resp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (Exception e) {
+            log.warn("embedding transport fail model={} batch={} msg={}", model, batch.size(), e.getMessage());
             throw new IllegalStateException("embedding 请求失败：" + e.getMessage()
                     + "。请检查 embedding.base_url 与网络，或设 index.embedder=local 走本地兜底。");
         }
         if (resp.statusCode() == 401 || resp.statusCode() == 403) {
+            log.warn("embedding auth fail model={} status={}", model, resp.statusCode());
             throw new IllegalStateException("embedding 鉴权失败（HTTP " + resp.statusCode()
                     + "）。请检查环境变量或仓库外密钥文件，日志不回显密钥。");
         }
         if (resp.statusCode() >= 400) {
             String err = resp.body() == null ? "" : resp.body();
+            String brief = err.replaceAll("\\s+", " ").trim();
+            log.warn("embedding http fail model={} status={} body={}",
+                    model, resp.statusCode(), brief.length() > 200 ? brief.substring(0, 200) + "…" : brief);
             throw new IllegalStateException("embedding 返回 HTTP " + resp.statusCode() + "："
                     + (err.length() <= 400 ? err : err.substring(0, 400) + "…"));
         }
@@ -175,6 +183,8 @@ public final class RemoteEmbedder implements Embedder {
             }
         }
         dim = ordered[0].length;
+        log.debug("embedding ok model={} batch={} dim={} duration_ms={}",
+                model, batch.size(), dim, System.currentTimeMillis() - start);
         return List.of(ordered);
     }
 }

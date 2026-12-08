@@ -4,6 +4,8 @@ import com.codeagent.agent.AgentEventListener;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.checkpoint.CheckpointService;
 import com.codeagent.error.ErrorCode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import com.codeagent.hook.HookBus;
 import com.codeagent.hook.HookEvent;
 import com.codeagent.llm.ToolCall;
@@ -29,6 +31,8 @@ import java.util.concurrent.TimeoutException;
  */
 @Component
 public class ToolExecutor {
+
+    private static final Logger log = LoggerFactory.getLogger(ToolExecutor.class);
 
     private final ToolRegistry registry;
     private final PermissionChain chain;
@@ -88,6 +92,9 @@ public class ToolExecutor {
             pr.put("scope", outcome.scope());
             pr.put("layer", decision.layer);
             pr.put("reason", outcome.reason() == null ? decision.reason : outcome.reason());
+            log.info("permission session={} tool={} decision={} by={} layer={} reason={}",
+                    session.id, tool.name(), outcome.decision(), outcome.by(), decision.layer,
+                    outcome.reason() == null ? decision.reason : outcome.reason());
             emit(listener, "permission_result", pr);
             if (!outcome.allowed()) {
                 ErrorCode code = "timeout".equals(outcome.by()) ? ErrorCode.E_PERM_ASK_TIMEOUT
@@ -132,6 +139,9 @@ public class ToolExecutor {
         }
 
         long duration = (System.nanoTime() - start) / 1_000_000L;
+        log.info("tool session={} name={} round={} ok={} duration_ms={} text_len={} truncated={}",
+                session.id, tool.name(), round, result.ok, duration,
+                result.text == null ? 0 : result.text.length(), result.truncated);
         Map<String, Object> postPayload = payload(call, round);
         postPayload.put("ok", result.ok);
         postPayload.put("result", result.text);
@@ -237,6 +247,9 @@ public class ToolExecutor {
         err.put("code", code.name());
         err.put("message", message);
         err.put("recoverable", code.recoverable());
+        log.warn("tool fail session={} name={} round={} code={} duration_ms={} msg={}",
+                session.id, call.name, round, code.name(), (System.nanoTime() - start) / 1_000_000L,
+                brief(message));
         emit(listener, "error", err);
         ToolResult r = ToolResult.fail(message);
         Map<String, Object> tr = new LinkedHashMap<>();
@@ -248,6 +261,14 @@ public class ToolExecutor {
         tr.put("truncated", false);
         emit(listener, "tool_result", tr);
         return r;
+    }
+
+    private static String brief(String s) {
+        if (s == null) {
+            return "";
+        }
+        String one = s.replaceAll("\\s+", " ").trim();
+        return one.length() > 200 ? one.substring(0, 200) + "…" : one;
     }
 
     private Map<String, Object> payload(ToolCall call, int round) {

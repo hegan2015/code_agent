@@ -40,6 +40,8 @@ import java.util.concurrent.atomic.AtomicLong;
 @Component
 public class SseHub {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SseHub.class);
+
     private static final int BUFFER = 2000;
     private static final int CLIENT_QUEUE = 2048;
     /** 心跳帧：event 为 null，pump 发 SSE 注释行；用于探测死连接并唤醒阻塞在 take() 的投递线程 */
@@ -185,7 +187,7 @@ public class SseHub {
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             } catch (Exception e) {
-                // 客户端断开：清理后由 onCompletion 摘除
+                log.debug("sse client disconnect msg={}", e.getMessage());
             } finally {
                 pumpThread = null;
                 close();
@@ -242,6 +244,7 @@ public class SseHub {
         clients.remove(sessionId);
         buffers.remove(sessionId);
         seqs.remove(sessionId);
+        log.debug("sse detach session={}", sessionId);
     }
 
     private void flushDeltas(String sessionId) {
@@ -279,6 +282,8 @@ public class SseHub {
             }
             if (!c.queue.offer(frame)) {
                 // 慢客户端：断开让客户端带 Last-Event-ID 重连，绝不阻塞发布线程
+                log.warn("sse slow client drop session={} queue={} last_frame={}",
+                        sessionId, CLIENT_QUEUE, frame.id());
                 c.close();
                 list.remove(c);
             }
@@ -323,6 +328,8 @@ public class SseHub {
         }
         // 先回放、后启动投递线程：历史帧不会被实时帧穿插
         senders.submit(client::pump);
+        log.debug("sse open session={} last_event_id={} from_seq={} from_file_seq={} clients={}",
+                sessionId, lid, from, afterFileSeq, list.size());
         return emitter;
     }
 

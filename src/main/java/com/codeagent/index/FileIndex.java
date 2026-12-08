@@ -22,6 +22,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class FileIndex {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(FileIndex.class);
+
     private static final long TTL_MS = 30_000;
     private static final int MAX_ENTRIES = 20_000;
     private static final Set<String> SKIP_DIRS = Set.of(
@@ -92,12 +94,14 @@ public class FileIndex {
                     return FileVisitResult.CONTINUE;
                 }
             });
-        } catch (Exception ignored) {
-            //  walk 中断按已收集条目返回
+        } catch (Exception e) {
+            log.debug("file index walk interrupted workspace={} entries={} msg={}",
+                    workspace, entries.size(), e.getMessage());
         }
         entries.sort(Comparator.comparing(Entry::rel));
         Cache fresh = new Cache(System.currentTimeMillis(), List.copyOf(entries), truncated[0]);
         caches.put(key, fresh);
+        log.debug("file index built workspace={} entries={} truncated={}", key, entries.size(), truncated[0]);
         return fresh;
     }
 

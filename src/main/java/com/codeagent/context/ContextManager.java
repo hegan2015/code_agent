@@ -13,6 +13,8 @@ import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.tool.builtin.TodoListTool;
 import com.codeagent.util.Json;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -28,6 +30,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Component
 public class ContextManager {
+
+    private static final Logger log = LoggerFactory.getLogger(ContextManager.class);
 
     private static final String SUMMARY_PROMPT = """
             你是编码会话压缩器。把下面的会话历史压缩成一段摘要，必须保留：
@@ -232,6 +236,8 @@ public class ContextManager {
             s.compactionCalls++;
             cost.record(s, model.name(), resp.usage, "compaction");
         } catch (Exception e) {
+            log.warn("compact summary fail session={} before={} after_evict={} msg={}",
+                    s.id, before, afterEvict.total(), e.getMessage());
             warnings.add("摘要压缩失败，保留分级淘汰结果：" + e.getMessage());
             return new CompressResult(false, evicted, "evict", before, afterEvict.total(), null, warnings);
         }

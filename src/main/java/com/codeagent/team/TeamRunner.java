@@ -25,6 +25,8 @@ import java.util.concurrent.Executors;
 @Component
 public class TeamRunner {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TeamRunner.class);
+
     private final TeamLoader loader;
     private final TeamOwnership ownership;
     private final SessionManager sessions;
@@ -89,6 +91,12 @@ public class TeamRunner {
         deliver(teamId, def.lead(), "[团队总目标]\n" + goal
                 + "\n\n你是 lead。按 owns 边界拆解任务，用 TeamMessage 分派并写明验收判据；"
                 + "收齐回执后校验再汇总，最后用 TeamClose 终止团队。你不亲自改代码。");
+        String goalBrief = goal == null ? "-" : goal.replaceAll("\\s+", " ").trim();
+        if (goalBrief.length() > 120) {
+            goalBrief = goalBrief.substring(0, 120) + "…";
+        }
+        log.info("team start team={} name={} lead={} members={} warnings={} goal={}",
+                teamId, def.name(), def.lead(), roster.keySet(), def.warnings().size(), goalBrief);
         return new Started(teamId, new ArrayList<>(roster.keySet()), def.warnings(), null);
     }
 
@@ -186,6 +194,8 @@ public class TeamRunner {
             why = "团队活跃时长 " + active + "ms 触硬闸 " + def.limits().totalWallClockMinutes() + " 分钟";
         }
         if (why != null) {
+            log.warn("team budget hard limit team={} tokens={} money={} active_ms={} why={}",
+                    teamId, tokens, money, active, why);
             close(teamId, why);
         }
     }
@@ -220,6 +230,8 @@ public class TeamRunner {
         out.put("members", summary);
         out.put("total_tokens", tokens);
         out.put("total_cost", money);
+        log.info("team close team={} reason={} members={} total_tokens={} total_cost={}",
+                teamId, reason, summary.size(), tokens, money);
         out.put("stop_reason", StopReason.team_terminated.name());
         out.put("status", StopReason.team_terminated.status().name());
         String parentId = parentOf.get(teamId);

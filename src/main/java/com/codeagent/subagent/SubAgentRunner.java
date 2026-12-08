@@ -39,6 +39,8 @@ import java.util.concurrent.Semaphore;
 @Component
 public class SubAgentRunner {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SubAgentRunner.class);
+
     /** 子任务结果性质。与父轮次的 ResultStatus 是两套枚举，不得复用（§2.8）。 */
     public enum SubAgentStatus {completed, failed, timeout, cancelled}
 
@@ -70,6 +72,14 @@ public class SubAgentRunner {
         } catch (NumberFormatException e) {
             return fallback;
         }
+    }
+
+    private static String brief(String s) {
+        if (s == null) {
+            return "-";
+        }
+        String t = s.replaceAll("\\s+", " ").trim();
+        return t.length() > 160 ? t.substring(0, 160) + "…" : t;
     }
 
     public SubAgentRunner(AppProps props, ObjectProvider<AgentLoop> loop, SessionManager sessions,
@@ -176,6 +186,9 @@ public class SubAgentRunner {
         AgentEventListener bridge = (event, payload) -> forwardChildEvent(owner, task, event, payload);
         bus.subscribe(child.id, bridge);
         bus.emit(owner.id, "subagent_start", task.snapshot());
+        log.info("subagent start task={} parent={} owner={} type={} model={} isolation={} background={} depth={} desc={}",
+                taskId, parent.id, owner.id, kind, childModel, wt == null ? "default" : "worktree",
+                background, child.depth, brief(description));
 
         final WorktreeManager.Worktree worktree = wt;
         Runnable job = () -> {
@@ -335,6 +348,11 @@ public class SubAgentRunner {
         done.put("changed_files", summary.getOrDefault("changed_files", List.of()));
         bus.emit(owner.id, "subagent_done", done);
         hooks.fire(HookEvent.SUBAGENT_STOP, child, summary);
+        log.info("subagent done task={} type={} status={} rounds={} prompt_tokens={} completion_tokens={} cost={} changed_files={} error={}",
+                task.taskId, task.type, terminal, child.rounds.get(), child.promptTokens,
+                child.completionTokens, child.totalCost(),
+                summary.get("changed_files") instanceof List<?> f ? f.size() : 0,
+                error == null ? "-" : brief(error));
         parent.queue.add(AgentSession.UserInput.queued(
                 "[子任务 " + task.taskId + " 回执]\n" + Json.write(summary), true, List.of()));
     }

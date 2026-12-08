@@ -21,6 +21,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class VectorIndex {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(VectorIndex.class);
+
     private static final int WINDOW_LINES = 40;
     private static final int STRIDE_LINES = 30;
     private static final int TEXT_CAP = 500;
@@ -160,11 +162,21 @@ public class VectorIndex {
             try {
                 persist(dir, snap);
             } catch (Exception e) {
+                log.warn("index persist fail workspace={} msg={}", workspace, e.getMessage());
                 snap = new Snapshot(snap.chunks(), snap.files(), snap.embedder(), snap.builtAt(), snap.engine(),
                         append(note, "索引落盘失败：" + e.getMessage() + "（内存索引仍可用）"));
             }
             ws.snap = snap;
-            return toStatus(workspace, snap);
+            Status st = toStatus(workspace, snap);
+            if (rebuild || !fresh.isEmpty()) {
+                log.info("index refresh workspace={} embedder={} files={} chunks={} rebuilt_chunks={} rebuild_all={} note={}",
+                        workspace, st.embedder(), st.files(), st.chunks(), fresh.size(), rebuild,
+                        st.note().isBlank() ? "-" : st.note());
+            } else {
+                log.debug("index refresh workspace={} files={} chunks={} no changes",
+                        workspace, st.files(), st.chunks());
+            }
+            return st;
         }
     }
 
@@ -238,6 +250,7 @@ public class VectorIndex {
                         return new Resolved(auto, "");
                     }
                 } catch (Exception e) {
+                    log.warn("index embedder fallback workspace={} to=local msg={}", workspace, e.getMessage());
                     return new Resolved(new LocalTfidfEmbedder(), "remote embedding 不可用，已回退 local：" + e.getMessage());
                 }
                 return new Resolved(new LocalTfidfEmbedder(), "");
@@ -379,6 +392,7 @@ public class VectorIndex {
             }
             return new Snapshot(List.copyOf(chunks), Map.copyOf(files), embedder, builtAt, null, "");
         } catch (Exception e) {
+            log.warn("index load fail dir={} msg={} (treat as empty)", dir, e.getMessage());
             return Snapshot.empty();
         }
     }

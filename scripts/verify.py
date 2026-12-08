@@ -788,15 +788,15 @@ def cap3_loop(ws):
     def round_limit_settings():
         sid = new_session(workspace=ws, mode="AUTO")
         st, cfg = req(MAIN, "GET", f"/sessions/{sid}/settings")
-        defaults = (st == 200 and cfg.get("max_rounds") == 500
-                    and cfg.get("max_rounds_default") == 500
+        defaults = (st == 200 and cfg.get("max_rounds") == 1000
+                    and cfg.get("max_rounds_default") == 1000
                     and cfg.get("max_rounds_overridden") is False)
         st, changed = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": 150})
         updated = st == 200 and changed.get("max_rounds") == 150 and changed.get("max_rounds_overridden") is True
         low, _ = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": 19})
-        high, _ = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": 501})
+        high, _ = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": 1001})
         st, reset = req(MAIN, "POST", f"/sessions/{sid}/settings", {"max_rounds": None})
-        reset_ok = st == 200 and reset.get("max_rounds") == 500 and reset.get("max_rounds_overridden") is False
+        reset_ok = st == 200 and reset.get("max_rounds") == 1000 and reset.get("max_rounds_overridden") is False
 
         aux_sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")
         st, aux_cfg = req(AUX, "POST", f"/sessions/{aux_sid}/settings", {"max_rounds": 20})
@@ -807,10 +807,10 @@ def cap3_loop(ws):
                      and len(ev_of(ev, "tool_call")) == 8)
         ok = defaults and updated and low == 400 and high == 400 and reset_ok and effective
         return ok, (f"默认={cfg.get('max_rounds')}/覆盖={changed.get('max_rounds')}/"
-                    f"边界19={low},501={high}/重置={reset.get('max_rounds')}/"
+                    f"边界19={low},1001={high}/重置={reset.get('max_rounds')}/"
                     f"会话覆盖20轮后8步stop={res.get('stop_reason')}")
 
-    check("默认500轮 + 会话20~500轮设置与重置", round_limit_settings)
+    check("默认1000轮 + 会话20~1000轮设置与重置", round_limit_settings)
 
     def max_rounds():
         sid = new_session(port=AUX, workspace=AUX_HOME / "workspace", mode="AUTO")

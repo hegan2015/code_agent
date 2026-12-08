@@ -19,6 +19,8 @@ import java.util.concurrent.TimeUnit;
 @Component
 public class BashTool implements Tool {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(BashTool.class);
+
     private static final List<String> ENV_WHITELIST = List.of("PATH", "HOME", "LANG", "LC_ALL", "TZ", "JAVA_HOME", "TMPDIR");
     private static final int OUTPUT_CAP = 30_000;
 
@@ -115,21 +117,25 @@ public class BashTool implements Tool {
         Path logs = Path.of(props.getHome(), "logs");
         Files.createDirectories(logs);
         String taskId = "task_" + UUID.randomUUID().toString().substring(0, 8);
-        Path log = logs.resolve(taskId + ".log");
-        pb.redirectOutput(log.toFile());
+        Path logPath = logs.resolve(taskId + ".log");
+        pb.redirectOutput(logPath.toFile());
         pb.redirectErrorStream(true);
         Process proc = pb.start();
         AgentSession.BackgroundTask t = new AgentSession.BackgroundTask();
         t.taskId = taskId;
         t.command = command;
-        t.logFile = log;
+        t.logFile = logPath;
         t.process = proc;
         s.tasks.put(taskId, t);
         proc.onExit().thenAccept(p -> {
             t.exitCode = p.exitValue();
             t.status = "exited";
+            log.info("bash background exit session={} task={} exit_code={} log={}",
+                    s.id, taskId, t.exitCode, logPath);
         });
-        return ToolResult.ok("已后台启动 " + taskId + "，输出落 " + log + "。用 TaskOutput 取结果、TaskStop 终止。");
+        log.info("bash background start session={} task={} cwd={} log={}",
+                s.id, taskId, pb.directory(), logPath);
+        return ToolResult.ok("已后台启动 " + taskId + "，输出落 " + logPath + "。用 TaskOutput 取结果、TaskStop 终止。");
     }
 
     static void destroyTree(Process proc) {

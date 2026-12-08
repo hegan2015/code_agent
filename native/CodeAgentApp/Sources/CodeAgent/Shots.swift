@@ -356,6 +356,21 @@ enum ShotData {
             s.ui.tab = 0
             openAllTurns(s)
             shot(SessionDetailView(state: s), "ca_timeline", 1180, 2750)
+        case "md-table":
+            // 消息里的 Markdown 表格必须渲染成列对齐表格，不能原样吐 |
+            let src = """
+            剩 8 项：
+
+            | 项 | id | 现状 |
+            |---|------|------|
+            | P0-3 | t_74d3bc76 | 地形+草地已接（Renderer.java:181–217、372）。坦克/子弹/道具/特效/HUD 未接。取证已完备，正在写代码 |
+            | P1-1 | t_065b19d4 | 未动，ROM 串 0x52c6/0x52cf 已证实清单形态 |
+            | P1-2 | t_4ac2d918 | 未动，GameState 现 7 态缺 NAMCO_INTRO |
+
+            台账核对：共 22 项，完成 11，未完成 8 项。
+            """
+            shot(ScrollView { MDBlocksView(source: src).padding(20) }
+                    .frame(width: 1180, height: 620), "ca_md_table", 1180, 620)
         case "think-replay":
             // 回放历史：服务端把 thinking/thinking_ms 挂在 assistant message 上，客户端合成「已思考」行
             s.ui.tab = 0

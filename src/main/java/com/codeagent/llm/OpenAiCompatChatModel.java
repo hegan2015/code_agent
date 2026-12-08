@@ -2,6 +2,8 @@ package com.codeagent.llm;
 
 import com.codeagent.error.ErrorCode;
 import com.codeagent.util.Json;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -21,6 +23,8 @@ import java.util.stream.Stream;
  * 默认不启用；配置了 base_url 与仓库外密钥才可用。
  */
 public class OpenAiCompatChatModel implements ChatModel {
+
+    private static final Logger log = LoggerFactory.getLogger(OpenAiCompatChatModel.class);
 
     private final String name;
     private final String baseUrl;
@@ -71,6 +75,7 @@ public class OpenAiCompatChatModel implements ChatModel {
     @Override
     public ChatResponse call(List<ChatMessage> messages, List<Map<String, Object>> toolSchemas, DeltaSink sink)
             throws ModelException {
+        long start = System.nanoTime();
         Map<String, Object> body = baseBody(messages, toolSchemas);
         body.put("stream", true);
         body.put("stream_options", Map.of("include_usage", true));
@@ -78,6 +83,8 @@ public class OpenAiCompatChatModel implements ChatModel {
         try {
             resp = http.send(request(body), HttpResponse.BodyHandlers.ofLines());
         } catch (Exception e) {
+            log.warn("llm transport fail model={} duration_ms={} msg={}",
+                    name, (System.nanoTime() - start) / 1_000_000L, e.getMessage());
             throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "模型请求失败：" + e.getMessage());
         }
         if (resp.statusCode() == 401 || resp.statusCode() == 403) {
@@ -89,6 +96,8 @@ public class OpenAiCompatChatModel implements ChatModel {
         }
         if (resp.statusCode() >= 400) {
             String err = resp.body().reduce("", (a, b) -> a + b);
+            log.warn("llm http fail model={} status={} duration_ms={} body={}",
+                    name, resp.statusCode(), (System.nanoTime() - start) / 1_000_000L, cap(err));
             /* 4xx 除 408 外均为确定性拒绝（欠费、模型名错、参数不合法），重试只会刷同一张错误卡。 */
             if (resp.statusCode() == 408) {
                 throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
@@ -178,9 +187,15 @@ public class OpenAiCompatChatModel implements ChatModel {
         }
         out.usage.measured = out.usage.promptTokens > 0 || out.usage.completionTokens > 0;
         if (!out.usage.measured) {
+            log.warn("llm no usage model={} duration_ms={}", name, (System.nanoTime() - start) / 1_000_000L);
             throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
                     "模型未返回 usage，无法计费与校准；请确认服务端支持 stream_options.include_usage");
         }
+        log.debug("llm ok model={} prompt_tokens={} completion_tokens={} cache_hit={} cache_miss={}"
+                        + " tool_calls={} text_len={} duration_ms={}",
+                name, out.usage.promptTokens, out.usage.completionTokens,
+                out.usage.cacheHitTokens, out.usage.cacheMissTokens,
+                out.toolCalls.size(), out.text.length(), (System.nanoTime() - start) / 1_000_000L);
         return out;
     }
 
@@ -193,9 +208,11 @@ public class OpenAiCompatChatModel implements ChatModel {
         try {
             resp = http.send(request(body), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (Exception e) {
+            log.warn("llm summarize fail model={} msg={}", name, e.getMessage());
             throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "摘要请求失败：" + e.getMessage());
         }
         if (resp.statusCode() >= 400) {
+            log.warn("llm summarize http fail model={} status={} body={}", name, resp.statusCode(), cap(resp.body()));
             throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
                     "摘要请求 HTTP " + resp.statusCode() + "：" + cap(resp.body()));
         }

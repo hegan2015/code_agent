@@ -22,7 +22,7 @@ codeagent:
   home: ${user.home}/.codeagent
   workspace: ${user.home}/codeagent-workspace
   model: deepseek-flash
-  max-rounds: 500
+  max-rounds: 1000
   context-window: 128000
   keep-recent: 6
   compact-evict-ratio: 0.70

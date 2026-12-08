@@ -1,10 +1,14 @@
 package com.codeagent.web;
 
 import com.codeagent.error.ErrorCode;
+import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -13,18 +17,30 @@ import java.util.Map;
 @RestControllerAdvice
 public class ApiErrors {
 
+    private static final Logger log = LoggerFactory.getLogger(ApiErrors.class);
+
     @ExceptionHandler(IllegalArgumentException.class)
-    public ResponseEntity<Map<String, Object>> badRequest(IllegalArgumentException e) {
+    public ResponseEntity<Map<String, Object>> badRequest(IllegalArgumentException e, HttpServletRequest req) {
+        log.warn("http 400 {} {} - {}", req.getMethod(), req.getRequestURI(), e.getMessage());
         return build(HttpStatus.BAD_REQUEST, e.getMessage());
     }
 
     @ExceptionHandler(IllegalStateException.class)
-    public ResponseEntity<Map<String, Object>> conflict(IllegalStateException e) {
+    public ResponseEntity<Map<String, Object>> conflict(IllegalStateException e, HttpServletRequest req) {
+        log.warn("http 409 {} {} - {}", req.getMethod(), req.getRequestURI(), e.getMessage());
         return build(HttpStatus.CONFLICT, e.getMessage());
     }
 
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<Map<String, Object>> notFound(NoResourceFoundException e, HttpServletRequest req) {
+        log.warn("http 404 {} {}", req.getMethod(), req.getRequestURI());
+        return build(HttpStatus.NOT_FOUND, "资源不存在：" + req.getRequestURI());
+    }
+
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<Map<String, Object>> other(Exception e) {
+    public ResponseEntity<Map<String, Object>> other(Exception e, HttpServletRequest req) {
+        // 只有这里能留下完整栈：返回前端的 body 不含堆栈
+        log.error("http 500 {} {}", req.getMethod(), req.getRequestURI(), e);
         return build(HttpStatus.INTERNAL_SERVER_ERROR, e.getClass().getSimpleName() + ": " + e.getMessage());
     }
 

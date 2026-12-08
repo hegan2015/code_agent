@@ -458,8 +458,8 @@ public class ApiController {
                 s.extra.remove("max_rounds");
             } else {
                 int rounds = Integer.parseInt(String.valueOf(v));
-                if (rounds < 20 || rounds > 500) {
-                    throw new IllegalArgumentException("轮次上限需在 20~500 之间");
+                if (rounds < 20 || rounds > 1000) {
+                    throw new IllegalArgumentException("轮次上限需在 20~1000 之间");
                 }
                 s.extra.put("max_rounds", rounds);
             }

@@ -26,6 +26,8 @@ import java.util.regex.Pattern;
 @Component
 public class CheckpointService {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CheckpointService.class);
+
     private static final long MAX_SNAPSHOT_BYTES = 2_000_000L;
     private static final List<String> PATH_KEYS = List.of("path", "file_path", "notebook_path");
     private static final Pattern SAFE_ID = Pattern.compile("[A-Za-z0-9_-]{1,80}");
@@ -72,8 +74,12 @@ public class CheckpointService {
             Files.createDirectories(dir);
             String name = String.format("%019d-%06d.json", System.nanoTime(), seq.incrementAndGet());
             Files.writeString(dir.resolve(name), Json.write(snap), StandardCharsets.UTF_8);
+            log.debug("checkpoint capture session={} round={} path={} existed={} skipped={}",
+                    ctx.sessionId(), round, snap.get("path"), snap.get("existed"), snap.get("skipped") != null);
             return round;
         } catch (Exception e) {
+            log.warn("checkpoint capture fail session={} round={} path={} msg={}",
+                    ctx.sessionId(), round, rel, e.getMessage());
             return null;
         }
     }
@@ -231,6 +237,13 @@ public class CheckpointService {
         out.put("restored", restored);
         out.put("skipped", skipped);
         out.put("errors", errors);
+        if (errors.isEmpty()) {
+            log.info("checkpoint revert session={} from_round={} rounds={} restored={} skipped={}",
+                    s.id, fromRound, rounds, restored.size(), skipped.size());
+        } else {
+            log.warn("checkpoint revert partial session={} from_round={} rounds={} restored={} skipped={} errors={} first={}",
+                    s.id, fromRound, rounds, restored.size(), skipped.size(), errors.size(), errors.get(0));
+        }
         return out;
     }
 

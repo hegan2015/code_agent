@@ -23,6 +23,8 @@ import com.codeagent.tool.ToolExecutor;
 import com.codeagent.tool.ToolRegistry;
 import com.codeagent.tool.ToolResult;
 import com.codeagent.util.Json;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -41,6 +43,8 @@ import java.util.concurrent.Future;
  */
 @Component
 public class AgentLoop {
+
+    private static final Logger log = LoggerFactory.getLogger(AgentLoop.class);
 
     private final AppProps props;
     private final ToolRegistry registry;
@@ -155,6 +159,8 @@ public class AgentLoop {
         LinkedHashMap<String, Map<String, Object>> turnFiles = new LinkedHashMap<>();
         int maxRounds = s.extra.get("max_rounds") instanceof Number n ? n.intValue() : props.getMaxRounds();
         int roundWarnAt = maxRounds >= 3 ? maxRounds * 7 / 10 : -1;
+        log.info("turn start session={} model={} max_rounds={} rounds={} history={}",
+                s.id, s.modelName, maxRounds, s.rounds.get(), s.history.size());
         boolean roundWarned = false;
         StopReason reason = StopReason.completed;
         String finalText = "";
@@ -191,12 +197,15 @@ public class AgentLoop {
                 }
                 if (roundWarnAt > 0 && turnRounds == roundWarnAt && !roundWarned) {
                     roundWarned = true;
+                    log.warn("round warn session={} round={} max={} remain={}",
+                            s.id, turnRounds, maxRounds, maxRounds - turnRounds);
                     error(out, ErrorCode.E_LOOP_WARN, "本轮已用 " + turnRounds + "/" + maxRounds
                             + " 轮，剩余 " + (maxRounds - turnRounds)
                             + " 轮。请开始收尾：保存当前进度、列明遗留项；无需停止，继续完成必要工作。");
                 }
                 if (turnRounds >= maxRounds && !s.toolsWithdrawn) {
                     s.toolsWithdrawn = true;
+                    log.warn("rounds exhausted session={} max={}, tools withdrawn for converge", s.id, maxRounds);
                     error(out, ErrorCode.E_LOOP_MAX_ROUNDS, "本轮已达上限（" + maxRounds
                             + " 轮），正在末轮文本收敛；完成后可在当前会话继续并恢复工具，无需新建会话");
                     s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
@@ -215,6 +224,8 @@ public class AgentLoop {
 
                 ContextManager.CompressResult cr = context.compressIfNeeded(s, ctx, aux, system, schemas, skillMeta, mem);
                 if (shouldAnnounceCompaction(cr)) {
+                    log.info("compact session={} kind={} before={} after={} warnings={}",
+                            s.id, cr.kind(), cr.before(), cr.after(), cr.warnings());
                     Map<String, Object> cp = new LinkedHashMap<>();
                     cp.put("kind", cr.kind());
                     cp.put("before_tokens", cr.before());
@@ -225,6 +236,8 @@ public class AgentLoop {
                     bus.emit(s.id, "compressed", cp);
                 }
                 if (cr.rejected()) {
+                    log.error("compact rejected session={} after={} window={} round={}",
+                            s.id, cr.after(), model.contextWindow(), turnRounds);
                     error(out, ErrorCode.E_CTX_BUDGET_EXCEEDED,
                             "压缩后仍占窗口 " + pct(cr.after(), model) + "，拒绝开新轮。请用 /clear 或把契约落盘后新开会话。");
                     reason = StopReason.budget_exceeded;
@@ -233,6 +246,8 @@ public class AgentLoop {
 
                 system = SystemPrompts.main(s, ctx, skillMeta, mem);
                 BudgetBreakdown b = context.budget(s, system, schemas, skillMeta, mem);
+                log.debug("round session={} round={}/{} tools={} ctx_tokens={}",
+                        s.id, turnRounds + 1, maxRounds, schemas.size(), b.total());
                 Map<String, Object> budgetPayload = breakdownMap(b);
                 budgetPayload.put("turn_rounds", turnRounds);
                 budgetPayload.put("max_rounds", maxRounds);
@@ -274,6 +289,15 @@ public class AgentLoop {
                     }
                     resp = model.call(wire, schemas, new AgentEventListenerSink(out, messageId));
                 } catch (ModelException e) {
+                    if (e.code().recoverable()) {
+                        log.warn("model fail session={} round={} model={} code={} msg={}",
+                                s.id, turnRounds, s.lastModelUsed == null ? s.modelName : s.lastModelUsed,
+                                e.code(), e.getMessage());
+                    } else {
+                        log.error("model fatal session={} round={} model={} code={} msg={}",
+                                s.id, turnRounds, s.lastModelUsed == null ? s.modelName : s.lastModelUsed,
+                                e.code(), e.getMessage());
+                    }
                     error(out, e.code(), e.getMessage());
                     if (!e.code().recoverable()) {
                         reason = StopReason.error;
@@ -377,6 +401,7 @@ public class AgentLoop {
                     s.consecutiveFailures++;
                 }
                 if (s.consecutiveFailures >= 3) {
+                    log.warn("breaker session={} round={} consecutive_failures={}", s.id, turnRounds, s.consecutiveFailures);
                     error(out, ErrorCode.E_LOOP_BREAKER, "连续 3 轮工具全部失败，熔断。请检查前提（路径/权限/依赖）后重试");
                     reason = StopReason.breaker;
                     break;
@@ -394,6 +419,7 @@ public class AgentLoop {
                 }
             }
         } catch (RuntimeException e) {
+            log.error("loop error session={} round={}", s.id, turnRounds, e);
             error(out, ErrorCode.E_TOOL_EXEC, "循环内部异常：" + e);
             reason = StopReason.error;
         } finally {
@@ -422,6 +448,12 @@ public class AgentLoop {
                 rp.put("currency", s.costCurrency);
             }
             rp.put("active_ms", s.activeMillis());
+            log.info("turn end session={} status={} stop={} turn_rounds={} rounds={} prompt_tokens={}"
+                            + " completion_tokens={} cache_hit={} cache_miss={} cost={} active_ms={}",
+                    s.id, reason.status().name(), reason.name(), turnRounds, s.rounds.get(),
+                    s.promptTokens - startPrompt, s.completionTokens - startCompletion,
+                    s.cacheHitTokens - startHit, s.cacheMissTokens - startMiss,
+                    s.totalCost(), s.activeMillis());
             // 收尾台账行由宿主生成并追加到正文：不经过模型，无法被「总结掉」
             com.codeagent.tool.builtin.TaskLedger.Ledger finalLedger =
                     com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id);

@@ -8,7 +8,7 @@ public class AppProps {
     private String home = System.getProperty("user.home") + "/.codeagent";
     private String workspace = System.getProperty("user.home") + "/codeagent-workspace";
     private String model = "local-stub";
-    private int maxRounds = 500;
+    private int maxRounds = 1000;
     private int contextWindow = 128000;
     private int keepRecent = 6;
     private double compactEvictRatio = 0.70;

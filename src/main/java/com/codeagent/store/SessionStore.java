@@ -6,6 +6,8 @@ import com.codeagent.config.AppProps;
 import com.codeagent.error.ErrorCode;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.util.Json;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -32,6 +34,8 @@ import jakarta.annotation.PreDestroy;
  */
 @Component
 public class SessionStore {
+
+    private static final Logger log = LoggerFactory.getLogger(SessionStore.class);
 
     private final AppProps props;
     private final Map<String, AtomicLong> seqs = new ConcurrentHashMap<>();
@@ -425,6 +429,7 @@ public class SessionStore {
             Files.delete(f);
             Files.deleteIfExists(base.resolve("archive").resolve(sessionId + ".title"));
             Files.deleteIfExists(base.resolve("archive").resolve(sessionId + ".meta.json"));
+            log.info("archive deleted session={}", sessionId);
         } catch (Exception e) {
             throw new IllegalStateException("删除归档失败：" + e.getMessage(), e);
         }
@@ -570,6 +575,7 @@ public class SessionStore {
                     flushLocked(w);
                 }
             } catch (Exception e) {
+                log.error("store write fail session={} msg={}", session.id, e.getMessage());
                 closeWriter(session.id);
                 session.extra.put("store_error", "轨迹落盘失败：" + e.getMessage());
             }
@@ -633,7 +639,11 @@ public class SessionStore {
                 parseRecord(records, warnings, prev, prevNo, true);
             }
         } catch (Exception e) {
+            log.error("restore fail session={} msg={}", sessionId, e.getMessage());
             throw new IllegalStateException(ErrorCode.E_SESSION_CORRUPT + ": " + e.getMessage(), e);
+        }
+        if (!warnings.isEmpty()) {
+            log.warn("restore warnings session={} count={} first={}", sessionId, warnings.size(), warnings.get(0));
         }
         boolean incomplete = false;
         long expected = 1;

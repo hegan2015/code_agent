@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Component
 public class WorktreeManager {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(WorktreeManager.class);
+
     private final AppProps props;
     private final ResourceGuard guard;
     private final AtomicInteger seq = new AtomicInteger();
@@ -85,14 +87,17 @@ public class WorktreeManager {
                 Path path = root.resolve(shortId + "-" + n);
                 String err = gitErr(repo, "worktree", "add", "-b", branch, path.toString(), baseRef);
                 if (err == null) {
+                    log.info("worktree create session={} branch={} path={} base={}", s.id, branch, path, baseRef);
                     return new Created(new Worktree(repo, path, branch, baseRef, baseline), null);
                 }
                 if (!err.contains("already exists") && !err.contains("is already used")) {
                     return new Created(null, ErrorCode.E_WORKTREE_CONFLICT + ": " + err);
                 }
             }
+            log.warn("worktree create fail session={} slug={} reason=branch conflict x5", s.id, slug);
             return new Created(null, ErrorCode.E_WORKTREE_CONFLICT + ": 分支名连续 5 次冲突，请换任务名或清理旧分支");
         } catch (Exception e) {
+            log.warn("worktree create fail session={} slug={} reason={}", s.id, slug, e.toString());
             return new Created(null, "取仓库锁失败：" + e.getMessage());
         }
     }
@@ -496,9 +501,15 @@ public class WorktreeManager {
         if (!hasChanges) {
             String err = gitErr(w.repo(), "worktree", "remove", "--force", w.path().toString());
             gitErr(w.repo(), "branch", "-D", w.branch());
+            if (err != null) {
+                log.warn("worktree finish cleanup fail branch={} path={} err={}", w.branch(), w.path(), err);
+            } else {
+                log.info("worktree finish branch={} result=cleanup(no changes)", w.branch());
+            }
             return new Finish(err == null, false, w.branch(), "", err == null ? "无变更，已自动清理工作树与分支"
                     : "无变更但清理失败：" + err);
         }
+        log.info("worktree finish branch={} result=kept(dirty) path={}", w.branch(), w.path());
         return new Finish(false, true, w.branch(), diff == null ? status : diff,
                 "有变更，已保留工作树与分支 " + w.branch() + "。合并是用户的决定，Agent 不自动 merge。");
     }

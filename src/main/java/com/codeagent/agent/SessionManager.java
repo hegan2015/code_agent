@@ -34,6 +34,8 @@ import java.util.regex.Pattern;
 @Component
 public class SessionManager {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SessionManager.class);
+
     private static final Pattern AT_REF = Pattern.compile("(?<![\\w/])@([\\w./\\-]+)");
     private static final int ATTACH_INLINE_LIMIT = 4000;
 
@@ -106,6 +108,8 @@ public class SessionManager {
             start.put("worktree_base", s.worktreeBase);
         }
         bus.emit(id, "session_start", start);
+        log.info("session create id={} workspace={} mode={} model={} worktree={}",
+                id, ws, s.mode, s.modelName, s.worktreePath);
         hooks.fire(HookEvent.SESSION_START, s, start);
         bus.emit(id, "phase", Map.of("state", SessionState.IDLE.name()));
         return s;
@@ -207,6 +211,9 @@ public class SessionManager {
         ack.put("session_id", id);
         ack.put("queued", !started);
         ack.put("priority", highPriority ? "HIGH" : "NORMAL");
+        log.info("submit session={} chars={} images={} queued={} priority={}",
+                id, expanded.length(), images == null ? 0 : images.size(), !started,
+                highPriority ? "HIGH" : "NORMAL");
         if (!started) {
             AgentSession.UserInput input = AgentSession.UserInput.queued(expanded, highPriority, List.of());
             ack.put("queue_id", input.id());
@@ -320,6 +327,8 @@ public class SessionManager {
 
     public void interrupt(String id) {
         AgentSession s = get(id);
+        log.info("interrupt session={} approvals_pending={} subagents={}",
+                id, s.approvals.size(), s.subagentTasks.size());
         s.interruptRequested.set(true);
         denyPendingApprovals(s, "用户中断，挂起审批按拒绝处理");
         for (AgentSession.SubAgentTask task : s.subagentTasks.values()) {
@@ -356,6 +365,7 @@ public class SessionManager {
     /** 删除=归档：结束在册会话并把轨迹移入归档区（无历史区语义），返回是否已归档。 */
     public boolean cancel(String id) {
         AgentSession s = get(id);
+        log.info("cancel/archive session={}", id);
         s.cancelled.set(true);
         s.interruptRequested.set(true);
         interrupt(id);
@@ -382,6 +392,7 @@ public class SessionManager {
             store.archive(id);
             return true;
         } catch (IllegalArgumentException | IllegalStateException e) {
+            log.warn("archive fail session={} msg={}", id, e.getMessage());
             return false;
         }
     }
@@ -524,6 +535,7 @@ public class SessionManager {
         try {
             copySessionState(srcWorkspace, target.workspace, sourceId, target.id);
         } catch (RuntimeException e) {
+            log.warn("resume state copy fail from={} to={} msg={}", sourceId, target.id, e.getMessage());
             stateCopyWarning = "会话状态文件复制失败：" + e.getMessage();
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -543,6 +555,8 @@ public class SessionManager {
         out.put("warnings", r.warnings());
         out.put("pending_approvals", "原挂起审批一律按 deny 处理，不因重启变成已批准");
         out.put("background_tasks", "原运行中后台任务标记失联，PID 可能已复用，不盲杀");
+        log.info("resume session={} from={} messages={} rounds={} incomplete={} cross_workspace={}",
+                target.id, sourceId, r.history().size(), r.rounds(), r.incomplete(), crossWorkspace);
         bus.emit(target.id, "session_start", Map.of("session_id", target.id, "resumed", true,
                 "workspace", target.workspace.toString(), "mode", target.mode.name(), "model", target.modelName));
         bus.emit(target.id, "phase", Map.of("state", SessionState.IDLE.name()));
