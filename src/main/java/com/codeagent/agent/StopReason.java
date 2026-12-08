@@ -11,7 +11,9 @@ public enum StopReason {
     cost_exceeded(ResultStatus.partial),
     time_exceeded(ResultStatus.partial),
     error(ResultStatus.failed),
-    team_terminated(ResultStatus.partial);
+    team_terminated(ResultStatus.partial),
+    /** 模型不再调工具，但台账仍有未完成项：不能算成功。 */
+    unfinished(ResultStatus.partial);
 
     private final ResultStatus status;
 

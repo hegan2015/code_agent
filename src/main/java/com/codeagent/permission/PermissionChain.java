@@ -52,11 +52,24 @@ public class PermissionChain {
     /** 构建工具里会对外发布或改全局环境的动作，不自动放行。 */
     private static final Set<String> BUILD_EXTERNAL = Set.of(
             "publish", "unpublish", "deploy", "dist-tag", "login", "logout", "adduser");
+    /** L0：只写会话元数据/技能/记忆的宿主内部工具，不触达工作区与命令，询问只会打断多步任务。 */
+    private static final Set<String> INTERNAL_TOOLS = Set.of(
+            "TaskUpdate", "TodoList", "Remember", "RecordAssumption", "VerifyItem",
+            "LoadSkill", "ReadSkillResource", "SearchSkills", "ReloadSkills", "ApprovalQuery");
 
     private final com.codeagent.team.TeamOwnership ownership;
+    private final com.codeagent.config.AppProps props;
 
-    public PermissionChain(com.codeagent.team.TeamOwnership ownership) {
+    @org.springframework.beans.factory.annotation.Autowired
+    public PermissionChain(com.codeagent.team.TeamOwnership ownership,
+                           com.codeagent.config.AppProps props) {
         this.ownership = ownership;
+        this.props = props;
+    }
+
+    /** 单参构造保留给测试：等价于关闭 L1 工作区写免询问。 */
+    public PermissionChain(com.codeagent.team.TeamOwnership ownership) {
+        this(ownership, null);
     }
 
     private PermissionDecision ownership(AgentSession s, ToolContext ctx, Path resolved, String raw) {
@@ -158,11 +171,7 @@ public class PermissionChain {
 
         // 30 RuleSetRule：deny 终局；ask 终局；allow 只标记，继续下层
         // mcp_call 是转发器：规则必须同时按被转发的 mcp__server__tool 求值，否则 deny 规则可被绕过
-        List<String> names = new ArrayList<>();
-        names.add(tool.name());
-        if ("mcp_call".equals(tool.name()) && args.get("toolName") instanceof String inner && !inner.isBlank()) {
-            names.add(inner);
-        }
+        List<String> names = names(tool.name(), args);
         boolean ruleAllowed = false;
         for (String rule : s.denyRules) {
             for (String n : names) {
@@ -222,15 +231,18 @@ public class PermissionChain {
 
         // 50 AskRule
         if (tool.readOnly()) {
-            return PermissionDecision.allow(50, "只读工具");
-        }
-        if ("TaskStop".equals(tool.name()) && args.get("task_id") instanceof String taskId
-                && !taskId.isBlank() && s.tasks.containsKey(taskId)) {
-            return PermissionDecision.allow(50, "会话自有后台任务控制");
+            return PermissionDecision.allow(50, "只读工具（L0）");
         }
         /* 任务台账只写会话元数据，不触达工作区/命令；逐条询问只会打断多步任务。 */
         if ("TaskUpdate".equals(tool.name())) {
-            return PermissionDecision.allow(50, "会话任务台账维护，免询问");
+            return PermissionDecision.allow(50, "会话任务台账维护（L0），免询问");
+        }
+        if (INTERNAL_TOOLS.contains(tool.name())) {
+            return PermissionDecision.allow(50, "会话元数据/技能/记忆等内部工具（L0），免询问");
+        }
+        if ("TaskStop".equals(tool.name()) && args.get("task_id") instanceof String taskId
+                && !taskId.isBlank() && s.tasks.containsKey(taskId)) {
+            return PermissionDecision.allow(50, "会话自有后台任务控制（L1）");
         }
         if (ruleAllowed) {
             return PermissionDecision.allow(50, workspaceSafeCommand
@@ -240,7 +252,57 @@ public class PermissionChain {
         if (s.mode == PermissionMode.AUTO) {
             return PermissionDecision.allow(50, "AUTO 模式免除兜底询问（deny 与高危识别仍生效）");
         }
-        return PermissionDecision.ask(50, "写操作/命令执行兜底询问");
+        if (sessionToolAllowed(s, tool, args)) {
+            return PermissionDecision.allow(50, "本会话已按工具名放行该 MCP 工具（L1）");
+        }
+        if (autoAllowLocalWrite(tool, args)) {
+            return PermissionDecision.allow(50, "工作区内文件写入（L1，可回滚；敏感路径已在第 20 层拒绝）");
+        }
+        return PermissionDecision.ask(50, "兜底询问（L2/L3：越界命令、外部 MCP、未知工具）");
+    }
+
+    /** MCP 工具参数每次不同，按签名记会反复询问；用户按会话放行后按工具名生效。 */
+    private static boolean sessionToolAllowed(AgentSession s, Tool tool, Map<String, Object> args) {
+        if (s.sessionToolAllows.isEmpty()) {
+            return false;
+        }
+        for (String n : names(tool.name(), args)) {
+            if (isMcpName(n) && s.sessionToolAllows.contains(n)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 规则层与审批落盘共用的名字列表：mcp_call 转发器要同时按被转发的真实工具名求值。 */
+    public static List<String> names(String tool, Map<String, Object> args) {
+        List<String> names = new ArrayList<>();
+        names.add(tool);
+        if ("mcp_call".equals(tool) && args.get("toolName") instanceof String inner && !inner.isBlank()) {
+            names.add(inner);
+        }
+        return names;
+    }
+
+    public static boolean isMcpName(String name) {
+        return name != null && name.startsWith("mcp__");
+    }
+
+    /** L1：路径型写工具能走到这层，说明第 20 层已确认目标在工作区内且非敏感。 */
+    private boolean autoAllowLocalWrite(Tool tool, Map<String, Object> args) {
+        if (props == null || !props.isAutoAllowLocalWrites()) {
+            return false;
+        }
+        String name = tool.name();
+        if ("Bash".equals(name) || "mcp_call".equals(name) || isMcpName(name)) {
+            return false;
+        }
+        for (String key : WRITE_PATH_ARGS) {
+            if (args.get(key) instanceof String str && !str.isBlank()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static String signature(String tool, Map<String, Object> args) {

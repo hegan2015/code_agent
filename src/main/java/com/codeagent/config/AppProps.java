@@ -32,6 +32,8 @@ public class AppProps {
     private double autoDowngradeCost = 0;
     private boolean headless = false;
     private String defaultMode = "ASK";
+    /** ASK 模式下工作区内 L1 写入（可回滚的文件改动）是否免询问；false 恢复逐条询问。 */
+    private boolean autoAllowLocalWrites = true;
     private String pricingFile = "";
 
     public String getHome() {
@@ -241,6 +243,14 @@ public class AppProps {
 
     public void setDefaultMode(String defaultMode) {
         this.defaultMode = defaultMode;
+    }
+
+    public boolean isAutoAllowLocalWrites() {
+        return autoAllowLocalWrites;
+    }
+
+    public void setAutoAllowLocalWrites(boolean v) {
+        this.autoAllowLocalWrites = v;
     }
 
     public String getPricingFile() {

@@ -436,6 +436,15 @@ public class SessionManager {
             if (r.requestedBy != null && r.requestedBy != s) {
                 r.requestedBy.sessionAllows.put(signature, r.tool);
             }
+            // MCP 参数每次不同，按签名记会反复询问：会话级另记工具名
+            for (String n : PermissionChain.names(r.tool, r.args)) {
+                if (PermissionChain.isMcpName(n)) {
+                    s.sessionToolAllows.add(n);
+                    if (r.requestedBy != null && r.requestedBy != s) {
+                        r.requestedBy.sessionToolAllows.add(n);
+                    }
+                }
+            }
         } else if ("allow".equals(decision) && "session_dir".equals(sc)) {
             String dir = allowDir.toString();
             s.sessionDirAllows.put(dir, r.tool);
@@ -508,7 +517,19 @@ public class SessionManager {
         }
         target.state = SessionState.IDLE;
         store.resetSeq(target.id);
+        // 台账/需求原文/假设/验收证据随会话一起接续，否则恢复后任务凭空消失、闸门也判不了
+        Path srcWorkspace = r.workspace() == null || r.workspace().isBlank()
+                ? target.workspace : Path.of(r.workspace()).toAbsolutePath().normalize();
+        String stateCopyWarning = null;
+        try {
+            copySessionState(srcWorkspace, target.workspace, sourceId, target.id);
+        } catch (RuntimeException e) {
+            stateCopyWarning = "会话状态文件复制失败：" + e.getMessage();
+        }
         Map<String, Object> out = new LinkedHashMap<>();
+        if (stateCopyWarning != null) {
+            out.put("state_copy_warning", stateCopyWarning);
+        }
         out.put("resumed_from", sourceId);
         out.put("messages", r.history().size());
         out.put("prompt_tokens", r.promptTokens());
@@ -526,6 +547,30 @@ public class SessionManager {
                 "workspace", target.workspace.toString(), "mode", target.mode.name(), "model", target.modelName));
         bus.emit(target.id, "phase", Map.of("state", SessionState.IDLE.name()));
         return out;
+    }
+
+    /** 台账/需求原文/假设/验收证据按会话 id 落盘：恢复时复制到新 id，跨工作区也照此搬运。 */
+    private static void copySessionState(Path fromWs, Path toWs, String fromId, String toId) {
+        copyIfExists(fromWs.resolve(".codeagent/tasks/" + fromId + ".json"),
+                toWs.resolve(".codeagent/tasks/" + toId + ".json"));
+        copyIfExists(fromWs.resolve(".codeagent/requirements/" + fromId + ".jsonl"),
+                toWs.resolve(".codeagent/requirements/" + toId + ".jsonl"));
+        copyIfExists(fromWs.resolve(".codeagent/assumptions/" + fromId + ".jsonl"),
+                toWs.resolve(".codeagent/assumptions/" + toId + ".jsonl"));
+        copyIfExists(fromWs.resolve(".codeagent/evidence/" + fromId + ".jsonl"),
+                toWs.resolve(".codeagent/evidence/" + toId + ".jsonl"));
+    }
+
+    private static void copyIfExists(Path src, Path dst) {
+        if (!Files.exists(src)) {
+            return;
+        }
+        try {
+            Files.createDirectories(dst.getParent());
+            Files.copy(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(src.getFileName() + " 复制失败：" + e.getMessage(), e);
+        }
     }
 
     /** 原 id 就地加载历史轨迹：续写同一轨迹，不产生新会话副本；归档先移回活跃区。 */

@@ -160,11 +160,15 @@ public class AgentLoop {
         String finalText = "";
         s.interruptRequested.set(false);
         boolean gateHeld = false;
+        int unfinishedNudges = 0;
+        boolean usedToolsThisTurn = false;
+        int ledgerRevAtStart = com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id).rev();
 
         try {
             s.toolsWithdrawn = false;
             s.consecutiveFailures = 0;
             s.extra.remove("auto_excluded");
+            s.extra.remove("plan_nudged");
             s.turnStartRound = s.rounds.get();
             s.turnFiles = List.of();
             s.enterRunning();
@@ -173,6 +177,8 @@ public class AgentLoop {
             ChatMessage user = ChatMessage.user(userText);
             s.history.add(user);
             store.recordMessage(s, user, "u_" + shortId());
+            // 逐字存档：摘要压缩会物理删历史，需求原文必须另有可靠通道
+            com.codeagent.tool.builtin.Requirements.record(s.workspace, s.id, s.turnStartRound, userText);
 
             while (true) {
                 if (s.cancelled.get()) {
@@ -261,6 +267,11 @@ public class AgentLoop {
                             s.extra.put("host_tail_hash", tailHash);
                         }
                     }
+                    if (shouldNudgePlan(s, ctx, userText, turnRounds)) {
+                        wire.add(ChatMessage.user(SystemPrompts.PLAN_NUDGE));
+                        s.extra.put("plan_nudged", true);
+                        bus.emit(s.id, "plan_nudge", Map.of("round", turnRounds));
+                    }
                     resp = model.call(wire, schemas, new AgentEventListenerSink(out, messageId));
                 } catch (ModelException e) {
                     error(out, e.code(), e.getMessage());
@@ -295,10 +306,25 @@ public class AgentLoop {
 
                 if (!assistant.hasToolCalls()) {
                     if (!s.toolsWithdrawn) {
-                        reason = StopReason.completed;
+                        // 只有「本轮确实干过活」才把台账开口当作未完成：纯问答不被历史遗留项打扰
+                        boolean ledgerTouched = com.codeagent.tool.builtin.TaskLedger
+                                .load(s.workspace, s.id).rev() != ledgerRevAtStart;
+                        String open = usedToolsThisTurn || ledgerTouched ? openLedgerItems(s) : null;
+                        if (open == null) {
+                            reason = StopReason.completed;
+                        } else if (unfinishedNudges < 2 && turnRounds < maxRounds) {
+                            unfinishedNudges++;
+                            s.history.add(ChatMessage.user(SystemPrompts.completionNudge(open)));
+                            bus.emit(s.id, "ledger_gate", Map.of("open", open, "nudge", unfinishedNudges));
+                            continue;
+                        } else {
+                            // 台账还有开口：不能算 success
+                            reason = StopReason.unfinished;
+                        }
                     }
                     break;
                 }
+                usedToolsThisTurn = true;
 
                 boolean anyFailed = false;
                 boolean anyOk = false;
@@ -396,7 +422,20 @@ public class AgentLoop {
                 rp.put("currency", s.costCurrency);
             }
             rp.put("active_ms", s.activeMillis());
+            // 收尾台账行由宿主生成并追加到正文：不经过模型，无法被「总结掉」
+            com.codeagent.tool.builtin.TaskLedger.Ledger finalLedger =
+                    com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id);
+            String ledgerReport = com.codeagent.tool.builtin.TaskLedger.reportLine(finalLedger);
+            if (!ledgerReport.isEmpty()) {
+                finalText = finalText == null || finalText.isBlank()
+                        ? ledgerReport : finalText + "\n\n" + ledgerReport;
+            }
             rp.put("final_text", finalText);
+            Map<String, Object> ledgerPayload = new LinkedHashMap<>();
+            ledgerPayload.put("rev", finalLedger.rev());
+            ledgerPayload.put("tasks", finalLedger.tasks());
+            ledgerPayload.put("report", ledgerReport);
+            rp.put("ledger", ledgerPayload);
             rp.put("changed_files", new ArrayList<>(turnFiles.values()));
             if (reason.status() == ResultStatus.partial) {
                 rp.put("completed", turnDone);
@@ -406,11 +445,7 @@ public class AgentLoop {
                         com.codeagent.tool.builtin.TodoListTool.todoFile(ctx));
                 remaining.put("open_todos", todos.stream()
                         .filter(t -> !"completed".equals(String.valueOf(t.get("status")))).toList());
-                List<Map<String, Object>> tasks = com.codeagent.tool.builtin.TaskLedger.load(
-                        s.workspace, s.id).tasks();
-                remaining.put("open_tasks", tasks.stream()
-                        .filter(t -> List.of("pending", "in_progress")
-                                .contains(String.valueOf(t.get("status")))).toList());
+                remaining.put("open_tasks", com.codeagent.tool.builtin.TaskLedger.openItems(finalLedger.tasks()));
                 remaining.put("reason", reason.name());
                 rp.put("remaining", remaining);
             }
@@ -421,6 +456,62 @@ public class AgentLoop {
             }
         }
         return new Turn(reason, finalText, turnRounds);
+    }
+
+    /** 台账开口清单；全部收敛返回 null（完成闸门与最终报告共用台账这一个判据）。 */
+    private static String openLedgerItems(AgentSession s) {
+        com.codeagent.tool.builtin.TaskLedger.Ledger led =
+                com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id);
+        List<Map<String, Object>> open = com.codeagent.tool.builtin.TaskLedger.openItems(led.tasks());
+        if (open.isEmpty()) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < open.size(); i++) {
+            if (i >= 10) {
+                sb.append("- 等共 ").append(open.size()).append(" 项");
+                break;
+            }
+            Map<String, Object> t = open.get(i);
+            sb.append("- ").append(t.get("content")).append("（").append(t.get("id")).append("）");
+            String acceptance = String.valueOf(t.getOrDefault("acceptance", "")).trim();
+            if (!acceptance.isBlank()) {
+                sb.append(" 验收：").append(acceptance);
+            }
+            sb.append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    /** 多步任务却还没建台账：第二轮起注入一次计划提示（只一次，不进历史）。 */
+    private boolean shouldNudgePlan(AgentSession s, ToolContext ctx, String userText, int turnRounds) {
+        if (turnRounds != 2 || s.toolsWithdrawn || !s.mode.writesAllowed()
+                || s.extra.containsKey("plan_nudged")) {
+            return false;
+        }
+        if (!looksMultiStep(userText)) {
+            return false;
+        }
+        if (!com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id).tasks().isEmpty()) {
+            return false;
+        }
+        return registry.find(ctx, "TaskUpdate") != null;
+    }
+
+    private static boolean looksMultiStep(String text) {
+        if (text == null) {
+            return false;
+        }
+        String t = text;
+        int attach = t.indexOf("<attached_file");
+        if (attach >= 0) {
+            t = t.substring(0, attach);
+        }
+        t = t.strip();
+        if (t.isEmpty()) {
+            return false;
+        }
+        return t.length() >= 60 || t.lines().count() >= 2 || t.matches("(?s).*([1-9][.、)]|[-*•]).*");
     }
 
     /** 把本轮工具产生的文件变更并入清单（同路径后写覆盖，保留首次出现顺序）。 */

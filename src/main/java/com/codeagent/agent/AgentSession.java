@@ -51,6 +51,8 @@ public class AgentSession {
     public final Map<String, ReadState> readState = new ConcurrentHashMap<>();
     public final Map<String, String> sessionAllows = new ConcurrentHashMap<>();
     public final Map<String, String> sessionDirAllows = new ConcurrentHashMap<>();
+    /** 会话级「按工具名」放行：MCP 工具参数每次不同，按签名记会反复询问。 */
+    public final Set<String> sessionToolAllows = ConcurrentHashMap.newKeySet();
     public final Map<String, ApprovalRequest> approvals = new ConcurrentHashMap<>();
     public final Map<String, BackgroundTask> tasks = new ConcurrentHashMap<>();
     public final Map<String, SubAgentTask> subagentTasks = new ConcurrentHashMap<>();

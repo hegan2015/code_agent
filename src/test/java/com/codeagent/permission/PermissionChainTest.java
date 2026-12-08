@@ -304,6 +304,77 @@ class PermissionChainTest {
         assertThat(BashTokenizer.atoms("echo \"未闭合")).isEmpty();
     }
 
+    @Test
+    void l1AutoAllowsWorkspaceWritesOnlyWhenEnabled() {
+        AppProps props = new AppProps();
+        PermissionChain c = new PermissionChain(new com.codeagent.team.TeamOwnership(), props);
+        AgentSession session = session(temp);
+
+        PermissionDecision allow = c.evaluate(new WriteFileTool(),
+                Map.of("path", "src/A.java", "content", "x"), ctx(session));
+        assertThat(allow.verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(allow.reason).contains("L1");
+
+        props.setAutoAllowLocalWrites(false);
+        PermissionDecision ask = c.evaluate(new WriteFileTool(),
+                Map.of("path", "src/A.java", "content", "x"), ctx(session));
+        assertThat(ask.verdict).isEqualTo(PermissionDecision.Verdict.ASK);
+    }
+
+    @Test
+    void l1DoesNotWeakenSensitivePathRules() {
+        PermissionChain c = new PermissionChain(new com.codeagent.team.TeamOwnership(), new AppProps());
+        AgentSession session = session(temp);
+
+        assertThat(c.evaluate(new WriteFileTool(), Map.of("path", ".env", "content", "x"), ctx(session)).verdict)
+                .isEqualTo(PermissionDecision.Verdict.DENY);
+        assertThat(c.evaluate(new WriteFileTool(),
+                Map.of("path", "/etc/hosts", "content", "x"), ctx(session)).verdict)
+                .isEqualTo(PermissionDecision.Verdict.DENY);
+    }
+
+    @Test
+    void internalToolsAreNotAsked() {
+        AgentSession session = session(temp);
+        PermissionDecision d = chain.evaluate(new com.codeagent.tool.builtin.RecordAssumptionTool(),
+                Map.of("text", "沿用 8104 端口"), ctx(session));
+        assertThat(d.verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(d.layer).isEqualTo(50);
+    }
+
+    @Test
+    void sessionScopedMcpToolAllowedByName() {
+        AgentSession session = session(temp);
+        com.codeagent.tool.Tool mcp = new com.codeagent.tool.Tool() {
+            @Override
+            public String name() {
+                return "mcp__demo__search";
+            }
+
+            @Override
+            public Map<String, Object> spec() {
+                return Map.of();
+            }
+
+            @Override
+            public boolean readOnly() {
+                return false;
+            }
+
+            @Override
+            public com.codeagent.tool.ToolResult execute(ToolContext c, Map<String, Object> a) {
+                return com.codeagent.tool.ToolResult.ok("");
+            }
+        };
+
+        assertThat(chain.evaluate(mcp, Map.of("q", "a"), ctx(session)).verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        session.sessionToolAllows.add("mcp__demo__search");
+        PermissionDecision allowed = chain.evaluate(mcp, Map.of("q", "b"), ctx(session));
+        assertThat(allowed.verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(allowed.reason).contains("工具名");
+    }
+
     private PermissionDecision evaluateBash(AgentSession session, String command) {
         return chain.evaluate(new BashTool(new AppProps()), Map.of("command", command), ctx(session));
     }

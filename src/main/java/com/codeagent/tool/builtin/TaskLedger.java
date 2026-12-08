@@ -170,7 +170,7 @@ public final class TaskLedger {
                 String kind = text(op.get("op"));
                 switch (kind) {
                     case "add" -> add(tasks, op, round, now, notes);
-                    case "update" -> update(tasks, op, round, now, notes);
+                    case "update" -> update(ctx, tasks, op, round, now, notes);
                     case "drop" -> drop(tasks, op, round, now, notes);
                     case "reopen" -> reopen(tasks, op, round, now, notes);
                     default -> throw new LedgerException("未知 op：" + kind
@@ -211,12 +211,17 @@ public final class TaskLedger {
             requireLength(note, "note");
             task.put("note", note);
         }
+        String acceptance = text(op.get("acceptance"));
+        if (!acceptance.isBlank()) {
+            requireLength(acceptance, "acceptance");
+            task.put("acceptance", acceptance);
+        }
         tasks.add(task);
         notes.add("新增 " + task.get("id") + "：" + content);
     }
 
-    private static void update(List<Map<String, Object>> tasks, Map<String, Object> op, int round, String now,
-                               List<String> notes) {
+    private static void update(ToolContext ctx, List<Map<String, Object>> tasks, Map<String, Object> op, int round,
+                               String now, List<String> notes) {
         Map<String, Object> task = find(tasks, op);
         if ("dropped".equals(text(task.get("status")))) {
             throw new LedgerException("任务 " + task.get("id") + " 已放弃，不能用 update 修改；如需恢复请用 reopen。");
@@ -227,7 +232,20 @@ public final class TaskLedger {
             if (!STATUSES.contains(status) || "dropped".equals(status)) {
                 throw new LedgerException("status 只能是 pending / in_progress / completed；放弃任务请用 drop。");
             }
+            if ("completed".equals(status) && !"completed".equals(text(task.get("status")))) {
+                requireEvidence(ctx, task);
+                if (!text(task.get("acceptance")).isBlank()) {
+                    task.put("verified_at", now);
+                }
+            }
             task.put("status", status);
+            changed = true;
+        }
+        if (op.containsKey("acceptance")) {
+            String acceptance = text(op.get("acceptance"));
+            requireLength(acceptance, "acceptance");
+            task.put("acceptance", acceptance);
+            task.put("verified_at", "");
             changed = true;
         }
         if (op.containsKey("content")) {
@@ -252,6 +270,25 @@ public final class TaskLedger {
         task.put("updated_round", round);
         task.put("updated_at", now);
         notes.add("更新 " + task.get("id") + "：" + task.get("status") + " · " + task.get("content"));
+    }
+
+    /**
+     * 完成闸门：声明了 acceptance 的任务，必须有「同一条验收命令最近一次跑通」的证据，
+     * 否则拒绝 completed。没有证据的「做完了」正是「说 5 做 3」的来源。
+     */
+    private static void requireEvidence(ToolContext ctx, Map<String, Object> task) {
+        String acceptance = text(task.get("acceptance"));
+        if (acceptance.isBlank()) {
+            return;
+        }
+        String id = String.valueOf(task.get("id"));
+        if (Evidence.passed(ctx.session.workspace, ctx.sessionId(), id, acceptance)) {
+            return;
+        }
+        throw new LedgerException("任务 " + id + " 声明了验收命令「" + acceptance
+                + "」，但台账里没有该命令最近一次跑通的记录，不能标记 completed。"
+                + "请先用 VerifyItem 执行这条命令（item_id=" + id + "），通过后再 update；"
+                + "确实无法完成请用 drop 并写明 reason。");
     }
 
     private static void drop(List<Map<String, Object>> tasks, Map<String, Object> op, int round, String now,
@@ -332,6 +369,8 @@ public final class TaskLedger {
         t.put("content", content);
         t.put("status", status);
         t.put("note", "");
+        t.put("acceptance", "");
+        t.put("verified_at", "");
         t.put("source", source);
         t.put("drop_reason", "");
         t.put("created_round", round);
@@ -418,6 +457,8 @@ public final class TaskLedger {
         String status = text(raw.get("status"));
         t.put("status", STATUSES.contains(status) ? status : "pending");
         t.put("note", text(raw.get("note")));
+        t.put("acceptance", text(raw.get("acceptance")));
+        t.put("verified_at", text(raw.get("verified_at")));
         t.put("source", text(raw.get("source")));
         t.put("drop_reason", text(raw.get("drop_reason")));
         t.put("created_round", number(raw.get("created_round")));
@@ -480,6 +521,49 @@ public final class TaskLedger {
         return sb.toString().trim();
     }
 
+    /** 未收敛项：pending + in_progress。完成闸门、尾注入、最终报告共用同一判据。 */
+    public static List<Map<String, Object>> openItems(List<Map<String, Object>> tasks) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> t : tasks) {
+            String status = text(t.get("status"));
+            if ("pending".equals(status) || "in_progress".equals(status)) {
+                out.add(t);
+            }
+        }
+        return out;
+    }
+
+    /** 宿主生成的收尾台账行，追加到最终文本；不经过模型，无法被「总结掉」。 */
+    public static String reportLine(Ledger led) {
+        if (led.tasks().isEmpty()) {
+            return "";
+        }
+        int completed = 0;
+        int dropped = 0;
+        List<String> open = new ArrayList<>();
+        List<String> abandoned = new ArrayList<>();
+        for (Map<String, Object> t : led.tasks()) {
+            String status = text(t.get("status"));
+            if ("completed".equals(status)) {
+                completed++;
+            } else if ("dropped".equals(status)) {
+                dropped++;
+                abandoned.add(t.get("content") + "（" + text(t.get("drop_reason")) + "）");
+            } else {
+                open.add(t.get("content") + "（" + t.get("id") + "）");
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("台账核对：共 ").append(led.tasks().size()).append(" 项，完成 ").append(completed);
+        if (!open.isEmpty()) {
+            sb.append("，未完成 ").append(open.size()).append(" 项：").append(String.join("；", open));
+        }
+        if (dropped > 0) {
+            sb.append("，放弃 ").append(dropped).append(" 项：").append(String.join("；", abandoned));
+        }
+        return sb.toString();
+    }
+
     private static String countsLine(List<Map<String, Object>> tasks) {
         int pending = 0, inProgress = 0, completed = 0, dropped = 0;
         for (Map<String, Object> t : tasks) {
@@ -505,6 +589,10 @@ public final class TaskLedger {
                 String note = text(t.get("note"));
                 if (!note.isBlank()) {
                     sb.append(" 备注：").append(note);
+                }
+                String acceptance = text(t.get("acceptance"));
+                if (!acceptance.isBlank()) {
+                    sb.append(" 验收：").append(acceptance);
                 }
                 sb.append('\n');
             }

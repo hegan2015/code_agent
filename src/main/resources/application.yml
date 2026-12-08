@@ -42,6 +42,8 @@ codeagent:
   headless: false
   # 新建会话缺省权限模式：ASK=兜底询问 / AUTO=免兜底询问（deny 与高危仍生效）
   default-mode: ${CODEAGENT_DEFAULT_MODE:ASK}
+  # ASK 模式下工作区内 L1 写入（可回滚的 WriteFile/EditFile）免询问；false 恢复逐条审批
+  auto-allow-local-writes: ${CODEAGENT_AUTO_ALLOW_LOCAL_WRITES:true}
   pricing-file: ${user.home}/.config/code-agent/pricing.json
 
 logging:

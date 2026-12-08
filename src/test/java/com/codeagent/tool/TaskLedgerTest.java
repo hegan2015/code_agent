@@ -1,6 +1,7 @@
 package com.codeagent.tool;
 
 import com.codeagent.agent.AgentSession;
+import com.codeagent.tool.builtin.Evidence;
 import com.codeagent.tool.builtin.TaskLedger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -151,6 +152,42 @@ class TaskLedgerTest {
         assertTrue(Files.exists(ws.resolve(".codeagent/todos.json")), "迁移不删原文件");
         Files.delete(TaskLedger.file(ws, "s1"));
         assertTrue(TaskLedger.load(ws, "s1").tasks().isEmpty(), "标记后不再重复迁移");
+    }
+
+    @Test
+    void completionRequiresPassingEvidenceWhenAcceptanceDeclared() {
+        ToolContext ctx = ctx("s1");
+        TaskLedger.Applied a = TaskLedger.apply(ctx, List.of(
+                op("add", "content", "跑测试", "acceptance", "mvn -q test")));
+        String id = String.valueOf(a.tasks().get(0).get("id"));
+
+        TaskLedger.LedgerException e = assertThrows(TaskLedger.LedgerException.class,
+                () -> TaskLedger.apply(ctx, List.of(op("update", "id", id, "status", "completed"))));
+        assertTrue(e.getMessage().contains("VerifyItem"), "没有证据的 completed 必须指路 VerifyItem");
+
+        Evidence.record(ctx, id, "mvn -q test", false, "exit_code=1");
+        assertThrows(TaskLedger.LedgerException.class,
+                () -> TaskLedger.apply(ctx, List.of(op("update", "id", id, "status", "completed"))),
+                "失败证据不算通过");
+
+        Evidence.record(ctx, id, "mvn -q test", true, "exit_code=0");
+        TaskLedger.Applied done = TaskLedger.apply(ctx, List.of(op("update", "id", id, "status", "completed")));
+        assertEquals("completed", done.tasks().get(0).get("status"));
+        assertFalse(String.valueOf(done.tasks().get(0).get("verified_at")).isBlank());
+    }
+
+    @Test
+    void changingAcceptanceInvalidatesOldEvidence() {
+        ToolContext ctx = ctx("s1");
+        TaskLedger.Applied a = TaskLedger.apply(ctx, List.of(
+                op("add", "content", "跑测试", "acceptance", "mvn -q test")));
+        String id = String.valueOf(a.tasks().get(0).get("id"));
+        Evidence.record(ctx, id, "mvn -q test", true, "exit_code=0");
+        TaskLedger.apply(ctx, List.of(op("update", "id", id, "acceptance", "mvn -q -Dtest=X test")));
+
+        assertThrows(TaskLedger.LedgerException.class,
+                () -> TaskLedger.apply(ctx, List.of(op("update", "id", id, "status", "completed"))),
+                "换了验收命令，旧证据失效，必须重新验收");
     }
 
     @Test

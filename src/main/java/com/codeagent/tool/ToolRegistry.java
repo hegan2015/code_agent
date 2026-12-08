@@ -25,10 +25,11 @@ public class ToolRegistry {
 
     /** 收窄永不摘掉的元工具，否则会话会把自己锁死。 */
     private static final Set<String> META_TOOLS = Set.of(
-            "LoadSkill", "ReadSkillResource", "ReloadSkills", "SearchSkills", "ApprovalQuery");
+            "LoadSkill", "ReadSkillResource", "ReloadSkills", "SearchSkills", "ApprovalQuery",
+            "RecordAssumption", "VerifyItem");
 
     /** 只读/计划模式下不出现在 schema 里的写工具：省 token，且这些模式本就无法落盘。 */
-    private static final Set<String> WRITE_TOOLS = Set.of("WriteFile", "EditFile");
+    private static final Set<String> WRITE_TOOLS = Set.of("WriteFile", "EditFile", "VerifyItem");
 
     private final org.springframework.beans.factory.ObjectProvider<ToolProvider> providerSource;
     private volatile List<ToolProvider> cached;
