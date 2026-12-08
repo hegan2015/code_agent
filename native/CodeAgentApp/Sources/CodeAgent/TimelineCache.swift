@@ -66,22 +66,14 @@ enum TimelineCache {
             turnStartRound: int(obj["turn_start_round"]),
             compactAggIndex: int(obj["compact_agg"]),
             savedAt: Date(timeIntervalSince1970: (double(obj["saved_at"]) ?? 0) / 1000),
-            turnFiles: (obj["turn_files"] as? [[String: Any]] ?? []).map { t in
-                TurnFile(path: string(t["path"]) ?? "", add: int(t["add"]) ?? 0, del: int(t["del"]) ?? 0,
-                         before: string(t["before"]), after: string(t["after"]),
-                         kind: string(t["kind"]) ?? "")
-            },
+            turnFiles: (obj["turn_files"] as? [[String: Any]] ?? []).map(turnFile),
             turnSteps: (obj["turn_steps"] as? [[String: Any]] ?? []).map(step),
             turnTasks: (obj["turn_tasks"] as? [[String: Any]] ?? []).map(step),
             turnHistory: (obj["turn_history"] as? [[String: Any]] ?? []).map { t in
                 TurnChangeSet(time: string(t["time"]) ?? "",
                               rounds: int(t["rounds"]) ?? 0,
                               endRound: int(t["end_round"]) ?? 0,
-                              files: (t["files"] as? [[String: Any]] ?? []).map { f in
-                                  TurnFile(path: string(f["path"]) ?? "", add: int(f["add"]) ?? 0,
-                                           del: int(f["del"]) ?? 0, before: string(f["before"]),
-                                           after: string(f["after"]), kind: string(f["kind"]) ?? "")
-                              })
+                              files: (t["files"] as? [[String: Any]] ?? []).map(turnFile))
             })
     }
 
@@ -179,6 +171,19 @@ enum TimelineCache {
         return d
     }
 
+    /// 旧缓存可能带的是服务端 churn 口径：有正文就按详情同一份 diff 重算
+    private static func turnFile(_ t: [String: Any]) -> TurnFile {
+        var f = TurnFile(path: string(t["path"]) ?? "", add: int(t["add"]) ?? 0, del: int(t["del"]) ?? 0,
+                         before: string(t["before"]), after: string(t["after"]),
+                         kind: string(t["kind"]) ?? "")
+        if let b = f.before, let a = f.after {
+            let c = DiffViewer.counts(b, a)
+            f.add = c.add
+            f.del = c.del
+        }
+        return f
+    }
+
     // MARK: - 解码
 
     private static func decode(_ d: [String: Any]) -> TimelineItem? {
@@ -197,11 +202,7 @@ enum TimelineCache {
             collapsed: (d["collapsed"] as? Bool) ?? false,
             resulted: (d["resulted"] as? Bool) ?? false,
             subID: string(d["sub_id"]),
-            turnFilesSnap: (d["turn_files"] as? [[String: Any]] ?? []).map { t in
-                TurnFile(path: string(t["path"]) ?? "", add: int(t["add"]) ?? 0, del: int(t["del"]) ?? 0,
-                         before: string(t["before"]), after: string(t["after"]),
-                         kind: string(t["kind"]) ?? "")
-            },
+            turnFilesSnap: (d["turn_files"] as? [[String: Any]] ?? []).map(turnFile),
             toolName: string(d["tool"]),
             toolUseID: string(d["tool_use_id"]),
             roundNo: int(d["round"]) ?? 0,

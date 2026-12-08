@@ -52,6 +52,9 @@ struct TurnFile: Identifiable, Equatable {
     /// 后端 change.kind（created/modified）：没有 before 快照时也能区分新增与修改
     var kind: String = ""
 
+    /// 行数是否可由正文现算：没有 before/after 的还原清单不显示 ±（比 0 行更诚实）
+    var hasStat: Bool { before != nil && after != nil }
+
     var created: Bool {
         if !kind.isEmpty { return kind == "created" }
         return (before ?? "").isEmpty
@@ -215,6 +218,8 @@ struct UIState {
     var fileContent = ""
     var denyTarget: String?
     var denyReason = ""
+    // 审批托盘内容高度：超过上限时托盘自己滚动，保证允许/拒绝按钮和输入区都在窗口内
+    var approvalTrayH: CGFloat = 0
     var baseURLDraft = ""
     var tokenDraft = ""
     var keychainAccounts: [String] = []
@@ -792,9 +797,22 @@ final class AppState {
             snapshot = s
             // B/S syncSnapshot：台账快照是跨轮全量，按 turn_start_round 过滤后再给本轮概览
             if let tr = s["turn_start_round"].int { turnStartRound = tr }
-            // 本轮变更文件由后端按轨迹固化：重启/续传后概览与结果卡仍是同一份
+            // 本轮变更文件由后端按轨迹固化清单（path/kind，不含行数）：
+            // 快照刷新不能把本轮已带的正文冲掉，行数由正文现算
             let tf = Self.fileList(s["turn_files"])
-            if !tf.isEmpty { turnFiles = tf }
+            if !tf.isEmpty {
+                let prev = Dictionary(turnFiles.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+                turnFiles = tf.map { f in
+                    var g = f
+                    if let old = prev[f.path] {
+                        g.before = old.before ?? g.before
+                        g.after = old.after ?? g.after
+                        if g.kind.isEmpty { g.kind = old.kind }
+                    }
+                    Self.recount(&g)
+                    return g
+                }
+            }
             let rows = s["tasks"].array
             if !rows.isEmpty {
                 tasks = rows.map { TurnStep(status: $0["status"].text, text: $0["content"].text,
@@ -954,11 +972,21 @@ final class AppState {
             }
             // 轮末把本轮变更固化成历史范围，供改动面板切换（对应 B/S turnChanges）
             // result 事件的 rounds=会话绝对轮次、turn_rounds=本轮轮数，回放与直播同源
-            // changed_files 是服务端按轮固化的权威清单：客户端重启/续传后也能还原同一份
+            // changed_files 是服务端按轮固化的清单成员（path/kind），不含行数；
+            // 合并时保留本轮工具结果已带的 before/after，行数由正文现算，列表与详情同源
             if let auth = Self.turnFiles(from: p) {
-                turnFiles = auth
+                let prev = Dictionary(turnFiles.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
+                turnFiles = auth.map { f in
+                    var g = f
+                    if let old = prev[f.path] {
+                        g.before = old.before ?? g.before
+                        g.after = old.after ?? g.after
+                    }
+                    Self.recount(&g)
+                    return g
+                }
                 if let idx = timeline.lastIndex(where: { $0.event == "result" }) {
-                    timeline[idx].turnFilesSnap = auth
+                    timeline[idx].turnFilesSnap = turnFiles
                 }
             }
             if !turnFiles.isEmpty {
@@ -1013,18 +1041,19 @@ final class AppState {
             let ch = p["change"]
             if ch.exists, !ch["path"].text.isEmpty {
                 let path = ch["path"].text
-                let (add, del) = TimelineItem.lineChangeStat(ch["before"].string ?? "", ch["after"].string ?? "")
                 let kind = ch["kind"].text
                 if let i = turnFiles.firstIndex(where: { $0.path == path }) {
-                    turnFiles[i].add = add
-                    turnFiles[i].del = del
-                    turnFiles[i].before = ch["before"].string
-                    turnFiles[i].after = ch["after"].string
+                    // 累计本轮首写前 → 末写后；行数每次按这对正文现算，与详情同一份 diff
+                    if turnFiles[i].before == nil { turnFiles[i].before = ch["before"].string }
+                    turnFiles[i].after = ch["after"].string ?? turnFiles[i].after
                     if !kind.isEmpty { turnFiles[i].kind = kind }
+                    Self.recount(&turnFiles[i])
                 } else {
-                    turnFiles.append(TurnFile(path: path, add: add, del: del,
-                                              before: ch["before"].string, after: ch["after"].string,
-                                              kind: kind))
+                    var f = TurnFile(path: path, add: 0, del: 0,
+                                     before: ch["before"].string, after: ch["after"].string,
+                                     kind: kind)
+                    Self.recount(&f)
+                    turnFiles.append(f)
                 }
             }
         case "user_message":
@@ -1046,7 +1075,7 @@ final class AppState {
                             text: $0["content"].text.isEmpty ? $0["title"].text : $0["content"].text) }
     }
 
-    /// result / 快照里的文件清单（path/kind/add/del）：行数由后端统一口径给出
+    /// result / 快照里的文件清单（path/kind）：行数已不随清单下发，由正文现算
     private static func turnFiles(from p: J) -> [TurnFile]? {
         guard p["changed_files"].exists else { return nil }
         return fileList(p["changed_files"])
@@ -1057,9 +1086,18 @@ final class AppState {
             let path = f["path"].text
             guard !path.isEmpty else { return nil }
             let kind = f["kind"].text
-            return TurnFile(path: path, add: f["add"].intOr(0), del: f["del"].intOr(0),
+            return TurnFile(path: path, add: 0, del: 0,
                             before: kind == "created" ? "" : nil, after: nil, kind: kind)
         }
+    }
+
+    /// 清单行数 = 详情头部同一份 diff 的结果：有正文就现算，两处不可能不一致。
+    /// 没有正文（重启后仅剩服务端清单）时保持 add/del 不变，由视图按 hasStat 隐藏
+    private static func recount(_ f: inout TurnFile) {
+        guard let b = f.before, let a = f.after else { return }
+        let c = DiffViewer.counts(b, a)
+        f.add = c.add
+        f.del = c.del
     }
 
     private func appendTimeline(_ name: String, _ p: J) {
@@ -1420,7 +1458,10 @@ final class AppState {
     func showItemDiff(_ it: TimelineItem) {
         let ch = it.payload["change"]
         let path = it.changePath ?? (ch.exists ? ch["path"].text : (it.filePath ?? ""))
-        ui.chgScope = -1
+        // 非 git 工作区（或已经在事件快照范围）里 -1 没有 diff 视图：
+        // 继续留在快照范围，内容用刚投喂的本次事件写前/写后，别被空态吞掉
+        let snapshotMode = ui.chgScope == -2 || ui.changesMeta?["is_repo"].boolOr() == false
+        ui.chgScope = snapshotMode ? -2 : -1
         ui.tab = 3
         ui.changePath = path
         var before = it.before ?? ""
@@ -1761,6 +1802,16 @@ final class AppState {
     private func historyFullSource(_ path: String, scope: Int? = nil) async {
         let idx = scope ?? ui.chgScope
         guard let id = selectedID, idx >= 0, idx < turnHistory.count else { return }
+        // 本轮工具结果自带完整写前/写后正文时直接用：与清单行数同一来源，
+        // 不再拿快照重构（快照会夹带 Bash 直改/后续轮次的状态，数字对不上）
+        if let f = turnHistory[idx].files.first(where: { $0.path == path }),
+           let b = f.before, let a = f.after, b != a {
+            guard ui.changePath == path else { return }
+            ui.changeBefore = b
+            ui.changeAfter = a
+            notice = "整份源文件对比（本轮首次写入前 → 最后一次写入后，与清单行数同源）"
+            return
+        }
         let endRound = turnHistory[idx].endRound
         let startRound = idx + 1 < turnHistory.count ? turnHistory[idx + 1].endRound : 0
         guard endRound > 0 else { return }
@@ -1788,19 +1839,31 @@ final class AppState {
                 before = await realContent(prev)
             }
         }
-        // after = 本轮最后一次写入之后的第一份快照（= 下次写入前的内容）；无则取当前文件（已删除→空）
+        // after = 本轮最后一次写入后的落盘状态：
+        //   1) 本轮内后续写入的写前快照（精确，等于该次写入刚落盘的内容）；
+        //   2) 本轮之后第一份快照（可能夹带两轮之间的工具外改动）；
+        //   3) 只有最近一轮才用当前文件内容兜底。
         var after: String?
-        if let nxt = cps.first(where: { $0 > lastWrite }) {
+        if let nxt = cps.first(where: { $0 > lastWrite && $0 <= endRound }) {
             after = await realContent(nxt)
         }
-        if after == nil {
+        if after == nil, let later = cps.first(where: { $0 > endRound }) {
+            after = await realContent(later)
+        }
+        if after == nil && idx == 0 {
             after = (try? await backend.fileContent(id, path: path))?["content"].string
         }
         guard ui.changePath == path else { return }
         if let b = before, let a = after, b != a {
             ui.changeBefore = b
             ui.changeAfter = a
-            notice = "已加载整份源文件对比（第 \(firstWrite) 轮写前快照 → 第 \(lastWrite) 轮写后）"
+            // 正文补全后回写行：行数随正文现算，列表与详情保持同一口径
+            if let i = turnHistory[idx].files.firstIndex(where: { $0.path == path }) {
+                turnHistory[idx].files[i].before = b
+                turnHistory[idx].files[i].after = a
+                Self.recount(&turnHistory[idx].files[i])
+            }
+            notice = "整份源文件对比（第 \(firstWrite) 轮写前快照 → 第 \(lastWrite) 轮写后；工具外改动也会计入）"
         } else {
             notice = "该文件写前快照正文已被省略或文件已删除，保留事件级差异"
         }

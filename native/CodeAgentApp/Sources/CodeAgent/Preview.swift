@@ -289,7 +289,7 @@ struct DiffViewer: View {
     var resetKey: String = ""
 
     var body: some View {
-        let rows = Self.cachedBuild(before, after, onlyChanged: onlyChanged)
+        let rows = Self.cachedBuild(before, after, mode: mode, onlyChanged: onlyChanged)
         VStack(alignment: .leading, spacing: 0) {
             header(rows)
             // 只纵向滚动：横向滚动的容器里行宽会塌成最小固有宽度，长行被挤成窄条反复折行
@@ -320,18 +320,53 @@ struct DiffViewer: View {
         return c
     }()
 
-    static func cachedBuild(_ a: String, _ b: String, onlyChanged: Bool) -> [DiffLine] {
-        let key = "\(a.count):\(a.hashValue):\(b.count):\(b.hashValue):\(onlyChanged)" as NSString
+    static func cachedBuild(_ a: String, _ b: String, mode: DiffMode, onlyChanged: Bool) -> [DiffLine] {
+        let key = "\(a.count):\(a.hashValue):\(b.count):\(b.hashValue):\(mode.rawValue):\(onlyChanged)" as NSString
         if let hit = rowsCache.object(forKey: key) { return hit.rows }
-        var out = build(a, b)
+        var out = mode == .split ? build(a, b) : unified(a, b)
         if onlyChanged { out = out.filter { $0.mark != " " } }
         rowsCache.setObject(RowsBox(out), forKey: key)
         return out
     }
 
+    /// 行内模式：原始 -/+ 逐行展示（配对会把新增行吞掉，只看到旧行）
+    static func unified(_ a: String, _ b: String) -> [DiffLine] {
+        var out: [DiffLine] = []
+        var ln = 0, rn = 0
+        for (i, pair) in rows(a, b).enumerated() {
+            let (m, t) = pair
+            var d: DiffLine
+            switch m {
+            case "-":
+                ln += 1
+                d = DiffLine(mark: "-", left: t, right: "", leftNo: ln, rightNo: nil)
+            case "+":
+                rn += 1
+                d = DiffLine(mark: "+", left: "", right: t, leftNo: nil, rightNo: rn)
+            default:
+                ln += 1; rn += 1
+                d = DiffLine(mark: " ", left: t, right: t, leftNo: ln, rightNo: rn)
+            }
+            d.seq = i
+            out.append(d)
+        }
+        return out
+    }
+
+    /// 增删行数：按左右行号统计（并排模式配对行 mark 只有 "-"，按 mark 数会把新增漏掉）
+    static func counts(_ rows: [DiffLine]) -> (add: Int, del: Int) {
+        (rows.filter { $0.mark != " " && $0.rightNo != nil }.count,
+         rows.filter { $0.mark != " " && $0.leftNo != nil }.count)
+    }
+
+    /// 清单行数的唯一口径：与本视图头部用同一份缓存 diff 计算
+    static func counts(_ before: String, _ after: String) -> (add: Int, del: Int) {
+        counts(cachedBuild(before, after, mode: .unified, onlyChanged: false))
+    }
+
     private func header(_ rows: [DiffLine]) -> some View {
-        let add = rows.filter { $0.mark == "+" }.count
-        let del = rows.filter { $0.mark == "-" }.count
+        let c = Self.counts(rows)
+        let add = c.add, del = c.del
         return HStack(spacing: DS.gapS) {
             Image(systemName: "plusminus.circle").font(.system(size: 11)).foregroundStyle(DS.dim)
             Text("+\(add)").font(DS.mono(11, .bold)).foregroundStyle(DS.addText2)
@@ -406,27 +441,48 @@ struct DiffViewer: View {
         }
     }
 
-    /// LCS 行级 diff；超大输入退化为整块对照，避免卡 UI
+    /// LCS 行级 diff；先剥公共前后缀：整份源文件通常只动几行，
+    /// 不剥前缀直接算 O(n×m) 必超限，会退化成「整文件删除 + 整文件新增」
     static func rows(_ a: String, _ b: String) -> [(String, String)] {
-        let xs = a.components(separatedBy: "\n")
-        let ys = b.components(separatedBy: "\n")
-        if xs.count * ys.count > 250_000 {
+        // 空正文是 0 行：split 会得到 [""]，新建/删除文件就会被算出一条幻觉增删
+        let xs = a.isEmpty ? [] : a.components(separatedBy: "\n")
+        let ys = b.isEmpty ? [] : b.components(separatedBy: "\n")
+        var head = 0
+        while head < xs.count && head < ys.count && xs[head] == ys[head] { head += 1 }
+        var tail = 0
+        while tail < xs.count - head && tail < ys.count - head
+            && xs[xs.count - 1 - tail] == ys[ys.count - 1 - tail] { tail += 1 }
+        var out: [(String, String)] = []
+        out.reserveCapacity(xs.count + ys.count)
+        for i in 0..<head { out.append((" ", xs[i])) }
+        out.append(contentsOf: lcs(Array(xs[head..<(xs.count - tail)]), Array(ys[head..<(ys.count - tail)])))
+        for i in (xs.count - tail)..<xs.count { out.append((" ", xs[i])) }
+        return out
+    }
+
+    /// 中段 LCS；仍超限时整块对照，避免卡 UI
+    private static func lcs(_ xs: [String], _ ys: [String]) -> [(String, String)] {
+        if xs.isEmpty { return ys.map { ("+", $0) } }
+        if ys.isEmpty { return xs.map { ("-", $0) } }
+        if xs.count * ys.count > 1_000_000 {
             return [("-", "（改动过大，显示原文）")] + xs.map { ("-", $0) }
                 + [("+", "（新内容）")] + ys.map { ("+", $0) }
         }
-        var dp = [[Int]](repeating: [Int](repeating: 0, count: ys.count + 1), count: xs.count + 1)
-        if !xs.isEmpty && !ys.isEmpty {
-            for i in stride(from: xs.count - 1, through: 0, by: -1) {
-                for j in stride(from: ys.count - 1, through: 0, by: -1) {
-                    dp[i][j] = xs[i] == ys[j] ? dp[i + 1][j + 1] + 1 : max(dp[i + 1][j], dp[i][j + 1])
-                }
+        // 一维展开：[[Int]] 逐格下标检查太慢，1M 格在主线程也要压到几十毫秒
+        let w = ys.count + 1
+        var dp = [Int](repeating: 0, count: (xs.count + 1) * w)
+        for i in stride(from: xs.count - 1, through: 0, by: -1) {
+            let row = i * w
+            let next = (i + 1) * w
+            for j in stride(from: ys.count - 1, through: 0, by: -1) {
+                dp[row + j] = xs[i] == ys[j] ? dp[next + j + 1] + 1 : max(dp[next + j], dp[row + j + 1])
             }
         }
         var out: [(String, String)] = []
         var i = 0, j = 0
         while i < xs.count && j < ys.count {
             if xs[i] == ys[j] { out.append((" ", xs[i])); i += 1; j += 1 }
-            else if dp[i + 1][j] >= dp[i][j + 1] { out.append(("-", xs[i])); i += 1 }
+            else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] { out.append(("-", xs[i])); i += 1 }
             else { out.append(("+", ys[j])); j += 1 }
         }
         while i < xs.count { out.append(("-", xs[i])); i += 1 }

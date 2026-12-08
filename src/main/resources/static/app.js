@@ -430,10 +430,11 @@ function summarizeFileChanges(items) {
   });
   let added = 0, removed = 0;
   const files = [...netChanges.values()].map((change) => {
+    const hasStat = change.before != null && change.after != null;
     const stat = changeStats(change.before, change.after);
     added += stat.added;
     removed += stat.removed;
-    return Object.assign({}, change, stat);
+    return Object.assign({}, change, stat, { hasStat: hasStat });
   });
   /* 同一路径失败后又改成功，只算失败尝试，不算失败文件。 */
   const failedPaths = new Set(failedItems.filter((item) => !netChanges.has(item._path)).map((item) => item._path));
@@ -447,7 +448,8 @@ function updateAgentStep(step) {
   step._label.title = step._label.textContent;
   step._add.textContent = '+' + stats.added;
   step._del.textContent = '−' + stats.removed;
-  step._stats.classList.remove('hidden');
+  // 没有正文（超过 1MB 被截断）时不出 ±：0 行比不显示更误导
+  step._stats.classList.toggle('hidden', !stats.files.some((f) => f.hasStat));
   step._badge.textContent = stats.running ? '运行中' : stats.failed ? stats.failed + ' 失败'
     : stats.count ? stats.count + ' 成功' : '已完成';
   step._badge.className = 'badge ' + (stats.running ? '' : stats.failed ? 'fail' : 'ok');
@@ -579,7 +581,10 @@ function renderTurnSummaryFiles(files) {
       file.kind === 'created' ? '新增' : '修改'));
     const path = el('span', 'summary-file-path', file.path);
     path.title = '在变更窗口中查看完整对比：' + file.path;
-    row.append(path, el('span', 'change-stat add', '+' + file.added), el('span', 'change-stat del', '−' + file.removed));
+    row.append(path);
+    if (file.hasStat !== false) {
+      row.append(el('span', 'change-stat add', '+' + file.added), el('span', 'change-stat del', '−' + file.removed));
+    }
     row.onclick = () => { closeTurnSummary(); openChangesPanel(file.path); };
     list.appendChild(row);
   });
@@ -609,7 +614,7 @@ function updateTurnSummary() {
     : S.turnFinished ? '本轮无文件变更' : stats.failed ? '文件修改失败' : '暂无文件变更';
   $('turnSummaryAdd').textContent = '+' + stats.added;
   $('turnSummaryDel').textContent = '−' + stats.removed;
-  $('turnSummaryStats').classList.toggle('hidden', stats.count === 0);
+  $('turnSummaryStats').classList.toggle('hidden', stats.count === 0 || !stats.files.some((f) => f.hasStat));
   $('turnSummaryState').textContent = failures ? failures + ' 失败'
     : !S.hasTools ? '就绪' : S.turnFinished ? '已完成' : '运行中';
   const tasksEl = $('turnSummaryTasks');
@@ -704,7 +709,9 @@ function collectTurnChanges() {
   const failedOnly = failed.filter((f) => !net.has(f.path));
   const files = [...net.values()].map((f) => {
     const attempts = failedAt.get(f.path) || 0;
-    return Object.assign(f, changeStats(f.change.before, f.change.after), attempts ? { failedAttempts: attempts } : {});
+    const hasStat = f.change.before != null && f.change.after != null;
+    return Object.assign(f, changeStats(f.change.before, f.change.after), { hasStat: hasStat },
+      attempts ? { failedAttempts: attempts } : {});
   });
   const added = files.reduce((n, f) => n + f.added, 0);
   const removed = files.reduce((n, f) => n + f.removed, 0);
@@ -795,7 +802,7 @@ function renderChangesPanel() {
   const fileToolCalls = S.stepList.reduce((n, step) => n + step._list.querySelectorAll('.change-item').length, 0);
   chip('工具', historical ? snap.toolCount : S.turnTools.size + fileToolCalls);
   chip('文件', changes.files.length);
-  if (changes.files.length) {
+  if (changes.files.some((f) => f.hasStat)) {
     const diffChip = el('span', 'chg-chip');
     diffChip.appendChild(el('span', 'change-stat add', '+' + changes.added));
     diffChip.appendChild(el('span', 'change-stat del', '−' + changes.removed));
@@ -807,7 +814,8 @@ function renderChangesPanel() {
   changes.files.forEach((f) => rows.push({
     path: f.path, kind: f.change.kind === 'created' ? 'created' : 'modified',
     label: f.change.kind === 'created' ? '新增' : '修改',
-    add: f.added, del: f.removed, selectable: true, attempts: f.failedAttempts || 0
+    add: f.added, del: f.removed, hasStat: f.hasStat !== false,
+    selectable: true, attempts: f.failedAttempts || 0
   }));
   changes.running.forEach((r) => {
     if (!rows.some((x) => x.path === r.path)) rows.push({ path: r.path, kind: 'running', label: '进行中', selectable: false });
@@ -850,7 +858,7 @@ function renderChangesPanel() {
       r.kind === 'running' ? '写入中…'
         : '点击查看完整对比' + (r.attempts ? ' · 含 ' + r.attempts + ' 次失败尝试' : '')));
     rowEl.appendChild(main);
-    if (r.add != null) {
+    if (r.add != null && r.hasStat) {
       const statsEl = el('span', 'chg-file-stats');
       statsEl.appendChild(el('span', 'change-stat add', '+' + r.add));
       statsEl.appendChild(el('span', 'change-stat del', '−' + r.del));
@@ -1016,33 +1024,8 @@ function renderChangesDiff(changes) {
   previewBtn.classList.remove('hidden');
   previewBtn.onclick = () => { closeChangesPanel(); jumpToPreview(rec.path); };
   const change = rec.change;
-  if (change.before == null || change.after == null) {
-    meta.appendChild(el('span', 'diff-warning', change.before_truncated || change.after_truncated
-      ? '文件超过 1MB，无法展示完整对比。' : '缺少修改前内容，仅能查看当前文件。'));
+  if (!paintDiff(meta, body, change, S.chg.mode, '，全文请用文件预览')) {
     body.appendChild(el('div', 'chg-empty', '可点击「打开文件预览」查看当前内容。'));
-    return;
-  }
-  const d = diffLineArrays(change.before, change.after);
-  const removed = Math.max(0, d.aEnd - d.prefix);
-  const added = Math.max(0, d.bEnd - d.prefix);
-  meta.appendChild(el('span', 'diff-stat del', '−' + removed));
-  meta.appendChild(el('span', 'diff-stat add', '+' + added));
-  meta.appendChild(el('span', 'diff-note', change.snippet ? '编辑片段对比'
-    : change.kind === 'created' ? '新建文件' : '修改前后对比'));
-  if (S.chg.mode === 'full') {
-    if (d.a.length > CHG_LINE_CAP || d.b.length > CHG_LINE_CAP) {
-      meta.appendChild(el('span', 'diff-warning', '已显示前 ' + CHG_LINE_CAP + ' 行（共 '
-        + d.a.length + ' / ' + d.b.length + ' 行），全文请用文件预览'));
-    }
-    body.appendChild(diffPane('修改前', d.a.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.aEnd, CHG_LINE_CAP), 'del', 1));
-    body.appendChild(diffPane('修改后', d.b.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.bEnd, CHG_LINE_CAP), 'add', 1));
-  } else {
-    const start = Math.max(0, d.prefix - CHG_CONTEXT);
-    const aEnd = Math.min(d.a.length, d.aEnd + CHG_CONTEXT);
-    const bEnd = Math.min(d.b.length, d.bEnd + CHG_CONTEXT);
-    meta.appendChild(el('span', 'diff-note', '仅变更附近 ' + CHG_CONTEXT + ' 行上下文'));
-    body.appendChild(diffPane('修改前', d.a.slice(start, aEnd), d.prefix - start, d.aEnd - start, 'del', start + 1));
-    body.appendChild(diffPane('修改后', d.b.slice(start, bEnd), d.prefix - start, d.bEnd - start, 'add', start + 1));
   }
 }
 function syncChgMode() {
@@ -1083,8 +1066,10 @@ function resultChangesBlock(files) {
     const path = el('span', 'result-change-path', file.path);
     path.title = '在变更窗口中查看完整对比：' + file.path;
     row.appendChild(path);
-    row.appendChild(el('span', 'change-stat add', '+' + file.added));
-    row.appendChild(el('span', 'change-stat del', '−' + file.removed));
+    if (file.hasStat !== false) {
+      row.appendChild(el('span', 'change-stat add', '+' + file.added));
+      row.appendChild(el('span', 'change-stat del', '−' + file.removed));
+    }
     row.onclick = () => openChangesPanel(file.path);
     list.appendChild(row);
   });
@@ -1220,10 +1205,12 @@ function updateFileToolResult(item, p) {
     S.changes[item._path] = item._change;
     item._compare.disabled = false;
     item._compare.title = change.before == null ? '查看文件内容' : '查看修改前后对比';
-    const stat = changeStats(change.before, change.after);
-    item._stat.classList.remove('hidden');
-    item._stat.querySelector('.add').textContent = '+' + stat.added;
-    item._stat.querySelector('.del').textContent = '−' + stat.removed;
+    if (change.before != null && change.after != null) {
+      const stat = changeStats(change.before, change.after);
+      item._stat.classList.remove('hidden');
+      item._stat.querySelector('.add').textContent = '+' + stat.added;
+      item._stat.querySelector('.del').textContent = '−' + stat.removed;
+    }
     if (p.ok) {
       const preview = inlineChangePreview(change);
       if (preview) item._detail.appendChild(preview);
@@ -1392,16 +1379,11 @@ function compactOutcomeLine(p) {
   if (p.warnings && p.warnings.length) a.el.appendChild(el('div', 'event-warning', p.warnings.join('\n')));
   return a.el;
 }
-function diffLineArrays(before, after) {
-  const a = diffTextLines(before);
-  const b = diffTextLines(after);
-  let prefix = 0;
-  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix++;
-  let suffix = 0;
-  while (suffix < a.length - prefix && suffix < b.length - prefix &&
-         a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
-  return { a: a, b: b, prefix: prefix, aEnd: a.length - suffix, bEnd: b.length - suffix };
-}
+/* ── 行级 diff：唯一口径 ───────────────────────────
+   清单行数、详情头部计数、变更高亮都从 diffRows 出，与原生 DiffViewer 同算法：
+   先剥公共前后缀，再对中段做 LCS（跨多 hunk 的前后缀跨度会把未改动的整段算成增删）。 */
+const DIFF_CACHE_MAX = 24;
+const diffCache = new Map();
 function diffTextLines(value) {
   const text = String(value == null ? '' : value).replace(/\r\n/g, '\n');
   if (!text) return [];
@@ -1409,49 +1391,193 @@ function diffTextLines(value) {
   if (lines.length && lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
+function hashText(s) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  return h.toString(36);
+}
+function diffRows(before, after) {
+  const sa = String(before == null ? '' : before).replace(/\r\n/g, '\n');
+  const sb = String(after == null ? '' : after).replace(/\r\n/g, '\n');
+  const key = sa.length + ':' + hashText(sa) + ':' + sb.length + ':' + hashText(sb);
+  const hit = diffCache.get(key);
+  if (hit) return hit;
+  // 空正文是 0 行：split 会得到 ['']，新建/删除文件就会被算出一条幻觉增删
+  const xs = sa === '' ? [] : sa.split('\n');
+  const ys = sb === '' ? [] : sb.split('\n');
+  const rows = diffRowList(xs, ys);
+  if (diffCache.size >= DIFF_CACHE_MAX) diffCache.delete(diffCache.keys().next().value);
+  diffCache.set(key, rows);
+  return rows;
+}
+function diffRowList(xs, ys) {
+  let head = 0;
+  while (head < xs.length && head < ys.length && xs[head] === ys[head]) head++;
+  let tail = 0;
+  while (tail < xs.length - head && tail < ys.length - head &&
+         xs[xs.length - 1 - tail] === ys[ys.length - 1 - tail]) tail++;
+  const out = [];
+  for (let i = 0; i < head; i++) out.push({ m: ' ', t: xs[i] });
+  out.push(...diffLcs(xs.slice(head, xs.length - tail), ys.slice(head, ys.length - tail)));
+  for (let i = xs.length - tail; i < xs.length; i++) out.push({ m: ' ', t: xs[i] });
+  return out;
+}
+function diffLcs(xs, ys) {
+  if (!xs.length) return ys.map((t) => ({ m: '+', t: t }));
+  if (!ys.length) return xs.map((t) => ({ m: '-', t: t }));
+  if (xs.length * ys.length > 1000000) {
+    // 与原生一致：超过 1M 格不再逐行对齐，整块对照避免卡 UI
+    return [{ m: '-', t: '（改动过大，显示原文）' }].concat(xs.map((t) => ({ m: '-', t: t })),
+      [{ m: '+', t: '（新内容）' }], ys.map((t) => ({ m: '+', t: t })));
+  }
+  const w = ys.length + 1;
+  const dp = new Int32Array((xs.length + 1) * w);
+  for (let i = xs.length - 1; i >= 0; i--) {
+    for (let j = ys.length - 1; j >= 0; j--) {
+      dp[i * w + j] = xs[i] === ys[j]
+        ? dp[(i + 1) * w + j + 1] + 1
+        : Math.max(dp[(i + 1) * w + j], dp[i * w + j + 1]);
+    }
+  }
+  const out = [];
+  let i = 0, j = 0;
+  while (i < xs.length && j < ys.length) {
+    if (xs[i] === ys[j]) { out.push({ m: ' ', t: xs[i] }); i++; j++; }
+    else if (dp[(i + 1) * w + j] >= dp[i * w + j + 1]) { out.push({ m: '-', t: xs[i] }); i++; }
+    else { out.push({ m: '+', t: ys[j] }); j++; }
+  }
+  while (i < xs.length) out.push({ m: '-', t: xs[i++] });
+  while (j < ys.length) out.push({ m: '+', t: ys[j++] });
+  return out;
+}
+function statsOfRows(rows) {
+  let added = 0, removed = 0;
+  for (const r of rows) {
+    if (r.m === '+') added++;
+    else if (r.m === '-') removed++;
+  }
+  return { added: added, removed: removed };
+}
 function changeStats(before, after) {
   if (before == null || after == null) return { added: 0, removed: 0 };
-  const d = diffLineArrays(before, after);
-  return { added: Math.max(0, d.bEnd - d.prefix), removed: Math.max(0, d.aEnd - d.prefix) };
+  return statsOfRows(diffRows(before, after));
 }
+/* diff 行补左右行号，并按上下文窗口切出 hunk 区间（多段改动分别展示） */
+function numberRows(rows, ctx) {
+  let ln = 0, rn = 0;
+  const num = rows.map((r) => {
+    if (r.m === '-') { ln++; return { m: r.m, t: r.t, ln: ln, rn: 0 }; }
+    if (r.m === '+') { rn++; return { m: r.m, t: r.t, ln: 0, rn: rn }; }
+    ln++; rn++;
+    return { m: r.m, t: r.t, ln: ln, rn: rn };
+  });
+  const hunks = [];
+  for (let i = 0; i < num.length; i++) {
+    if (num[i].m === ' ') continue;
+    const s = Math.max(0, i - ctx), e = Math.min(num.length - 1, i + ctx);
+    const last = hunks[hunks.length - 1];
+    if (last && s <= last.e + 1) last.e = Math.max(last.e, e);
+    else hunks.push({ s: s, e: e });
+  }
+  return { num: num, hunks: hunks };
+}
+function hunkSegments(num, hunks, side) {
+  const segs = [];
+  hunks.forEach((h) => {
+    const seg = [];
+    for (let i = h.s; i <= h.e; i++) {
+      const r = num[i];
+      if (side === 'left' && r.m === '+') continue;
+      if (side === 'right' && r.m === '-') continue;
+      seg.push({ no: side === 'left' ? r.ln : r.rn, text: r.t,
+        changed: side === 'left' ? r.m === '-' : r.m === '+' });
+    }
+    if (seg.length) segs.push(seg);
+  });
+  return segs;
+}
+function fullSegments(num, side, cap) {
+  const seg = [];
+  for (const r of num) {
+    if (side === 'left' && r.m === '+') continue;
+    if (side === 'right' && r.m === '-') continue;
+    seg.push({ no: side === 'left' ? r.ln : r.rn, text: r.t,
+      changed: side === 'left' ? r.m === '-' : r.m === '+' });
+    if (seg.length >= cap) break;
+  }
+  return segsNonEmpty([seg]);
+}
+function segsNonEmpty(segs) { return segs.filter((s) => s.length); }
 function inlineChangePreview(change) {
   if (change.before == null || change.after == null) return null;
-  const d = diffLineArrays(change.before, change.after);
-  const oldLines = d.a.slice(d.prefix, d.aEnd);
-  const newLines = d.b.slice(d.prefix, d.bEnd);
-  if (!oldLines.length && !newLines.length) return null;
+  const rows = diffRows(change.before, change.after);
+  const { num } = numberRows(rows, 0);
+  const changed = num.filter((r) => r.m !== ' ');
+  if (!changed.length) return null;
   const box = el('div', 'change-preview');
   const limit = 80;
-  const append = (lines, start, mode) => {
-    lines.slice(0, limit).forEach((line, i) => {
-      const row = el('div', 'inline-diff ' + mode);
-      row.appendChild(el('span', 'inline-diff-no', start + i + 1));
-      row.appendChild(el('code', null, (mode === 'del' ? '− ' : '+ ') + (line || ' ')));
-      box.appendChild(row);
-    });
-  };
-  append(oldLines, d.prefix, 'del');
-  append(newLines, d.prefix, 'add');
-  if (oldLines.length > limit || newLines.length > limit) {
+  changed.slice(0, limit).forEach((r) => {
+    const row = el('div', 'inline-diff ' + (r.m === '+' ? 'add' : 'del'));
+    row.appendChild(el('span', 'inline-diff-no', r.m === '-' ? r.ln : r.rn));
+    row.appendChild(el('code', null, (r.m === '+' ? '+ ' : '− ') + (r.t || ' ')));
+    box.appendChild(row);
+  });
+  if (changed.length > limit) {
     box.appendChild(el('div', 'change-preview-more', '仅展示前 ' + limit + ' 行，点击「对比」查看完整修改。'));
   }
   return box;
 }
-function diffPane(title, lines, start, end, mode, baseNo = 1) {
+/* 双栏 diff：整份模式全量高亮真实改动行；仅变更模式按 hunk 分段，段间用 ⋯ 断点 */
+function diffPaneSegs(title, segs, mode) {
   const pane = el('section', 'diff-pane ' + mode);
   const head = el('div', 'diff-pane-head');
   head.appendChild(el('span', null, title));
-  head.appendChild(el('span', 'diff-lang', lines.length + ' 行'));
+  head.appendChild(el('span', 'diff-lang', segs.reduce((n, s) => n + s.length, 0) + ' 行'));
   pane.appendChild(head);
   const body = el('div', 'diff-lines');
-  lines.forEach((line, i) => {
-    const row = el('div', 'diff-line' + (i >= start && i < end ? ' changed ' + mode : ''));
-    row.appendChild(el('span', 'diff-no', baseNo + i));
-    row.appendChild(el('span', 'diff-code', line || ' '));
-    body.appendChild(row);
+  segs.forEach((seg, i) => {
+    if (i > 0) body.appendChild(el('div', 'diff-gap', '⋯'));
+    seg.forEach((line) => {
+      const row = el('div', 'diff-line' + (line.changed ? ' changed ' + mode : ''));
+      row.appendChild(el('span', 'diff-no', line.no));
+      row.appendChild(el('span', 'diff-code', line.text || ' '));
+      body.appendChild(row);
+    });
   });
   pane.appendChild(body);
   return pane;
+}
+/* 对比渲染的唯一入口：弹窗与改动面板共用，计数与高亮出自同一份 diffRows */
+function paintDiff(meta, body, change, mode, fullHint) {
+  const before = change.before;
+  const after = change.after;
+  if (before == null || after == null) {
+    meta.appendChild(el('span', 'diff-warning', change.before_truncated || change.after_truncated
+      ? '文件超过 1MB，无法展示完整对比。' : '缺少修改前内容，仅能查看当前文件。'));
+    return false;
+  }
+  const rows = diffRows(before, after);
+  const stat = statsOfRows(rows);
+  meta.appendChild(el('span', 'diff-stat del', '−' + stat.removed));
+  meta.appendChild(el('span', 'diff-stat add', '+' + stat.added));
+  meta.appendChild(el('span', 'diff-note', change.snippet ? '编辑片段对比'
+    : change.kind === 'created' ? '新建文件' : '修改前后对比'));
+  const { num, hunks } = numberRows(rows, CHG_CONTEXT);
+  if (mode === 'full') {
+    const leftTotal = num.filter((r) => r.m !== '+').length;
+    const rightTotal = num.filter((r) => r.m !== '-').length;
+    if (leftTotal > CHG_LINE_CAP || rightTotal > CHG_LINE_CAP) {
+      meta.appendChild(el('span', 'diff-warning', '已显示前 ' + CHG_LINE_CAP + ' 行（修改前 '
+        + leftTotal + ' / 修改后 ' + rightTotal + ' 行）' + (fullHint || '')));
+    }
+    body.appendChild(diffPaneSegs('修改前', fullSegments(num, 'left', CHG_LINE_CAP), 'del'));
+    body.appendChild(diffPaneSegs('修改后', fullSegments(num, 'right', CHG_LINE_CAP), 'add'));
+  } else {
+    meta.appendChild(el('span', 'diff-note', '仅变更附近 ' + CHG_CONTEXT + ' 行上下文'));
+    body.appendChild(diffPaneSegs('修改前', hunkSegments(num, hunks, 'left'), 'del'));
+    body.appendChild(diffPaneSegs('修改后', hunkSegments(num, hunks, 'right'), 'add'));
+  }
+  return true;
 }
 function syncDiffMode() {
   [['diffModeFull', 'full'], ['diffModeDiff', 'diff']].forEach(([id, mode]) => {
@@ -1478,37 +1604,10 @@ function renderFileDiff() {
   syncDiffMode();
   const meta = $('diffMeta'); meta.textContent = '';
   const body = $('diffBody'); body.textContent = '';
-  const before = change.before;
-  const after = change.after;
-  if (before == null || after == null) {
-    meta.appendChild(el('span', 'diff-warning', change.before_truncated || change.after_truncated
-      ? '文件超过 1MB，无法展示完整对比。' : '该历史记录没有可用的修改前内容。'));
+  if (!paintDiff(meta, body, change, mode, '')) {
     const preview = el('button', 'ghost mini', '打开当前文件预览');
     preview.onclick = () => { closeFileDiff(); jumpToPreview(path); };
     meta.appendChild(preview);
-    return;
-  }
-  const d = diffLineArrays(before, after);
-  const removed = Math.max(0, d.aEnd - d.prefix);
-  const added = Math.max(0, d.bEnd - d.prefix);
-  meta.appendChild(el('span', 'diff-stat del', '−' + removed));
-  meta.appendChild(el('span', 'diff-stat add', '+' + added));
-  meta.appendChild(el('span', 'diff-note', change.snippet ? '编辑片段对比' :
-    change.kind === 'created' ? '新建文件' : '修改前后对比'));
-  if (mode === 'full') {
-    if (d.a.length > CHG_LINE_CAP || d.b.length > CHG_LINE_CAP) {
-      meta.appendChild(el('span', 'diff-warning', '已显示前 ' + CHG_LINE_CAP + ' 行（共 '
-        + d.a.length + ' / ' + d.b.length + ' 行）'));
-    }
-    body.appendChild(diffPane('修改前', d.a.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.aEnd, CHG_LINE_CAP), 'del', 1));
-    body.appendChild(diffPane('修改后', d.b.slice(0, CHG_LINE_CAP), d.prefix, Math.min(d.bEnd, CHG_LINE_CAP), 'add', 1));
-  } else {
-    const start = Math.max(0, d.prefix - CHG_CONTEXT);
-    const aEnd = Math.min(d.a.length, d.aEnd + CHG_CONTEXT);
-    const bEnd = Math.min(d.b.length, d.bEnd + CHG_CONTEXT);
-    meta.appendChild(el('span', 'diff-note', '仅变更附近 ' + CHG_CONTEXT + ' 行上下文'));
-    body.appendChild(diffPane('修改前', d.a.slice(start, aEnd), d.prefix - start, d.aEnd - start, 'del', start + 1));
-    body.appendChild(diffPane('修改后', d.b.slice(start, bEnd), d.prefix - start, d.bEnd - start, 'add', start + 1));
   }
 }
 function closeFileDiff() { $('diffModal').classList.add('hidden'); }

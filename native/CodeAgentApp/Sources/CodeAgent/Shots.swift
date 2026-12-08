@@ -45,6 +45,37 @@ func runShot() {
             let cards = s.timeline.filter { $0.event == "result" }
             print("[shot] result cards=\(cards.count) last=\(cards.last.map { "\($0.turnFilesSnap.count) files" } ?? "-") "
                   + "history=\(s.turnHistory.count)")
+            // 改动面板要等异步补全整份源码，必须在 await 上下文里预选；RunLoop 里等不到 MainActor 任务
+            if target == "live-agg", let want = ProcessInfo.processInfo.environment["CA_FILE"],
+               !want.isEmpty, let hit = s.allHistoryFiles.first(where: { $0.file.path == want }) {
+                s.ui.tab = 3
+                s.ui.changesMeta = J(["is_repo": false])
+                s.ui.changes = []
+                s.ui.chgScope = -2
+                if ProcessInfo.processInfo.environment["CA_ONLY"] == "1" { s.ui.diffScopeAll = false }
+                s.selectAllHistoryChange(hit.file, setIndex: hit.set)
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+            // 事件流「对比」：非 git 工作区里点某个文件的对比，必须停在点中的文件上，
+            // 不能被 loadGitDiff 的 -2 回退改选聚合列表第一个文件
+            if target == "live-item-diff" {
+                s.ui.tab = 3
+                s.ui.changesMeta = J(["is_repo": false])
+                s.ui.changes = []
+                s.ui.chgScope = -2
+                let want = ProcessInfo.processInfo.environment["CA_FILE"] ?? ""
+                if let item = s.timeline.last(where: {
+                    let cp = $0.changePath ?? ""
+                    return !cp.isEmpty && (want.isEmpty || cp.contains(want))
+                }) {
+                    s.showItemDiff(item)
+                    await s.loadGitDiff()
+                    print("[shot] item-diff want=[\(want)] path=\(s.ui.changePath ?? "-") "
+                          + "scope=\(s.ui.chgScope) before=\(s.ui.changeBefore?.count ?? -1) "
+                          + "after=\(s.ui.changeAfter?.count ?? -1)")
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                }
+            }
         } else {
             ShotData.fill(s)
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -191,7 +222,7 @@ enum ShotData {
         s.ui.keychainAccounts = Keychain.accounts()
         s.turnHistory = [TurnChangeSet(time: "21:37", rounds: 9, endRound: 2746, files: [
             TurnFile(path: "src/main/java/com/codeagent/permission/Expander.java", add: 214, del: 0,
-                     before: nil, after: "public final class Expander { /* 新文件 */ }"),
+                     before: "", after: "public final class Expander { /* 新文件 */ }"),
             TurnFile(path: "docs/详细设计.md", add: 12, del: 3, before: "## 3.4\n", after: "## 3.4 结构展开\n"),
         ])]
         s.ui.monitorTasks = [
@@ -295,10 +326,20 @@ enum ShotData {
             s.ui.changesMeta = J(["is_repo": false])
             s.ui.changes = []
             s.ui.chgScope = -2
-            if let f = s.allHistoryFiles.first {
-                s.selectAllHistoryChange(f.file, setIndex: f.set)
+            let want = ProcessInfo.processInfo.environment["CA_FILE"] ?? ""
+            // 已在 runShot 预选并补全时不再重置，否则正文又被打回空
+            if s.ui.changeBefore == nil && s.ui.changeAfter == nil {
+                if !want.isEmpty,
+                   let hit = s.allHistoryFiles.first(where: { $0.file.path == want }) {
+                    s.selectAllHistoryChange(hit.file, setIndex: hit.set)
+                } else if let f = s.allHistoryFiles.first {
+                    s.selectAllHistoryChange(f.file, setIndex: f.set)
+                }
             }
             shot(SessionDetailView(state: s).frame(width: 1180, height: 1000), "ca_live_agg", 1180, 1000)
+        case "live-item-diff":
+            // 预选在 runShot 的异步段完成（要 await 后端），这里只渲染
+            shot(SessionDetailView(state: s).frame(width: 1180, height: 1000), "ca_live_item_diff", 1180, 1000)
         case "live-agg-deep":
             // 选中列表深处（第 60 个）文件：验证进入对比面板时列表会滚到对应行
             s.ui.tab = 3
@@ -437,6 +478,16 @@ enum ShotData {
                                     detail: "第 40 层 CommandRule", scope: "once", status: "PENDING",
                                     expiresAt: Int64(Date().timeIntervalSince1970 * 1000) + 300_000)]
             shot(SessionDetailView(state: s), "ca_approvals", 1180, 1500)
+        case "approvals-long":
+            // 超长 Bash 命令：卡片限高滚动，允许/拒绝按钮和输入区必须仍在窗口内
+            s.ui.tab = 0
+            let cmd = String(repeating: "cd /Users/hegan/codeagent-workspace/mario && sed -n '1741,1756p' src/model/World.java && ", count: 14)
+            s.approvals = [Approval(id: "ap_demo_long", tool: "Bash",
+                                    args: ["command": cmd],
+                                    reason: "Bash 结构无法确定性解析（展开后的子命令仍含不可解析形态），按询问处理",
+                                    detail: "第 40 层判定需审批", scope: "once", status: "PENDING",
+                                    expiresAt: Int64(Date().timeIntervalSince1970 * 1000) + 300_000)]
+            shot(SessionDetailView(state: s), "ca_approvals_long", 1180, 760)
         case "header-approval":
             // 待审批提醒的位置：紧跟成本串（「排队 N」之后），页签按钮位于其后
             s.ui.tab = 0

@@ -2,7 +2,6 @@ package com.codeagent.web;
 
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.store.SessionStore;
-import com.codeagent.tool.ToolResult;
 import com.codeagent.util.Json;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -547,14 +546,9 @@ public class SseHub {
         if (!(p instanceof String path) || path.isBlank()) {
             return;
         }
-        int[] stat = ToolResult.lineStat(
-                ch.get("before") instanceof String b ? b : "",
-                ch.get("after") instanceof String a ? a : "");
         Map<String, Object> f = new LinkedHashMap<>();
         f.put("path", path);
         f.put("kind", ch.get("kind") instanceof String k ? k : "modified");
-        f.put("add", stat[0]);
-        f.put("del", stat[1]);
         cur.put(path, f);
     }
 

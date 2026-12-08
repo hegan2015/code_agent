@@ -1335,13 +1335,25 @@ struct SessionDetailView: View {
 /// 输入框上方固定审批托盘（对齐 B/S）：允许/拒绝 + 授权范围 + 拒绝理由 + 超时倒计时条
 struct ApprovalTray: View {
     let state: AppState
+    /// 托盘最高占位：审批卡正文再长也不能把按钮和输入区顶出窗口
+    private static let maxH: CGFloat = 280
 
     var body: some View {
-        VStack(spacing: 6) {
-            ForEach(state.approvals) { a in card(a) }
+        ScrollView(.vertical) {
+            VStack(spacing: 6) {
+                ForEach(state.approvals) { a in card(a) }
+            }
+            .padding(.horizontal, DS.gapL)
+            .padding(.top, 8)
+            .background(GeometryReader { g in
+                Color.clear.preference(key: ApprovalTrayHKey.self, value: g.size.height)
+            })
         }
-        .padding(.horizontal, DS.gapL)
-        .padding(.top, 8)
+        .scrollIndicators(.visible)
+        .frame(height: min(max(64, state.ui.approvalTrayH), Self.maxH))
+        .onPreferenceChange(ApprovalTrayHKey.self) { h in
+            if abs(state.ui.approvalTrayH - h) > 0.5 { state.ui.approvalTrayH = h }
+        }
     }
 
     private func card(_ a: Approval) -> some View {
@@ -1359,11 +1371,15 @@ struct ApprovalTray: View {
                     Text(a.detail).font(DS.mono(11)).foregroundStyle(DS.dim)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(argsJSON(a)).font(DS.mono(11)).foregroundStyle(DS.fg)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DS.panel2, in: RoundedRectangle(cornerRadius: 6))
-                    .textSelection(.enabled)
+                // 参数正文可滚动限高：Bash 长命令会把卡片撑到窗口外，按钮就点不到了
+                ScrollView(.vertical) {
+                    Text(argsJSON(a)).font(DS.mono(11)).foregroundStyle(DS.fg)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
+                .frame(height: 100)
+                .background(DS.panel2, in: RoundedRectangle(cornerRadius: 6))
                 HStack(spacing: 8) {
                     Button("允许 (y)") {
                         Task { await state.decide(requestID: a.id, decision: "allow", scope: scope) }
@@ -1425,6 +1441,14 @@ struct ApprovalTray: View {
             return "  \"\(k)\": \"\(v)\""
         }.joined(separator: ",\n")
         return "{\n\(body)\n}"
+    }
+}
+
+/// 审批托盘内容高度（未限高前）：托盘按内容自适应，超过上限才滚动
+private struct ApprovalTrayHKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
@@ -1822,10 +1846,11 @@ struct TurnSummaryBar: View {
                     Text(filesText).font(.system(size: 12)).foregroundStyle(DS.dim)
                         .lineLimit(1).truncationMode(.tail)
                     Spacer(minLength: 8)
-                    if !files.isEmpty {
+                    if files.contains(where: { $0.hasStat }) {
+                        let stat = files.filter { $0.hasStat }
                         HStack(spacing: 6) {
-                            Text("+\(files.reduce(0) { $0 + $1.add })").foregroundStyle(DS.addText)
-                            Text("−\(files.reduce(0) { $0 + $1.del })").foregroundStyle(DS.delText)
+                            Text("+\(stat.reduce(0) { $0 + $1.add })").foregroundStyle(DS.addText)
+                            Text("−\(stat.reduce(0) { $0 + $1.del })").foregroundStyle(DS.delText)
                         }.font(DS.mono(11, .bold))
                     }
                     Text(stateText)
@@ -1992,8 +2017,10 @@ struct TurnSummaryPopover: View {
             .buttonStyle(.plain)
             .help("在变更窗口中查看完整对比：\(f.path)")
             Spacer(minLength: 6)
-            Text("+\(f.add)").font(DS.mono(10, .bold)).foregroundStyle(DS.addText)
-            Text("−\(f.del)").font(DS.mono(10, .bold)).foregroundStyle(DS.delText)
+            if f.hasStat {
+                Text("+\(f.add)").font(DS.mono(10, .bold)).foregroundStyle(DS.addText)
+                Text("−\(f.del)").font(DS.mono(10, .bold)).foregroundStyle(DS.delText)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 7)
         .overlay(alignment: .bottom) { Rectangle().fill(DS.line).frame(height: 1) }
@@ -2956,8 +2983,10 @@ struct TimelineRow: View {
                     }
                     .buttonStyle(.plain)
                     Spacer(minLength: 4)
-                    Text("+\(f.add)").font(DS.mono(10, .bold)).foregroundStyle(DS.addText)
-                    Text("−\(f.del)").font(DS.mono(10, .bold)).foregroundStyle(DS.delText)
+                    if f.hasStat {
+                        Text("+\(f.add)").font(DS.mono(10, .bold)).foregroundStyle(DS.addText)
+                        Text("−\(f.del)").font(DS.mono(10, .bold)).foregroundStyle(DS.delText)
+                    }
                 }
             }
         }
@@ -3621,7 +3650,7 @@ struct ChangesPane: View {
                     Text("历史轮次 · \(hist!.time) · \(hist!.rounds) 轮（截至第 \(hist!.endRound) 轮）")
                         .font(.system(size: 11, design: .monospaced)).foregroundStyle(DS.warn)
                 }
-                Picker("", selection: state.binding(\.ui.chgScope)) {
+                Picker("", selection: scopeBinding) {
                     Text("本轮 · vs HEAD").tag(-1)
                     if !state.turnHistory.isEmpty {
                         Text("全部变更 · 事件快照").tag(-2)
@@ -3786,15 +3815,25 @@ struct ChangesPane: View {
         .task {
             if state.ui.changes.isEmpty { await state.loadGitDiff() }
         }
-        .onChange(of: state.ui.chgScope) { _, v in
-            if v == -2 {
-                if let first = state.allHistoryFiles.first {
-                    state.selectAllHistoryChange(first.file, setIndex: first.set)
+    }
+
+    /// 只响应用户在范围菜单里的切换；程序化回退（非 git 工作区的 loadGitDiff 把 -1 改成 -2）
+    /// 不能在这里再选首行，否则刚点开的文件会被聚合列表第一个文件顶掉
+    private var scopeBinding: Binding<Int> {
+        Binding(
+            get: { state.ui.chgScope },
+            set: { v in
+                state.ui.chgScope = v
+                if v == -2 {
+                    if let first = state.allHistoryFiles.first {
+                        state.selectAllHistoryChange(first.file, setIndex: first.set)
+                    }
+                } else if v >= 0, v < state.turnHistory.count,
+                          let first = state.turnHistory[v].files.first {
+                    state.selectHistoryChange(first)
                 }
-            } else if v >= 0, v < state.turnHistory.count, let first = state.turnHistory[v].files.first {
-                state.selectHistoryChange(first)
             }
-        }
+        )
     }
 
     /// 选中文件后把列表滚到对应行。切面板/列表异步加载时 changePath 早已变化，
@@ -3843,8 +3882,10 @@ struct ChangesPane: View {
                     .foregroundStyle(selected ? DS.text : DS.sub)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 2)
-                Text("+\(f.add)").font(DS.mono(10, .bold)).foregroundStyle(DS.addText)
-                Text("−\(f.del)").font(DS.mono(10, .bold)).foregroundStyle(DS.delText)
+                if f.hasStat {
+                    Text("+\(f.add)").font(DS.mono(10, .bold)).foregroundStyle(DS.addText)
+                    Text("−\(f.del)").font(DS.mono(10, .bold)).foregroundStyle(DS.delText)
+                }
             }
             .padding(.horizontal, 6).padding(.vertical, 4)
             .background(selected ? DS.accent.opacity(0.16) : Color.clear,

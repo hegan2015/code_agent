@@ -514,7 +514,11 @@ public class AgentLoop {
         return t.length() >= 60 || t.lines().count() >= 2 || t.matches("(?s).*([1-9][.、)]|[-*•]).*");
     }
 
-    /** 把本轮工具产生的文件变更并入清单（同路径后写覆盖，保留首次出现顺序）。 */
+    /**
+     * 把本轮工具产生的文件变更并入清单（保留首次出现顺序，kind 以最后一次为准）。
+     * 行数不在这里统计：客户端按本轮首写前 → 末写后的正文现算，
+     * 列表与详情共用同一份 diff；服务端只固化清单成员与类型，避免两套口径打架。
+     */
     private static void recordTurnFile(ToolResult r, LinkedHashMap<String, Map<String, Object>> files) {
         if (r == null || r.change == null) {
             return;
@@ -523,17 +527,9 @@ public class AgentLoop {
         if (!(p instanceof String path) || path.isBlank()) {
             return;
         }
-        Object before = r.change.get("before");
-        Object after = r.change.get("after");
-        int[] stat = ToolResult.lineStat(
-                before instanceof String b ? b : "",
-                after instanceof String a ? a : "");
-        Map<String, Object> f = new LinkedHashMap<>();
+        Map<String, Object> f = files.computeIfAbsent(path, k -> new LinkedHashMap<>());
         f.put("path", path);
         f.put("kind", r.change.get("kind") instanceof String k ? k : "modified");
-        f.put("add", stat[0]);
-        f.put("del", stat[1]);
-        files.put(path, f);
     }
 
     /** 只读且路径无交集的调用并行；任何写工具串行。结果按原序回填。 */

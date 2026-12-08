@@ -393,6 +393,8 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 .diff-line.changed.del .diff-code { color: #ffb4ae; }
 .diff-line.changed.add { background: color-mix(in srgb, var(--ok) 13%, transparent); }
 .diff-line.changed.add .diff-code { color: #9af0a5; }
+/* 多 hunk 之间的省略断点：未改动区域的折叠标记 */
+.diff-gap { color: var(--dim2); text-align: center; font-size: 11px; line-height: 18px; background: var(--panel2); user-select: none; }
 
 /* ── 执行与变更窗口 ─────────────────────────────────── */
 .changes-card { height: min(86vh, 900px); max-height: 90vh; }

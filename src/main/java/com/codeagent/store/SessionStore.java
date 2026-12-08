@@ -309,14 +309,9 @@ public class SessionStore {
                             || !(ch.get("path") instanceof String path) || path.isBlank()) {
                         continue;
                     }
-                    int[] stat = com.codeagent.tool.ToolResult.lineStat(
-                            ch.get("before") instanceof String b ? b : "",
-                            ch.get("after") instanceof String a ? a : "");
                     Map<String, Object> item = new LinkedHashMap<>();
                     item.put("path", path);
                     item.put("kind", ch.get("kind") instanceof String k ? k : "modified");
-                    item.put("add", stat[0]);
-                    item.put("del", stat[1]);
                     cur.put(path, item);
                 }
             }
