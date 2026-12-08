@@ -122,6 +122,8 @@ struct MDBlocksView: View {
         VStack(alignment: .leading, spacing: 5) {
             ForEach(MD.blocks(source)) { b in row(b) }
         }
+        // 整块可选中：此前只有代码块开了 textSelection，正文（标题/段落/列表）选不中
+        .textSelection(.enabled)
     }
 
     @ViewBuilder
