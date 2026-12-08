@@ -292,8 +292,9 @@ struct DiffViewer: View {
         let rows = Self.cachedBuild(before, after, onlyChanged: onlyChanged)
         VStack(alignment: .leading, spacing: 0) {
             header(rows)
-            // 并排模式禁横向滚动：两列各占一半宽度、长行折行，否则右列（源文件写后）被推出屏外
-            ScrollView(mode == .split ? .vertical : [.horizontal, .vertical]) {
+            // 只纵向滚动：横向滚动的容器里行宽会塌成最小固有宽度，长行被挤成窄条反复折行
+            // 两种模式都让行铺满面板宽度、长行折行
+            ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(rows) { r in row(r) }
                 }
