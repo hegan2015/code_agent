@@ -197,11 +197,89 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 .row.warn .body { color: var(--warn); }
 
 /* 阶段结果汇总：从折叠的执行过程里抽出，保持展开可见 */
-.result-summary { display: flex; flex-direction: column; gap: 6px; }
+.result-summary {
+  display: flex; flex-direction: column; flex: none; min-width: 0; overflow: hidden;
+  border: 1px solid var(--line2); border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+}
 .result-summary-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 10px 7px 12px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel2) 50%, transparent);
   font-size: 11px; color: var(--dim); letter-spacing: .8px; text-transform: uppercase;
 }
-.result-summary > .row { margin: 0; }
+.result-summary-title { font-weight: 600; }
+.result-summary-head .msgacts { position: static; opacity: 1; margin-left: auto; }
+.result-summary > .row {
+  flex: none; margin: 0; padding: 10px 12px; border: 0; border-radius: 0; background: transparent;
+}
+.result-summary > .row .who { display: none; }
+
+/* 结果汇总里的任务台账：统计条 + 逐条清单 */
+.ledger-summary {
+  margin-top: 8px; min-width: 0; overflow: hidden;
+  border: 1px solid var(--line); border-radius: var(--r-md);
+  background: color-mix(in srgb, var(--bg2) 62%, transparent);
+}
+.ledger-stats {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel2) 32%, transparent);
+}
+.ledger-chip {
+  display: inline-flex; align-items: baseline; gap: 5px;
+  padding: 3px 8px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel); color: var(--dim); font-size: 11px; line-height: 1.2;
+}
+.ledger-chip b { color: var(--fg); font-family: var(--mono); font-size: 12px; font-weight: 600; }
+.ledger-chip.ok { border-color: color-mix(in srgb, var(--ok) 42%, var(--line)); }
+.ledger-chip.ok b { color: var(--ok); }
+.ledger-chip.open { border-color: color-mix(in srgb, var(--warn) 42%, var(--line)); }
+.ledger-chip.open b { color: var(--warn); }
+.ledger-chip.dropped { border-color: var(--line2); color: var(--dim2); }
+.ledger-chip.dropped b { color: var(--dim); }
+.ledger-group { padding: 8px 10px; }
+.ledger-group + .ledger-group { border-top: 1px dashed var(--line); }
+.ledger-group.open .ledger-group-title { color: var(--warn); }
+.ledger-group.dropped .ledger-group-title { color: var(--dim); }
+.ledger-group-head { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.ledger-group-title { font-size: 11px; font-weight: 600; letter-spacing: .3px; }
+.ledger-group-count {
+  padding: 0 6px; border-radius: 999px; background: var(--panel3);
+  color: var(--dim); font-family: var(--mono); font-size: 10px;
+}
+.ledger-list { list-style: none; margin: 0; padding: 0; }
+.body.md .ledger-list { margin: 0; padding: 0; }
+.body.md .ledger-item { margin: 0; }
+.ledger-item {
+  display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 8px;
+  padding: 6px 0; border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+}
+.ledger-item:first-child { border-top: 0; }
+.ledger-dot {
+  flex: none; width: 6px; height: 6px; margin-top: 6px; border-radius: 50%;
+  background: var(--dim2);
+}
+.ledger-item[data-status="in_progress"] .ledger-dot {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.ledger-item[data-status="dropped"] .ledger-dot { background: var(--dim); }
+.ledger-item-text {
+  flex: 1 1 360px; min-width: 0; color: var(--fg);
+  font-size: 12px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.ledger-item-id {
+  flex: none; padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px;
+  background: var(--panel); color: var(--dim2);
+  font-family: var(--mono); font-size: 10px; line-height: 1.4;
+}
+.ledger-item-note {
+  flex: 0 0 100%; margin-left: 14px; color: var(--dim2);
+  font-size: 11px; line-height: 1.5; overflow-wrap: anywhere;
+}
+.ledger-empty-ok { padding: 9px 10px; color: var(--ok); font-size: 12px; }
 
 /* ── 工具卡片 ─────────────────────────────────────── */
 .card {
@@ -1247,6 +1325,9 @@ details.think pre {
   .argsum { max-width: 50vw; }
   .gear-menu { width: 300px; }
   .msgacts { opacity: 1; }
+  .result-summary > .row { padding: 9px 10px; }
+  .ledger-item-text { flex-basis: 100%; }
+  .ledger-item-id { margin-left: 14px; }
   .modal { padding: 8px; }
   .modal-card { width: 100%; max-height: 94vh; }
   .diff-body { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }

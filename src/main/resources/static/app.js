@@ -1092,7 +1092,7 @@ function mdBody(b, text) { b.innerHTML = MD.render(text); MD.bindCopy(b); }
 function addMsgActs(r, b, kind) {
   const acts = el('div', 'msgacts');
   const copy = el('button', 'ghost mini', '复制');
-  copy.onclick = () => MD.copyText(b.innerText).then(() => {
+  copy.onclick = () => MD.copyText(msgCopyText(r, b)).then(() => {
     copy.textContent = '已复制'; setTimeout(() => { copy.textContent = '复制'; }, 1200);
   });
   acts.appendChild(copy);
@@ -1102,6 +1102,186 @@ function addMsgActs(r, b, kind) {
     acts.appendChild(edit);
   }
   r.appendChild(acts);
+}
+
+/* 复制时现读 DOM：回放时最终答复可能在 result 事件之后才补齐，快照文本会漏内容。 */
+function msgCopyText(r, b) {
+  const body = b || r.querySelector('.body');
+  if (!body) return r.dataset.copyText || '';
+  const hasLedger = Array.from(body.children).some((n) => n.classList.contains('ledger-summary'));
+  if (!hasLedger) return r.dataset.copyText || body.innerText;
+  const parts = [];
+  Array.from(body.children).forEach((node) => {
+    if (node.classList.contains('ledger-summary')) {
+      parts.push(node.dataset.copyText || node.innerText);
+    } else {
+      const text = node.innerText.trim();
+      if (text) parts.push(text);
+    }
+  });
+  return parts.join('\n\n');
+}
+
+/* 结果汇总里的「台账核对」是多段信息用分号拼成的一行，直接读很费劲。
+ * 这里只改展示：计数拆成统计条，未完成/已放弃任务逐条列出；复制仍拿到可读文本。 */
+function shapeResultSummary(row, ledger) {
+  const body = row.querySelector('.body');
+  if (!body) return;
+  const copyParts = [];
+  let replaced = false;
+  Array.from(body.children).forEach((node) => {
+    const text = String(node.textContent || '').trim();
+    const model = node.tagName === 'P' && /^台账核对[：:]/.test(text)
+      ? ledgerModel(text, ledger) : null;
+    if (model) {
+      copyParts.push(ledgerCopyText(model));
+      node.replaceWith(renderLedgerBlock(model));
+      replaced = true;
+      return;
+    }
+    if (node.innerText.trim()) copyParts.push(node.innerText.trim());
+  });
+  if (!replaced) {
+    // 正文没写台账行时，用 result 事件里的结构化台账兜底，保证汇总里能看到完成度。
+    const model = ledgerModel('', ledger);
+    if (model && model.total) {
+      body.appendChild(renderLedgerBlock(model));
+      copyParts.push(ledgerCopyText(model));
+      replaced = true;
+    }
+  }
+  if (replaced) row.dataset.copyText = copyParts.join('\n\n');
+}
+
+function ledgerModel(text, ledger) {
+  const tasks = ledger && Array.isArray(ledger.tasks) ? ledger.tasks : null;
+  const totalMatch = text.match(/共\s*(\d+)\s*项/);
+  if (tasks && tasks.length && (!totalMatch || Number(totalMatch[1]) === tasks.length)) {
+    const open = [];
+    const dropped = [];
+    let completed = 0;
+    tasks.forEach((t) => {
+      const status = String(t.status || 'pending');
+      const content = String(t.content || '').trim();
+      if (status === 'completed') completed++;
+      else if (status === 'dropped') dropped.push({ text: content, note: String(t.drop_reason || '').trim() });
+      else open.push({ text: content, id: String(t.id || '').trim(), status });
+    });
+    return { total: tasks.length, completed, open, dropped };
+  }
+  return parseLedgerText(text);
+}
+
+function parseLedgerText(text) {
+  const head = text.match(/^台账核对[：:]\s*共\s*(\d+)\s*项[，,]\s*完成\s*(\d+)\s*项?/);
+  if (!head) return null;
+  let rest = text.slice(head[0].length);
+  let dropped = [];
+  const drop = rest.match(/[，,]\s*放弃\s*(\d+)\s*项(?:[：:]\s*([\s\S]*))?$/);
+  if (drop) {
+    dropped = splitLedgerItems(drop[2] || '').map((s) => {
+      const p = splitLedgerNote(s);
+      return { text: p.text, note: p.note };
+    });
+    rest = rest.slice(0, drop.index);
+  }
+  let open = [];
+  const openMatch = rest.match(/^[，,]\s*未完成\s*(\d+)\s*项(?:[：:]\s*([\s\S]*))?$/);
+  if (openMatch) {
+    open = splitOpenLedgerItems(openMatch[2] || '').map((s) => {
+      const p = splitLedgerNote(s);
+      return /^t_[A-Za-z0-9]+$/.test(p.note)
+        ? { text: p.text, id: p.note, status: 'pending' }
+        : { text: s, id: '', status: 'pending' };
+    });
+  }
+  return { total: Number(head[1]), completed: Number(head[2]), open, dropped };
+}
+
+/* 台账行用「；」拼接，但任务描述自身也可能带「；」。
+ * 每个未完成项都以「（t_xxx）」结尾，因此按这个标记收口，而不是见分号就切。 */
+function splitOpenLedgerItems(s) {
+  const parts = splitLedgerItems(s);
+  if (!parts.some((p) => /[（(]t_[A-Za-z0-9]+[)）]\s*$/.test(p))) return parts;
+  const out = [];
+  let buf = '';
+  parts.forEach((part) => {
+    buf = buf ? buf + '；' + part : part;
+    if (/[（(]t_[A-Za-z0-9]+[)）]\s*$/.test(buf)) {
+      out.push(buf);
+      buf = '';
+    }
+  });
+  if (buf) out.push(buf);
+  return out;
+}
+
+function splitLedgerItems(s) {
+  return String(s || '').split(/[；;]\s*/).map((x) => x.trim()).filter(Boolean);
+}
+
+function splitLedgerNote(s) {
+  const m = String(s).match(/^(.*?)\s*[（(]([^（）()]*)[)）]\s*$/);
+  return m ? { text: m[1].trim(), note: m[2].trim() } : { text: String(s).trim(), note: '' };
+}
+
+function renderLedgerBlock(model) {
+  const box = el('div', 'ledger-summary');
+  box.dataset.copyText = ledgerCopyText(model);
+  const stats = el('div', 'ledger-stats');
+  stats.appendChild(ledgerChip('total', model.total, '任务'));
+  stats.appendChild(ledgerChip('ok', model.completed, '完成'));
+  stats.appendChild(ledgerChip('open', model.open.length, '未完成'));
+  if (model.dropped.length) stats.appendChild(ledgerChip('dropped', model.dropped.length, '放弃'));
+  box.appendChild(stats);
+  if (model.open.length) box.appendChild(ledgerGroup('未完成', model.open, 'open'));
+  if (model.dropped.length) box.appendChild(ledgerGroup('已放弃', model.dropped, 'dropped'));
+  if (!model.open.length && !model.dropped.length) {
+    box.appendChild(el('div', 'ledger-empty-ok', '全部任务已完成'));
+  }
+  return box;
+}
+
+function ledgerChip(kind, num, label) {
+  const chip = el('span', 'ledger-chip ' + kind);
+  chip.appendChild(el('b', '', String(num)));
+  chip.appendChild(el('span', 'ledger-chip-label', label));
+  return chip;
+}
+
+function ledgerGroup(title, items, kind) {
+  const group = el('div', 'ledger-group ' + kind);
+  const head = el('div', 'ledger-group-head');
+  head.appendChild(el('span', 'ledger-group-title', title));
+  head.appendChild(el('span', 'ledger-group-count', String(items.length)));
+  group.appendChild(head);
+  const list = el('ul', 'ledger-list');
+  items.forEach((item) => {
+    const li = el('li', 'ledger-item');
+    li.dataset.status = item.status || 'pending';
+    li.appendChild(el('span', 'ledger-dot'));
+    li.appendChild(el('span', 'ledger-item-text', item.text || '（无描述）'));
+    if (item.id) li.appendChild(el('span', 'ledger-item-id', item.id));
+    if (item.note) li.appendChild(el('span', 'ledger-item-note', item.note));
+    list.appendChild(li);
+  });
+  group.appendChild(list);
+  return group;
+}
+
+function ledgerCopyText(model) {
+  const lines = ['台账核对：共 ' + model.total + ' 项，完成 ' + model.completed
+    + ' 项，未完成 ' + model.open.length + ' 项'];
+  model.open.forEach((item) => {
+    lines.push('- ' + (item.id ? '[' + item.id + '] ' : '') + item.text);
+  });
+  if (model.dropped.length) {
+    lines.push('已放弃 ' + model.dropped.length + ' 项：');
+    model.dropped.forEach((item) => {
+      lines.push('- ' + item.text + (item.note ? '（' + item.note + '）' : ''));
+    });
+  }
+  return lines.join('\n');
 }
 
 /* ── 工具卡片 ─────────────────────────────────────── */
@@ -2346,7 +2526,12 @@ function handle(name, p) {
       if (summaryRow && summaryRow.isConnected && summaryRow.closest('.run-timeline-body')
           && S.pendingMode !== 'PLAN' && String(p.final_text || '').trim()) {
         const box = el('section', 'result-summary');
-        box.appendChild(el('div', 'result-summary-head', '结果汇总'));
+        const head = el('div', 'result-summary-head');
+        head.appendChild(el('span', 'result-summary-title', '结果汇总'));
+        const acts = Array.from(summaryRow.children).find((c) => c.classList.contains('msgacts'));
+        if (acts) head.appendChild(acts);
+        box.appendChild(head);
+        shapeResultSummary(summaryRow, p.ledger);
         box.appendChild(summaryRow);
         push(box);
       }
