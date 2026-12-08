@@ -629,6 +629,8 @@ public class AgentLoop {
             ChatMessage m = ChatMessage.user(u.text());
             s.history.add(m);
             store.recordMessage(s, m, "u_" + shortId());
+            // 插队也是用户原话：进逐字档案，压缩删历史后仍能原样回填
+            com.codeagent.tool.builtin.Requirements.record(s.workspace, s.id, s.turnStartRound, u.text());
             bus.emit(s.id, "user_message", Map.of("queue_id", u.id(), "text", u.text(), "queued", false, "steered", true));
         }
         if (!high.isEmpty()) {
