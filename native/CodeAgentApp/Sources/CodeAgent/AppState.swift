@@ -254,6 +254,8 @@ struct UIState {
     var shotImage: NSImage?
     // 改动范围：-1=本轮（工作区 vs HEAD），>=0 指向 turnHistory 下标
     var chgScope = -1
+    /// 每次从外部指定要看的文件都递增：同一路径重复点击也要重新滚动定位
+    var chgScrollTick = 0
     // 本轮概览浮层开关；allDetail 全局覆盖步骤卡展开态（展开/收起全部明细）
     var turnSummaryOpen = false
     var allDetail: Bool?
@@ -1479,28 +1481,31 @@ final class AppState {
     }
 
     func openTurnFile(_ f: TurnFile) {
-        ui.chgScope = -1
         ui.tab = 3
+        ui.changePath = f.path
+        ui.changeBefore = f.before ?? ""
+        ui.changeAfter = f.after ?? ""
         Task {
             await loadGitDiff()
             if let hit = ui.changes.first(where: { $0["path"].text == f.path }) {
+                // 仍在未提交改动里：留在 vs HEAD 范围并选中
+                ui.chgScope = -1
                 selectChange(hit)
+            } else if let idx = turnHistory.firstIndex(where: { $0.files.contains { $0.path == f.path } }),
+                      let hf = turnHistory[idx].files.first(where: { $0.path == f.path }) {
+                // 已提交/工作区无此改动：切到包含它的那一轮事件快照，保证左侧清单里有此行可定位
+                ui.chgScope = idx
+                selectHistoryChange(hf)
             } else {
-                ui.changePath = f.path
-                ui.changeBefore = f.before ?? ""
-                ui.changeAfter = f.after ?? ""
-                // 权威清单只带 path/kind/加减行：内容回落到本轮最近一次 change 事件快照
+                // 只在结果卡清单里（无历史快照）：留在当前范围，内容用本轮快照兜底
+                ui.chgScope = -1
                 if (ui.changeBefore ?? "").isEmpty && (ui.changeAfter ?? "").isEmpty,
                    let it = timeline.last(where: { $0.changePath == f.path }) {
                     ui.changeBefore = it.before ?? ""
                     ui.changeAfter = it.after ?? ""
                 }
-                // 不在 vs HEAD 列表（非 git 工作区/已提交）：落到事件快照范围并补全整份源码
-                if let agg = allHistoryFiles.first(where: { $0.file.path == f.path }) {
-                    ui.chgScope = -2
-                    selectAllHistoryChange(agg.file, setIndex: agg.set)
-                }
             }
+            ui.chgScrollTick += 1
         }
     }
 

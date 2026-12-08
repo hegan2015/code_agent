@@ -535,6 +535,16 @@ enum ShotData {
             s.ui.tab = 3
             s.ui.chgScope = 0
             shot(SessionDetailView(state: s), "ca_changes_history", 1180, 900)
+        case "changes-committed":
+            // 已提交场景：结果卡仍可点，但工作区 vs HEAD 列表为空，应展示点击文件的快照而不是空态
+            s.ui.changes = []
+            s.ui.changesMeta = J(["is_repo": true, "branch": "main", "base": "HEAD", "count": 0])
+            s.ui.chgScope = -1
+            s.ui.changePath = "src/main/java/com/codeagent/permission/BashTokenizer.java"
+            s.ui.changeBefore = "// scaffold"
+            s.ui.changeAfter = "// expanded"
+            s.ui.tab = 3
+            shot(SessionDetailView(state: s), "ca_changes_committed", 1180, 900)
         case "shots":
             s.ui.tab = 4
             shot(SessionDetailView(state: s), "ca_shots", 1180, 900)

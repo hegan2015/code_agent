@@ -3721,6 +3721,7 @@ struct ChangesPane: View {
                             }
                             .onAppear { locateSelected(proxy) }
                             .onChange(of: state.ui.changePath) { _, _ in locateSelected(proxy) }
+                            .onChange(of: state.ui.chgScrollTick) { _, _ in locateSelected(proxy) }
                             .onChange(of: agg.count) { _, _ in locateSelected(proxy) }
                         }
                         .frame(height: 200)
@@ -3756,6 +3757,7 @@ struct ChangesPane: View {
                             }
                             .onAppear { locateSelected(proxy) }
                             .onChange(of: state.ui.changePath) { _, _ in locateSelected(proxy) }
+                            .onChange(of: state.ui.chgScrollTick) { _, _ in locateSelected(proxy) }
                             .onChange(of: hist.files.count) { _, _ in locateSelected(proxy) }
                         }
                         .frame(height: 200)
@@ -3770,13 +3772,38 @@ struct ChangesPane: View {
                     }
                 }
             } else if state.ui.changes.isEmpty {
-                VStack(spacing: DS.gapS) {
-                    Image(systemName: "checkmark.circle").font(.system(size: 28)).foregroundStyle(DS.ok.opacity(0.7))
-                    Text(state.ui.changesMeta?["is_repo"].boolOr() == false ? "工作区不是 git 仓库" : "工作区干净，没有未提交改动")
-                        .font(.callout).foregroundStyle(DS.sub)
+                if let clicked = state.ui.changePath, !clicked.isEmpty,
+                   !((state.ui.changeBefore ?? "").isEmpty && (state.ui.changeAfter ?? "").isEmpty) {
+                    // 从结果卡点进来的文件已不在未提交列表（已提交/被后续改动覆盖）：
+                    // 空列表不能吞掉这次点击，仍按快照展示并给出说明
+                    VStack(spacing: 0) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle").font(.system(size: 10))
+                            Text("工作区无未提交改动，以下为 \(clicked) 的最近快照")
+                                .font(.system(size: 11, design: .monospaced)).lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(DS.warn)
+                        .padding(.horizontal, DS.gapM).padding(.vertical, 6)
+                        .background(DS.warn.opacity(0.08))
+                        Rectangle().fill(DS.line).frame(height: 1)
+                        diffControls
+                        DiffViewer(before: state.ui.changeBefore ?? "", after: state.ui.changeAfter ?? "",
+                                   mode: state.ui.diffMode, onlyChanged: !state.ui.diffScopeAll, maxHeight: 100000,
+                                   resetKey: "\(state.ui.chgScope)|\(clicked)")
+                            .padding(DS.gapM)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    VStack(spacing: DS.gapS) {
+                        Image(systemName: "checkmark.circle").font(.system(size: 28)).foregroundStyle(DS.ok.opacity(0.7))
+                        Text(state.ui.changesMeta?["is_repo"].boolOr() == false ? "工作区不是 git 仓库" : "工作区干净，没有未提交改动")
+                            .font(.callout).foregroundStyle(DS.sub)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(DS.bg)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(DS.bg)
             } else {
                 VStack(spacing: 0) {
                     ScrollViewReader { proxy in
@@ -3790,6 +3817,7 @@ struct ChangesPane: View {
                         }
                         .onAppear { locateSelected(proxy) }
                         .onChange(of: state.ui.changePath) { _, _ in locateSelected(proxy) }
+                        .onChange(of: state.ui.chgScrollTick) { _, _ in locateSelected(proxy) }
                         .onChange(of: state.ui.changes.count) { _, _ in locateSelected(proxy) }
                     }
                     .frame(height: 200)
