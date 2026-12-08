@@ -555,6 +555,38 @@ final class AppState {
         compactAggIndex = nil
     }
 
+    /// 切换会话时清空右栏的会话级数据，避免旧会话的文件预览/改动/截图/监控残留。
+    /// 新数据由右侧面板按 selectedID 重新加载。
+    private func resetSessionPanels() {
+        tree = nil
+        checkpoints = []
+        ui.filePath = ""
+        ui.fileContent = ""
+        ui.fileQuery = ""
+        ui.fileResults = []
+        ui.treeScrollPath = ""
+        ui.previewPath = ""
+        ui.previewData = nil
+        ui.previewNote = ""
+        ui.previewOpenSeq = 0
+        ui.changes = []
+        ui.changesMeta = nil
+        ui.changesLoading = false
+        ui.changePath = nil
+        ui.changeBefore = nil
+        ui.changeAfter = nil
+        ui.chgScope = -1
+        ui.cpDiffPath = nil
+        ui.cpDiffBefore = nil
+        ui.cpDiffAfter = nil
+        ui.shots = []
+        ui.shotName = nil
+        ui.shotImage = nil
+        ui.monitorTasks = []
+        ui.monitorTeams = []
+        ui.monitorNote = ""
+    }
+
     func select(_ id: String?) {
         guard let id else {
             selectedID = nil
@@ -569,20 +601,20 @@ final class AppState {
             approvals = []
             liveBudget = nil
             liveCumRounds = nil
+            resetSessionPanels()
             return
         }
         guard id != selectedID else { return }
         selectedID = id
         clearPending()
+        resetSessionPanels()
         ui.tlFollow = true
         timeline = []
         subIdx = [:]
         compactAggIndex = nil
         approvals = []
-        checkpoints = []
         liveBudget = nil
         liveCumRounds = nil
-        tree = nil
         turnSteps = []
         turnTasks = []
         tasks = []
@@ -591,7 +623,6 @@ final class AppState {
         turnHistory = []
         ui.turnSummaryOpen = false
         ui.allDetail = nil
-        ui.chgScope = -1
         ui.editingQueueID = nil
         ui.sugIdx = 0
         ui.sugDismissed = false
@@ -630,6 +661,13 @@ final class AppState {
             await loadSnapshot(id)
             await refreshApprovals(id)
             await loadCommands(id)
+        }
+        // 右栏页签保持不变时，也要让会话绑定的数据跟着切换。
+        Task {
+            await loadCheckpoints()
+            await loadGitDiff()
+            await loadScreenshots()
+            await refreshMonitor()
         }
     }
 
@@ -1408,8 +1446,14 @@ final class AppState {
 
     func loadCheckpoints() async {
         guard let id = selectedID else { return }
-        do { checkpoints = (try await backend.checkpoints(id))["checkpoints"].array }
-        catch { failure = error.localizedDescription }
+        do {
+            let rows = (try await backend.checkpoints(id))["checkpoints"].array
+            guard selectedID == id else { return }
+            checkpoints = rows
+        } catch {
+            guard selectedID == id else { return }
+            failure = error.localizedDescription
+        }
     }
 
     func revert(round: Int) async {
@@ -1430,9 +1474,10 @@ final class AppState {
     func loadGitDiff(path: String? = nil) async {
         guard let id = selectedID else { return }
         ui.changesLoading = true
-        defer { ui.changesLoading = false }
+        defer { if selectedID == id { ui.changesLoading = false } }
         do {
             let j = try await backend.gitDiff(id, path: path)
+            guard selectedID == id else { return }
             ui.changesMeta = j
             ui.changes = j["files"].array
             // 非 git 工作区：vs HEAD 永远无结果，默认展示全部历史变更（事件快照）
@@ -1446,7 +1491,10 @@ final class AppState {
             } else if ui.changePath == nil, let first = ui.changes.first {
                 selectChange(first)
             }
-        } catch { failure = error.localizedDescription }
+        } catch {
+            guard selectedID == id else { return }
+            failure = error.localizedDescription
+        }
     }
 
     func selectChange(_ f: J) {
@@ -1530,10 +1578,14 @@ final class AppState {
             var current = ""
             if let data = try? await backend.rawFile(id, path: path),
                let text = String(data: data, encoding: .utf8) { current = text }
+            guard selectedID == id else { return }
             ui.cpDiffPath = "第 \(round) 轮之前 → 现在 · \(path)"
             ui.cpDiffBefore = snap["content"].string ?? ""
             ui.cpDiffAfter = current
-        } catch { failure = error.localizedDescription }
+        } catch {
+            guard selectedID == id else { return }
+            failure = error.localizedDescription
+        }
     }
 
     /// 打开文件预览：按扩展名分流到 图片 / PDF / Markdown / 高亮代码。
@@ -1546,17 +1598,21 @@ final class AppState {
         let ext = (path as NSString).pathExtension.lowercased()
         do {
             if ["png", "jpg", "jpeg", "gif", "heic", "webp", "tiff", "bmp", "pdf"].contains(ext) {
-                ui.previewData = try await backend.rawFile(id, path: path)
+                let data = try await backend.rawFile(id, path: path)
+                guard selectedID == id, ui.previewPath == path else { return }
+                ui.previewData = data
             } else {
                 let j = try await backend.fileContent(id, path: path)
+                guard selectedID == id, ui.previewPath == path else { return }
                 ui.previewData = j["content"].text.data(using: .utf8)
                 if j["truncated"].boolOr() {
                     ui.previewNote = "已截断：仅前 1MB（共 \(j["bytes"].text) 字节）"
                 }
             }
+            guard selectedID == id else { return }
             ui.previewOpenSeq += 1
         } catch {
-            guard ui.previewPath == path else { return }
+            guard selectedID == id, ui.previewPath == path else { return }
             let msg = error.localizedDescription
             let name = (path as NSString).lastPathComponent
             if msg.contains("不存在"), name.count > 3,
@@ -1569,7 +1625,7 @@ final class AppState {
                 let rel = found["path"].text
                 if rel != path {
                     await openFile(path: rel)
-                    if ui.previewPath == rel {
+                    if selectedID == id, ui.previewPath == rel {
                         ui.previewNote = "原路径 \(path) 已不存在，按文件名定位到 \(rel)"
                     }
                     return
@@ -1582,28 +1638,36 @@ final class AppState {
     func loadScreenshots() async {
         guard let id = selectedID else { return }
         do {
-            ui.shots = (try await backend.screenshots(id))["screenshots"].array
+            let rows = (try await backend.screenshots(id))["screenshots"].array
+            guard selectedID == id else { return }
+            ui.shots = rows
             if ui.shotName == nil, let first = ui.shots.first { await openShot(first["name"].text) }
-        } catch { failure = error.localizedDescription }
+        } catch {
+            guard selectedID == id else { return }
+            failure = error.localizedDescription
+        }
     }
 
     func openShot(_ name: String) async {
         guard let id = selectedID, !name.isEmpty else { return }
         ui.shotName = name
-        if let data = try? await backend.screenshot(id, name: name) {
-            ui.shotImage = NSImage(data: data)
-        } else {
-            ui.shotImage = nil
-        }
+        let data = try? await backend.screenshot(id, name: name)
+        guard selectedID == id, ui.shotName == name else { return }
+        ui.shotImage = data.flatMap { NSImage(data: $0) }
     }
 
     func loadTree(path: String = "", refresh: Bool = false) async {
         guard let id = selectedID else { return }
         do {
-            tree = try await backend.fileTree(id, path: path, refresh: refresh)
+            let next = try await backend.fileTree(id, path: path, refresh: refresh)
+            guard selectedID == id else { return }
+            tree = next
             ui.filePath = path
         }
-        catch { failure = error.localizedDescription }
+        catch {
+            guard selectedID == id else { return }
+            failure = error.localizedDescription
+        }
     }
 
     /// 切模式不验指纹，走 /mode 命令：settings 接口不处理 mode，升权由服务端审批链决定。
@@ -1643,12 +1707,19 @@ final class AppState {
     // MARK: 监控面板
 
     func refreshMonitor() async {
+        let id = selectedID
         do {
-            if let id = selectedID { ui.monitorTasks = (try await backend.tasks(id)).array }
-            else { ui.monitorTasks = [] }
-            ui.monitorTeams = (try await backend.teams()).array
+            var tasks: [J] = []
+            if let id { tasks = try await backend.tasks(id).array }
+            let teams = try await backend.teams().array
+            guard selectedID == id else { return }
+            ui.monitorTasks = tasks
+            ui.monitorTeams = teams
             ui.monitorNote = ""
-        } catch { ui.monitorNote = error.localizedDescription }
+        } catch {
+            guard selectedID == id else { return }
+            ui.monitorNote = error.localizedDescription
+        }
     }
 
     func interruptSession(_ id: String) async {

@@ -3088,7 +3088,7 @@ struct MonitorPane: View {
             .padding(DS.gapL)
         }
         .background(DS.bg)
-        .task {
+        .task(id: state.selectedID) {
             await state.refreshMonitor()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -3379,7 +3379,7 @@ struct FilesPane: View {
                 .frame(maxHeight: .infinity)
             }
         }
-        .task {
+        .task(id: state.selectedID) {
             // 有待定位的预览文件时交给 locatePreviewFile 决定加载哪个目录，避免并发抢 tree
             if state.tree == nil && (state.ui.previewPath.isEmpty || state.ui.previewOpenSeq == 0) {
                 await state.loadTree(path: "")
@@ -3593,7 +3593,7 @@ struct CheckpointsPane: View {
                 .background(DS.bg)
             }
         }
-        .task {
+        .task(id: state.selectedID) {
             if state.checkpoints.isEmpty { await state.loadCheckpoints() }
         }
         .safeAreaInset(edge: .bottom) {
@@ -3840,7 +3840,7 @@ struct ChangesPane: View {
                 }
             }
         }
-        .task {
+        .task(id: state.selectedID) {
             if state.ui.changes.isEmpty { await state.loadGitDiff() }
         }
     }
@@ -4065,7 +4065,7 @@ struct ShotsPane: View {
             }
             .frame(minWidth: 420)
         }
-        .task {
+        .task(id: state.selectedID) {
             if state.ui.shots.isEmpty { await state.loadScreenshots() }
         }
     }
