@@ -2170,14 +2170,20 @@ struct TurnGroupView: View {
     private func resultSummary(_ r: TimelineItem) -> some View {
         let ft = r.payload["final_text"].text
         let mode = state.snapshot?["mode"].text
+        let shaped = ResultSummaryShape.shape(finalText: ft, payload: r.payload)
         if !ft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mode != "PLAN" {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Text("结果汇总").font(.system(size: 13, weight: .bold)).foregroundStyle(DS.fg)
                     Spacer(minLength: 4)
-                    CopyPill(text: ft, label: "复制", state: state)
+                    CopyPill(text: shaped.copyText, label: "复制", state: state)
                 }
-                MDBlocksView(source: ft)
+                if !shaped.body.isEmpty {
+                    MDBlocksView(source: shaped.body)
+                }
+                if let ledger = shaped.ledger {
+                    LedgerSummaryView(ledger: ledger)
+                }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
