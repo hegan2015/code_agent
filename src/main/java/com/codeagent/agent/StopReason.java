@@ -13,7 +13,9 @@ public enum StopReason {
     error(ResultStatus.failed),
     team_terminated(ResultStatus.partial),
     /** 模型不再调工具，但台账仍有未完成项：不能算成功。 */
-    unfinished(ResultStatus.partial);
+    unfinished(ResultStatus.partial),
+    /** 无进展/前提缺失/批量放弃主线：停止施工，等待用户决定。 */
+    blocked(ResultStatus.partial);
 
     private final ResultStatus status;
 

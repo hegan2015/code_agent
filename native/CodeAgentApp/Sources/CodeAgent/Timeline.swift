@@ -95,11 +95,12 @@ extension TimelineItem {
             detail = msg + (p["recoverable"].boolOr(false) ? "（可恢复）" : "")
         case "result":
             let status = p["status"].text.lowercased()
-            icon = status == "success" ? "🏁" : status == "partial" ? "⚠️" : "⛔"
-            title = "本轮结束"
-            level = status == "success" ? .ok : status == "partial" ? .warn : .error
+            let stop = p["stop_reason"].text
+            icon = stop == "blocked" ? "⛔" : status == "success" ? "🏁" : status == "partial" ? "⚠️" : "⛔"
+            title = stop == "blocked" ? "本轮阻塞 · 待用户决定" : "本轮结束"
+            level = stop == "blocked" ? .error : status == "success" ? .ok : status == "partial" ? .warn : .error
             // 与 B/S 一致：最终答复抽进「结果汇总」块，本卡只留 stop 与指标
-            detail = "stop=\(p["stop_reason"].text.isEmpty ? "unknown" : p["stop_reason"].text)"
+            detail = "stop=\(stop.isEmpty ? "unknown" : stop)"
         case "todos":
             icon = "☑️"; title = "TODO 更新"
             detail = todosText(p)

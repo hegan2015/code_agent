@@ -2919,6 +2919,28 @@ struct TimelineRow: View {
                 if !item.turnFilesSnap.isEmpty {
                     resultChanges(item.turnFilesSnap)
                 }
+                // 宿主判定阻塞：给出原因与一键继续入口，把决定权交还用户
+                if item.payload["stop_reason"].text == "blocked" {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("已暂停 · 需要你的决定")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        let why = item.payload["blocked_reason"].text
+                        if !why.isEmpty {
+                            Text(why).font(DS.mono(11)).foregroundStyle(DS.dim)
+                        }
+                        HStack(spacing: 8) {
+                            Button("处理好了，继续") {
+                                state.input = "我处理好了，继续"
+                                Task { await state.send() }
+                            }
+                            .buttonStyle(.webGhost)
+                            Spacer(minLength: 0)
+                        }
+                        .font(.system(size: 11))
+                    }
+                    .padding(.top, 8)
+                }
                 // B/S loop-continue：达轮次上限时给一键续跑入口
                 if item.payload["stop_reason"].text == "max_rounds" {
                     HStack(spacing: 8) {
@@ -2988,8 +3010,11 @@ struct TimelineRow: View {
 
     /// 结果汇总指标盒（对应 B/S eventMetrics）：轮次 / Token / 累计金额 / 活跃
     private func resultMetrics(_ p: J) -> some View {
+        let kind = p["turn_kind"].text
+        let kindLabel = kind == "report" ? " · 汇报" : kind == "commit" ? " · 提交" : ""
         let boxes: [(String, String)] = [
-            ("本轮轮次", Self.fmtNum(p["turn_rounds"].intOr(0))),
+            ("本轮轮次", Self.fmtNum(p["turn_rounds"].intOr(0)) + kindLabel),
+            ("工具调用", Self.fmtNum(p["tool_calls"].intOr(0))),
             ("Token", "+" + Self.fmtNum(p["prompt_tokens"].intOr(0)) + " / "
                 + Self.fmtNum(p["completion_tokens"].intOr(0))),
             ("累计金额", String(format: "%.4f", p["cost_total"].doubleOr(0))

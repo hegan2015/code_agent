@@ -72,6 +72,12 @@ public class AgentSession {
     public volatile List<Map<String, Object>> turnFiles = List.of();
     public volatile int consecutiveFailures = 0;
     public volatile boolean toolsWithdrawn = false;
+    /** 本轮是汇报/状态类指令：只给只读工具且有调用预算。 */
+    public volatile boolean reportOnlyTurn = false;
+    public volatile int turnToolBudget = -1;
+    public volatile String blockedReason = null;
+    /** 用户原话中的硬约束，跨轮重注入系统提示。 */
+    public final List<String> pinnedConstraints = Collections.synchronizedList(new ArrayList<>());
 
     public volatile long promptTokens = 0;
     public volatile long completionTokens = 0;

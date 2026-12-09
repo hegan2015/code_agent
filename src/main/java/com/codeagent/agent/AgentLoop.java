@@ -45,6 +45,12 @@ import java.util.concurrent.Future;
 public class AgentLoop {
 
     private static final Logger log = LoggerFactory.getLogger(AgentLoop.class);
+    /** 汇报轮只读查询预算；提交/推送轮工具预算；防止收尾指令变成施工。 */
+    static final int REPORT_TOOL_BUDGET = 2;
+    static final int COMMIT_TOOL_BUDGET = 20;
+    static final int NO_PROGRESS_WARN = 6;
+    static final int NO_PROGRESS_BLOCK = 9;
+    static final long TURN_ACTIVE_CAP_MS = 1_800_000L;
 
     private final AppProps props;
     private final ToolRegistry registry;
@@ -169,6 +175,19 @@ public class AgentLoop {
         int unfinishedNudges = 0;
         boolean usedToolsThisTurn = false;
         int ledgerRevAtStart = com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id).rev();
+        String turnKind = classifyTurn(userText);
+        s.reportOnlyTurn = "report".equals(turnKind);
+        s.turnToolBudget = "report".equals(turnKind) ? REPORT_TOOL_BUDGET
+                : "commit".equals(turnKind) ? COMMIT_TOOL_BUDGET : -1;
+        s.blockedReason = null;
+        captureConstraints(s, userText);
+        int toolCallsThisTurn = 0;
+        int lastProgressRev = ledgerRevAtStart;
+        int noProgressRounds = 0;
+        boolean noProgressWarned = false;
+        int droppedAtStart = countDropped(s);
+        boolean dropWarned = false;
+        long turnStartActiveMs = s.activeMillis();
 
         try {
             s.toolsWithdrawn = false;
@@ -216,6 +235,9 @@ public class AgentLoop {
                 String mem = memory.inject(s);
                 String system = SystemPrompts.main(s, ctx, skillMeta, mem);
                 List<Map<String, Object>> schemas = s.toolsWithdrawn ? List.of() : registry.schemas(ctx);
+                if (!s.toolsWithdrawn && s.reportOnlyTurn) {
+                    schemas = readOnlySchemas(ctx, schemas);
+                }
 
                 /* 窗口过滤要拿当前占用做分母，所以先算一次预算再定模型 */
                 int occupancy = context.budget(s, system, schemas, skillMeta, mem).total();
@@ -330,10 +352,13 @@ public class AgentLoop {
 
                 if (!assistant.hasToolCalls()) {
                     if (!s.toolsWithdrawn) {
+                        // 汇报/提交轮是收尾，不因历史遗留项被拖回施工
+                        boolean ledgerGateApplies = !s.reportOnlyTurn && !"commit".equals(turnKind);
                         // 只有「本轮确实干过活」才把台账开口当作未完成：纯问答不被历史遗留项打扰
                         boolean ledgerTouched = com.codeagent.tool.builtin.TaskLedger
                                 .load(s.workspace, s.id).rev() != ledgerRevAtStart;
-                        String open = usedToolsThisTurn || ledgerTouched ? openLedgerItems(s) : null;
+                        String open = ledgerGateApplies && (usedToolsThisTurn || ledgerTouched)
+                                ? openLedgerItems(s) : null;
                         if (open == null) {
                             reason = StopReason.completed;
                         } else if (unfinishedNudges < 2 && turnRounds < maxRounds) {
@@ -407,6 +432,74 @@ public class AgentLoop {
                     break;
                 }
 
+                toolCallsThisTurn += assistant.toolCalls.size();
+                int ledgerRevNow = com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id).rev();
+                boolean ledgerProgress = ledgerRevNow != lastProgressRev;
+                if (ledgerProgress) {
+                    lastProgressRev = ledgerRevNow;
+                }
+                boolean fileProgress = false;
+                boolean verifyProgress = false;
+                for (int i = 0; i < assistant.toolCalls.size(); i++) {
+                    if (results.get(i).ok && results.get(i).change != null) {
+                        fileProgress = true;
+                    }
+                    if (results.get(i).ok && "VerifyItem".equals(assistant.toolCalls.get(i).name)) {
+                        verifyProgress = true;
+                    }
+                }
+                boolean workTurn = !s.reportOnlyTurn && !"commit".equals(turnKind);
+                if (ledgerProgress || fileProgress || verifyProgress) {
+                    noProgressRounds = 0;
+                } else if (workTurn && !s.toolsWithdrawn) {
+                    noProgressRounds++;
+                    if (noProgressRounds == NO_PROGRESS_WARN && !noProgressWarned) {
+                        noProgressWarned = true;
+                        error(out, ErrorCode.E_LOOP_WARN, "已连续 " + noProgressRounds
+                                + " 轮没有台账变更、文件写入或验收通过：停止换命令试探，转向阻塞说明");
+                        s.history.add(ChatMessage.user(SystemPrompts.ESCALATE_NUDGE));
+                        bus.emit(s.id, "escalate", Map.of("round", turnRounds,
+                                "why", "连续 " + noProgressRounds + " 轮无进展"));
+                    } else if (noProgressRounds >= NO_PROGRESS_BLOCK) {
+                        reason = block(s, out, "连续 " + noProgressRounds
+                                + " 轮无台账变更、无文件写入、无验收通过");
+                        drainSteering(s, out);
+                        continue;
+                    }
+                }
+
+                if (s.turnToolBudget > 0 && toolCallsThisTurn >= s.turnToolBudget && !s.toolsWithdrawn) {
+                    s.toolsWithdrawn = true;
+                    error(out, ErrorCode.E_LOOP_WARN, "本轮已用 " + toolCallsThisTurn + " 次工具，达到"
+                            + (s.reportOnlyTurn ? "汇报" : "提交/推送") + "预算 " + s.turnToolBudget + "，已摘工具收敛");
+                    s.history.add(ChatMessage.user(s.reportOnlyTurn
+                            ? SystemPrompts.REPORT_CONVERGE : SystemPrompts.CONVERGE));
+                    reason = s.reportOnlyTurn ? StopReason.completed : StopReason.unfinished;
+                }
+
+                long turnCap = s.extra.get("max_turn_active_ms") instanceof Number tn
+                        ? tn.longValue() : TURN_ACTIVE_CAP_MS;
+                if (workTurn && !s.toolsWithdrawn
+                        && s.activeMillis() - turnStartActiveMs >= turnCap) {
+                    s.toolsWithdrawn = true;
+                    error(out, ErrorCode.E_TIME_BUDGET_EXCEEDED, "本轮活跃时长已超 " + (turnCap / 60_000)
+                            + " 分钟，已摘工具强制收敛；遗留项可下一轮继续");
+                    s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
+                    reason = StopReason.time_exceeded;
+                }
+
+                int droppedNow = countDropped(s);
+                if (workTurn && !s.toolsWithdrawn && droppedNow - droppedAtStart >= 2) {
+                    reason = block(s, out, "本轮连续放弃 " + (droppedNow - droppedAtStart) + " 项台账任务");
+                    drainSteering(s, out);
+                    continue;
+                }
+                if (workTurn && !dropWarned && droppedNow >= 2) {
+                    dropWarned = true;
+                    error(out, ErrorCode.E_LOOP_WARN, "台账已放弃 " + droppedNow
+                            + " 项：如属主线，请停止并输出阻塞卡，把决定权交还用户");
+                }
+
                 // 轮次边界是唯一的消息安全注入点：此刻 tool 结果已全部回填，配对完整
                 drainSteering(s, out);
 
@@ -462,7 +555,19 @@ public class AgentLoop {
                 finalText = finalText == null || finalText.isBlank()
                         ? ledgerReport : finalText + "\n\n" + ledgerReport;
             }
+            if (reason == StopReason.blocked) {
+                String why = s.blockedReason == null ? "需要用户决定" : s.blockedReason;
+                finalText = (finalText == null || finalText.isBlank() ? "" : finalText + "\n\n")
+                        + "⛔ 已暂停施工：" + why + "。处理后回复「继续」即可接着做。";
+            }
             rp.put("final_text", finalText);
+            rp.put("turn_kind", turnKind);
+            rp.put("tool_calls", toolCallsThisTurn);
+            rp.put("tool_budget", s.turnToolBudget);
+            if (reason == StopReason.blocked) {
+                rp.put("blocked", true);
+                rp.put("blocked_reason", s.blockedReason == null ? "需要用户决定" : s.blockedReason);
+            }
             Map<String, Object> ledgerPayload = new LinkedHashMap<>();
             ledgerPayload.put("rev", finalLedger.rev());
             ledgerPayload.put("tasks", finalLedger.tasks());
@@ -513,6 +618,85 @@ public class AgentLoop {
             sb.append('\n');
         }
         return sb.toString().trim();
+    }
+
+    /** 汇报/提交类指令识别：短句才按收尾处理，带附件或长描述一律视为施工。 */
+    static String classifyTurn(String text) {
+        if (text == null) {
+            return "work";
+        }
+        if (text.indexOf("<attached_file") >= 0) {
+            return "work";
+        }
+        String t = text.strip();
+        if (t.isEmpty() || t.length() > 40) {
+            return "work";
+        }
+        String lower = t.toLowerCase(java.util.Locale.ROOT);
+        if (lower.matches("(?s).*(继续|接着|然后|再改|修复|实现|检查|运行|跑一下|写|改).*")) {
+            return "work";
+        }
+        if (lower.matches("(?s).*(提交|推送|commit|push).*")) {
+            return "commit";
+        }
+        if (lower.matches("(?s).*(进展|进度|报告|汇报|总结|状态|情况|做了什么|干了什么|干了些啥|status).*")) {
+            return "report";
+        }
+        return "work";
+    }
+
+    /** 用户原话里的硬约束逐句固化，跨轮重注入；只留最近 6 条，避免提示膨胀。 */
+    private static void captureConstraints(AgentSession s, String text) {
+        if (text == null) {
+            return;
+        }
+        for (String line : text.split("\\R")) {
+            String l = line.strip();
+            if (l.isEmpty() || l.length() > 200) {
+                continue;
+            }
+            if (!l.matches("(?s).*(必须|不要|禁止|只能|不许|务必|千万|不得|严禁).*")
+                    || s.pinnedConstraints.contains(l)) {
+                continue;
+            }
+            s.pinnedConstraints.add(l);
+            while (s.pinnedConstraints.size() > 6) {
+                s.pinnedConstraints.remove(0);
+            }
+        }
+    }
+
+    private static int countDropped(AgentSession s) {
+        int n = 0;
+        for (Map<String, Object> t : com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id).tasks()) {
+            if ("dropped".equals(String.valueOf(t.get("status")))) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private List<Map<String, Object>> readOnlySchemas(ToolContext ctx, List<Map<String, Object>> all) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> sc : all) {
+            Object n = sc.get("name");
+            Tool t = n instanceof String name ? registry.find(ctx, name) : null;
+            if (t != null && t.readOnly()) {
+                out.add(sc);
+            }
+        }
+        return out;
+    }
+
+    /** 摘工具 + 阻塞提示；循环继续一轮让模型把阻塞卡写出来。 */
+    private StopReason block(AgentSession s, AgentEventListener out, String why) {
+        s.blockedReason = why;
+        s.toolsWithdrawn = true;
+        log.warn("blocked session={} reason={}", s.id, why);
+        error(out, ErrorCode.E_LOOP_BREAKER, "已暂停施工：" + why + "。已摘工具，请按阻塞卡向用户说明");
+        s.history.add(ChatMessage.user(SystemPrompts.BLOCK_NUDGE));
+        bus.emit(s.id, "blocked", Map.of("reason", why, "round", s.rounds.get()));
+        return StopReason.blocked;
     }
 
     /** 多步任务却还没建台账：第二轮起注入一次计划提示（只一次，不进历史）。 */
@@ -731,7 +915,7 @@ public class AgentLoop {
             s.extra.remove("auto_reason");
             return s.modelName;
         }
-        boolean preferCheap = preferCheap(s);
+        boolean preferCheap = preferCheap(s) && !longTask(s);
         com.codeagent.llm.ModelRouter.Decision d = router.route(s, occupancy, preferCheap, excludedModels(s));
         s.extra.put("auto_occupancy", occupancy);
         String name = d.model() == null ? models.strongDefault() : d.model();
@@ -760,6 +944,12 @@ public class AgentLoop {
         }
     }
 
+    /** 干活进入长任务（15 轮或 10 分钟活跃）后固定用强模型：便宜模型在长任务里更容易原地打转。 */
+    private static boolean longTask(AgentSession s) {
+        return s.mode.writesAllowed()
+                && (s.rounds.get() >= 15 || s.activeMillis() >= 10 * 60 * 1000L);
+    }
+
     /** 窗口过滤的下一轮候选要与真实决策同口径，否则失败事件里的「下一个模型」是猜的。 */
     private static boolean preferCheap(AgentSession s) {
         return s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
@@ -785,7 +975,8 @@ public class AgentLoop {
         int occupancy = s.extra.get("auto_occupancy") instanceof Number n ? n.intValue() : 0;
         List<String> remaining = router.candidates(s, occupancy, excluded).stream()
                 .map(com.codeagent.llm.ModelRouter.Candidate::name).toList();
-        com.codeagent.llm.ModelRouter.Decision next = router.route(s, occupancy, preferCheap(s), excluded);
+        com.codeagent.llm.ModelRouter.Decision next = router.route(s, occupancy,
+                preferCheap(s) && !longTask(s), excluded);
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("failed", failed);
         ev.put("reason", why);

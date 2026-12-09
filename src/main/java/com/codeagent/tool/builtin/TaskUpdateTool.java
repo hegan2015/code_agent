@@ -32,7 +32,9 @@ public class TaskUpdateTool implements Tool {
                 "acceptance", Schemas.prop("string", "验收命令（可复现的判定方式）；add/update 用。"
                         + "声明后必须先 VerifyItem 跑通才能 completed"),
                 "note", Schemas.prop("string", "备注，可选"),
-                "reason", Schemas.prop("string", "放弃原因，drop 必填"));
+                "reason", Schemas.prop("string", "放弃原因，drop 必填"),
+                "blocker", Schemas.prop("string", "drop 的阻塞类型：缺权限 | 缺环境 | 缺数据 | 方向不清 | 做不到 | 用户取消"),
+                "need_user", Schemas.prop("string", "drop 后需要用户做什么才能恢复，可选"));
         Map<String, Object> items = new LinkedHashMap<>();
         items.put("type", "object");
         items.put("properties", op);
@@ -43,7 +45,8 @@ public class TaskUpdateTool implements Tool {
         return Schemas.spec(name(), "维护会话任务台账（跨轮稳定）。多步任务开始前先 add 建立台账，"
                         + "每项尽量给 acceptance（可复现的验收命令）；"
                         + "开始一项 update 为 in_progress；完成一项先 VerifyItem 跑通验收命令，再 update 为 completed；"
-                        + "确定不做必须 drop 并提供 reason（只标记放弃，不会物理删除）；"
+                        + "确定不做必须 drop 并提供 reason，同时给 blocker（缺权限/缺环境/缺数据/方向不清/做不到/用户取消）"
+                        + "与 need_user（需要用户做什么才能恢复）；一次放弃多项或放弃主线项须先输出阻塞卡（只标记放弃，不会物理删除）；"
                         + "需要恢复已放弃任务用 reopen。"
                         + "本轮临时执行步骤用 TodoList，不要用本工具表达步骤；本工具不支持整体覆盖清单。",
                 Schemas.props("operations", operations), List.of("operations"));
@@ -66,7 +69,25 @@ public class TaskUpdateTool implements Tool {
             if (!(o instanceof Map<?, ?> m)) {
                 return ToolResult.fail("operations 每项必须是对象，含 op 与对应字段。");
             }
-            ops.add((Map<String, Object>) m);
+            Map<String, Object> op = new LinkedHashMap<>((Map<String, Object>) m);
+            if ("drop".equals(String.valueOf(op.get("op")))) {
+                String reason = op.get("reason") instanceof String r ? r.trim() : "";
+                String blocker = op.get("blocker") instanceof String b ? b.trim() : "";
+                String needUser = op.get("need_user") instanceof String n ? n.trim() : "";
+                StringBuilder merged = new StringBuilder();
+                if (!blocker.isBlank()) {
+                    merged.append('[').append(blocker).append("] ");
+                }
+                merged.append(reason);
+                if (!needUser.isBlank()) {
+                    if (!merged.isEmpty()) {
+                        merged.append(" · ");
+                    }
+                    merged.append("需要用户：").append(needUser);
+                }
+                op.put("reason", merged.toString());
+            }
+            ops.add(op);
         }
         try {
             TaskLedger.Applied applied = TaskLedger.apply(ctx, ops);

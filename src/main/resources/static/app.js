@@ -2541,12 +2541,24 @@ function handle(name, p) {
       eventMeta(ev.head, 'stop=' + (p.stop_reason || 'unknown'));
       ev.body.appendChild(eventMetrics([
         ['本轮轮次', fmtEventNumber(p.turn_rounds)],
+        ['工具调用', fmtEventNumber(p.tool_calls || 0)],
         ['Token', '+' + fmtEventNumber(p.prompt_tokens) + ' / ' + fmtEventNumber(p.completion_tokens)],
         ['累计金额', Number(p.cost_total || 0).toFixed(4) + (p.currency ? ' ' + p.currency : '')],
         ['活跃', Math.round((p.active_ms || 0) / 1000) + 's']
       ]));
       const changed = collectTurnChanges();
       if (changed.files.length) ev.body.appendChild(resultChangesBlock(changed.files));
+      if (p.stop_reason === 'blocked') {
+        const card = el('div', 'result-summary');
+        const head = el('div', 'result-summary-head');
+        head.appendChild(el('span', 'result-summary-title', '已暂停 · 需要你的决定'));
+        card.appendChild(head);
+        card.appendChild(el('div', 'result-note', p.blocked_reason || '当前路线无进展或关键前提缺失，宿主已停止继续执行。'));
+        const btn = el('button', 'ghost mini', '处理好了，继续');
+        btn.onclick = () => { input.value = '我处理好了，继续'; send(); };
+        card.appendChild(btn);
+        ev.body.appendChild(card);
+      }
       if (p.stop_reason === 'max_rounds' && S.continueBtn) {
         S.continueBtn.disabled = false;
         S.continueBtn.textContent = '继续当前会话（恢复工具）';
