@@ -24,5 +24,10 @@ public interface Tool {
         return 0;
     }
 
+    /** 独占工具（需要与用户交互）：本轮不得与其他工具并行，避免会话状态来回切换。 */
+    default boolean exclusive() {
+        return false;
+    }
+
     ToolResult execute(ToolContext ctx, Map<String, Object> args);
 }

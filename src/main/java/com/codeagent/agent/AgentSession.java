@@ -54,6 +54,8 @@ public class AgentSession {
     /** 会话级「按工具名」放行：MCP 工具参数每次不同，按签名记会反复询问。 */
     public final Set<String> sessionToolAllows = ConcurrentHashMap.newKeySet();
     public final Map<String, ApprovalRequest> approvals = new ConcurrentHashMap<>();
+    /** 挂起的 AskUserQuestion 提问（与审批各自独立，互不覆盖）。 */
+    public final Map<String, QuestionRequest> questions = new ConcurrentHashMap<>();
     public final Map<String, BackgroundTask> tasks = new ConcurrentHashMap<>();
     public final Map<String, SubAgentTask> subagentTasks = new ConcurrentHashMap<>();
     public volatile boolean persistTrajectory = true;
@@ -269,6 +271,21 @@ public class AgentSession {
         public volatile String by;
         public volatile String userReason;
         public final java.util.concurrent.CompletableFuture<Boolean> future = new java.util.concurrent.CompletableFuture<>();
+    }
+
+    /** 结构化提问：阻塞在 Agent 工具里，客户端作答后 future 带回逐题答案。 */
+    public static class QuestionRequest {
+        public String requestId;
+        public volatile AgentSession requestedBy;
+        /** 规范化后的问题列表：[{question, header, multi_select, options:[{label, description}]}]。 */
+        public List<Map<String, Object>> questions = List.of();
+        public long requestedAt = System.currentTimeMillis();
+        public long expiresAt;
+        public volatile String status = "pending";
+        public volatile String by;
+        public volatile List<Map<String, Object>> answers = List.of();
+        public volatile String note;
+        public final java.util.concurrent.CompletableFuture<List<Map<String, Object>>> future = new java.util.concurrent.CompletableFuture<>();
     }
 
     public static final class SubAgentTask {

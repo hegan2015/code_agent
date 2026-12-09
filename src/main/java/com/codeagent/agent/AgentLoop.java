@@ -132,6 +132,8 @@ public class AgentLoop {
         m.put("tools", registry.visible(ctx).stream().map(Tool::name).toList());
         m.put("pending_approvals", s.approvals.values().stream().filter(a -> "pending".equals(a.status))
                 .map(a -> a.requestId).toList());
+        m.put("pending_questions", s.questions.values().stream().filter(q -> "pending".equals(q.status))
+                .map(q -> q.requestId).toList());
         m.put("subagent_tasks", s.subagentTaskSnapshots());
         m.put("depth", s.depth);
         m.put("team_id", s.teamId);
@@ -784,7 +786,7 @@ public class AgentLoop {
         List<String> paths = new ArrayList<>();
         for (ToolCall c : calls) {
             Tool t = registry.find(ctx, c.name);
-            if (t == null || !t.readOnly()) {
+            if (t == null || !t.readOnly() || t.exclusive()) {
                 return false;
             }
             for (String key : List.of("path", "file_path", "pattern", "command")) {

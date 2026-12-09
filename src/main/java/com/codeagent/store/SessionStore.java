@@ -765,6 +765,24 @@ public class SessionStore {
             warnings.add("恢复时挂起审批一律按拒绝处理（未执行）：" + asked
                     + "。副作用未发生，需要就重新发起并由用户重新裁决。");
         }
+        java.util.Set<String> askedQuestions = new java.util.LinkedHashSet<>();
+        java.util.Set<String> answeredQuestions = new java.util.HashSet<>();
+        for (Map<String, Object> r : records) {
+            Object rid = r.get("request_id");
+            if (!(rid instanceof String rs)) {
+                continue;
+            }
+            if ("question_ask".equals(r.get("event"))) {
+                askedQuestions.add(rs);
+            } else if ("question_result".equals(r.get("event"))) {
+                answeredQuestions.add(rs);
+            }
+        }
+        askedQuestions.removeAll(answeredQuestions);
+        if (!askedQuestions.isEmpty()) {
+            warnings.add("恢复时挂起提问按未作答处理（未记录答案）：" + askedQuestions
+                    + "。若需要该决定，请重新提问或按正文中的默认方案继续。");
+        }
         if (!skills.isEmpty()) {
             warnings.add("按轨迹重建技能注册：" + skills);
         }

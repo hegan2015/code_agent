@@ -635,6 +635,82 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 }
 .approval select:focus, .approval input:focus { outline: none; border-color: var(--accent); }
 
+/* ── 提问卡（AskUserQuestion） ───────────────────── */
+.ask-card {
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+  border-radius: var(--r-lg);
+  padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.ask-head { display: flex; align-items: center; gap: 8px; }
+.ask-kicker { font-size: 10px; font-weight: 600; letter-spacing: .6px; text-transform: uppercase; color: var(--accent2); }
+.ask-badge {
+  margin-left: auto; font-size: 11px; color: var(--dim);
+  border: 1px solid var(--line); border-radius: 999px; padding: 1px 8px;
+}
+.ask-badge[data-state="ok"] { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, var(--line)); }
+.ask-badge[data-state="warn"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+.ask-q { display: flex; flex-direction: column; gap: 6px; }
+.ask-q-title { display: flex; gap: 8px; align-items: baseline; font-size: 13px; font-weight: 600; color: var(--fg); }
+.ask-q-no {
+  flex: none; width: 18px; height: 18px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 10px; color: var(--accent2); background: color-mix(in srgb, var(--accent) 18%, var(--panel2));
+}
+.ask-q-text { flex: 1; }
+.ask-q-mode {
+  font-size: 10px; font-weight: 400; color: var(--dim);
+  border: 1px solid var(--line); border-radius: 4px; padding: 0 5px;
+}
+.ask-opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
+.ask-opt {
+  text-align: left; display: flex; flex-direction: column; gap: 3px;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--panel2); color: var(--fg); cursor: pointer; font: inherit;
+  transition: border-color .12s ease, background .12s ease;
+}
+.ask-opt:hover:not(:disabled) { border-color: var(--accent); }
+.ask-opt.picked {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel2));
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.ask-opt:disabled { cursor: default; opacity: .75; }
+.ask-opt-label { font-size: 12px; font-weight: 600; }
+.ask-opt-desc { font-size: 11px; color: var(--dim); line-height: 1.45; }
+.ask-other {
+  background: var(--panel2); color: var(--fg);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  padding: 6px 9px; font-family: var(--mono); font-size: 12px;
+}
+.ask-other:focus { outline: none; border-color: var(--accent); }
+.ask-other:disabled { opacity: .55; }
+.ask-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ask-submit {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 80%, #fff), var(--accent));
+  color: #07161f; border: 0; border-radius: var(--r-sm);
+  padding: 6px 14px; font-weight: 600; cursor: pointer;
+}
+.ask-submit:hover:not(:disabled) { filter: brightness(1.06); }
+.ask-submit:disabled { opacity: .45; cursor: not-allowed; }
+.ask-note { font-size: 11px; color: var(--dim); }
+.ask-card[data-state="submitting"] .ask-note { color: var(--accent2); }
+.ask-result {
+  border-top: 1px dashed var(--line); padding-top: 8px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.ask-result-head { font-size: 11px; font-weight: 600; color: var(--ok); }
+.ask-card[data-state="timeout"] .ask-result-head,
+.ask-card[data-state="interrupted"] .ask-result-head,
+.ask-card[data-state="error"] .ask-result-head { color: var(--warn); }
+.ask-result-line { display: flex; gap: 8px; font-size: 12px; }
+.ask-result-q {
+  color: var(--dim); flex: 0 1 auto; max-width: 55%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ask-result-a { color: var(--fg); flex: 1; }
+
 /* ── 输入区 ───────────────────────────────────────── */
 #composer {
   border-top: 1px solid var(--line);

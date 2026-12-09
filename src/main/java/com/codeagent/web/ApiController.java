@@ -138,6 +138,8 @@ public class ApiController {
             m.put("team_id", s.teamId);
             m.put("pending_approvals", s.approvals.values().stream()
                     .filter(r -> "pending".equals(r.status)).count());
+            m.put("pending_questions", s.questions.values().stream()
+                    .filter(r -> "pending".equals(r.status)).count());
             m.put("meta", store.readMeta(s.id));
             live.add(m);
         }
@@ -247,11 +249,15 @@ public class ApiController {
                 .filter(r -> "pending".equals(r.status))
                 .map(r -> r.requestId)
                 .toList();
+        List<String> pendingQuestions = session.questions.values().stream()
+                .filter(r -> "pending".equals(r.status))
+                .map(r -> r.requestId)
+                .toList();
         // 断线重连时浏览器自动带 Last-Event-ID 头（环形数字），客户端同时用 query 传 f<轨迹序号>。
         // f 序号跨后端重启稳定，优先用它，否则重启后会被数字 id 拖进整段回放（可见闪屏）
         String resume = lastEventId;
         if (query != null && query.startsWith("f")) resume = query;
-        return hub.open(id, resume, pendingApprovals);
+        return hub.open(id, resume, pendingApprovals, pendingQuestions);
     }
 
     /** 会话不在内存时给 SSE 一个明确的收尾帧，客户端据此停止重连并提示重新加载。 */
@@ -411,6 +417,41 @@ public class ApiController {
                                        @RequestBody Map<String, Object> body) {
         return sessions.resolveApproval(id, requestId, str(body.get("decision")),
                 str(body.get("scope")), str(body.get("reason")));
+    }
+
+    @GetMapping("/sessions/{id}/questions")
+    public List<Map<String, Object>> questions(@PathVariable String id) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (AgentSession.QuestionRequest r : sessions.get(id).questions.values()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("request_id", r.requestId);
+            m.put("session_id", r.requestedBy == null ? id : r.requestedBy.ownerSession().id);
+            m.put("requester_session_id", r.requestedBy == null ? id : r.requestedBy.id);
+            m.put("questions", r.questions);
+            m.put("status", r.status);
+            m.put("by", r.by);
+            m.put("answers", r.answers);
+            m.put("note", r.note);
+            m.put("requested_at", r.requestedAt);
+            m.put("expires_at", r.expiresAt);
+            out.add(m);
+        }
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    @PostMapping("/sessions/{id}/questions/{requestId}")
+    public Map<String, Object> answerQuestion(@PathVariable String id, @PathVariable String requestId,
+                                              @RequestBody Map<String, Object> body) {
+        List<Map<String, Object>> answers = new ArrayList<>();
+        if (body.get("answers") instanceof List<?> list) {
+            for (Object o : list) {
+                if (o instanceof Map<?, ?> m) {
+                    answers.add((Map<String, Object>) m);
+                }
+            }
+        }
+        return sessions.resolveQuestion(id, requestId, answers);
     }
 
     @PostMapping("/sessions/{id}/title")

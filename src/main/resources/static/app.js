@@ -79,6 +79,9 @@ const S = {
   turnTools: new Set(),
   approvals: {},
   pendingApprovals: new Set(),
+  questions: {},
+  pendingQuestions: new Set(),
+  askToolIds: new Set(),
   renaming: null,
   think: null,
   commands: [],
@@ -1895,6 +1898,7 @@ function paintSnapshot(s) {
     updateTurnSummary();
   }
   syncApprovals(s.pending_approvals || []);
+  syncQuestions(s.pending_questions || []);
   (s.subagent_tasks || []).forEach(paintSubAgent);
 }
 
@@ -2154,6 +2158,7 @@ function connect() {
   es.addEventListener('session_gone', () => showSsePaused(S.id));
   const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
     'message', 'budget', 'compacting', 'compressed', 'workspace_lock', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
+    'question_ask', 'question_result',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
     'todos', 'tasks', 'plan_approved', 'checkpoint_reverted', 'worktree'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
@@ -2284,6 +2289,7 @@ function handle(name, p) {
   switch (name) {
     case 'hello':
       syncApprovals(p.pending_approvals || []);
+      syncQuestions(p.pending_questions || []);
       break;
     case 'replay_notice':
       if (p.tail) break; // 按本地快照续发的尾段：静默衔接，不插提示行
@@ -2424,8 +2430,12 @@ function handle(name, p) {
       }
       break;
     }
-    case 'tool_call': toolCard(p); if (S.chg.open) renderChangesPanel(); break;
+    case 'tool_call':
+      /* 提问本身已有对话内选择卡，不再另起一张工具卡 */
+      if (p.name === 'AskUserQuestion') { S.askToolIds.add(p.tool_use_id); break; }
+      toolCard(p); if (S.chg.open) renderChangesPanel(); break;
     case 'tool_result': {
+      if (p.tool_use_id && S.askToolIds.has(p.tool_use_id)) { S.askToolIds.delete(p.tool_use_id); break; }
       const c = S.cards[p.tool_use_id];
       if (c && c.dataset.kind === 'file') {
         updateFileToolResult(c, p);
@@ -2482,6 +2492,13 @@ function handle(name, p) {
       refresh();
       break;
     }
+    case 'question_ask':
+      /* 历史里的提问也渲染成卡（关闭态）；仍在挂起的由 hello/snapshot 的 pending_questions 重新打开 */
+      addQuestion(p);
+      break;
+    case 'question_result':
+      applyQuestionResult(p);
+      break;
     case 'cost_notice': compactLine('warn', '¥', String(p.message || '')); break;
     case 'error': {
       clearCompacting();
@@ -2717,6 +2734,219 @@ function firstApproval() {
   return keys.length ? keys[0] : null;
 }
 
+/* ── 提问卡（AskUserQuestion）──────────────────────
+   对话内选择卡，不走底部审批托盘：单题单选点一下就提交，
+   多题或多选需要点「提交」；作答结果原地回显。 */
+function syncQuestions(ids) {
+  S.pendingQuestions = new Set(ids || []);
+  Object.keys(S.questions).forEach((id) => {
+    const rec = S.questions[id];
+    if (!rec) return;
+    if (S.pendingQuestions.has(id)) {
+      if (rec.state === 'closed') setQuestionState(rec, 'pending');
+    } else if (rec.state === 'pending') {
+      setQuestionState(rec, 'closed', '已结束，等待结果…');
+    }
+  });
+}
+
+function addQuestion(p) {
+  if (S.questions[p.request_id]) return;
+  const qs = Array.isArray(p.questions) ? p.questions : [];
+  if (!qs.length) return;
+  S.pendingQuestions.add(p.request_id);
+  const card = el('div', 'card ask-card');
+  card.dataset.qid = p.request_id;
+  const head = el('div', 'ask-head');
+  head.append(el('span', 'ask-kicker', '需要你拍板'), el('span', 'ask-badge', qs.length + ' 个问题'));
+  card.appendChild(head);
+  const rec = {
+    card, payload: p, state: 'pending', submitted: false,
+    picks: qs.map(() => new Set()),
+    other: qs.map(() => ''),
+    optEls: qs.map(() => []),
+    qEls: [], submit: null, note: null
+  };
+  qs.forEach((q, i) => {
+    const block = el('div', 'ask-q');
+    const title = el('div', 'ask-q-title');
+    title.appendChild(el('span', 'ask-q-no', String(i + 1)));
+    title.appendChild(el('span', 'ask-q-text', q.question || ''));
+    if (q.multi_select) title.appendChild(el('span', 'ask-q-mode', '可多选'));
+    block.appendChild(title);
+    const opts = el('div', 'ask-opts');
+    (q.options || []).forEach((o) => {
+      const btn = el('button', 'ask-opt');
+      btn.type = 'button';
+      btn.dataset.label = o.label;
+      btn.appendChild(el('span', 'ask-opt-label', o.label));
+      if (o.description) btn.appendChild(el('span', 'ask-opt-desc', o.description));
+      btn.onclick = () => toggleQuestionOption(rec, i, o.label);
+      opts.appendChild(btn);
+      rec.optEls[i].push(btn);
+    });
+    block.appendChild(opts);
+    const other = el('input', 'ask-other');
+    other.type = 'text';
+    other.placeholder = '其他（可选，填了就按自定义答案提交）';
+    other.oninput = () => { rec.other[i] = other.value; updateQuestionCard(rec); };
+    other.onkeydown = (ev) => {
+      if (ev.key === 'Enter' && !ev.isComposing) {
+        ev.preventDefault();
+        submitQuestion(rec);
+      }
+    };
+    block.appendChild(other);
+    rec.qEls.push({ block, other });
+    card.appendChild(block);
+  });
+  const foot = el('div', 'ask-actions');
+  const submit = el('button', 'ask-submit', '提交选择');
+  submit.type = 'button';
+  submit.onclick = () => submitQuestion(rec);
+  const note = el('span', 'ask-note');
+  foot.append(submit, note);
+  card.appendChild(foot);
+  rec.submit = submit;
+  rec.note = note;
+  S.questions[p.request_id] = rec;
+  push(card);
+  if (p.replayed && !S.pendingQuestions.has(p.request_id)) setQuestionState(rec, 'closed', '已结束，等待结果…');
+  else updateQuestionCard(rec);
+  scrollStick();
+}
+
+function toggleQuestionOption(rec, i, label) {
+  if (rec.state !== 'pending' || rec.submitted) return;
+  const q = rec.payload.questions[i];
+  const set = rec.picks[i];
+  if (q.multi_select) {
+    if (set.has(label)) set.delete(label); else set.add(label);
+  } else {
+    set.clear();
+    set.add(label);
+    rec.qEls[i].other.value = '';
+    rec.other[i] = '';
+  }
+  rec.optEls[i].forEach((b) => b.classList.toggle('picked', set.has(b.dataset.label)));
+  updateQuestionCard(rec);
+  if (rec.payload.questions.length === 1 && !q.multi_select) submitQuestion(rec);
+}
+
+function questionAnswers(rec) {
+  const out = [];
+  for (let i = 0; i < rec.payload.questions.length; i++) {
+    const selected = [...rec.picks[i]];
+    const other = (rec.other[i] || '').trim();
+    if (!selected.length && !other) return null;
+    const a = { question: rec.payload.questions[i].question, selected };
+    if (other) a.other = other;
+    out.push(a);
+  }
+  return out;
+}
+
+function updateQuestionCard(rec) {
+  if (!rec.submit) return;
+  if (rec.state !== 'pending' || rec.submitted) {
+    rec.submit.disabled = true;
+    return;
+  }
+  const answers = questionAnswers(rec);
+  const missing = [];
+  rec.payload.questions.forEach((_, i) => {
+    if (!rec.picks[i].size && !(rec.other[i] || '').trim()) missing.push(i + 1);
+  });
+  rec.submit.disabled = !answers;
+  const single = rec.payload.questions.length === 1 && !rec.payload.questions[0].multi_select;
+  rec.note.textContent = missing.length
+    ? '请作答第 ' + missing.join('、') + ' 题'
+    : (single ? '选中即提交，也可以填「其他」' : '答案会直接回传给 Agent 继续执行');
+}
+
+async function submitQuestion(rec) {
+  if (rec.state !== 'pending' || rec.submitted) return;
+  const answers = questionAnswers(rec);
+  if (!answers) return;
+  rec.submitted = true;
+  setQuestionState(rec, 'submitting', '已提交，等待 Agent 继续…');
+  try {
+    await api('/sessions/' + S.id + '/questions/' + rec.payload.request_id, {
+      method: 'POST', body: JSON.stringify({ answers })
+    });
+    S.pendingQuestions.delete(rec.payload.request_id);
+    setQuestionState(rec, 'submitted', '已提交，等待 Agent 继续…');
+  } catch (e) {
+    rec.submitted = false;
+    setQuestionState(rec, 'pending', '');
+    row('error', '提问提交失败', e.message);
+  }
+}
+
+function setQuestionState(rec, state, note) {
+  rec.state = state;
+  rec.card.dataset.state = state;
+  const controls = rec.card.querySelectorAll('button, input');
+  for (const n of controls) {
+    n.disabled = state !== 'pending';
+  }
+  if (note !== undefined && rec.note) rec.note.textContent = note;
+  if (state === 'pending') {
+    rec.submitted = false;
+    updateQuestionCard(rec);
+  } else if (rec.submit) {
+    rec.submit.disabled = true;
+  }
+}
+
+function applyQuestionResult(p) {
+  S.pendingQuestions.delete(p.request_id);
+  const rec = S.questions[p.request_id];
+  const answers = Array.isArray(p.answers) ? p.answers : [];
+  const status = p.status || 'answered';
+  const labels = { answered: '已作答', timeout: '超时未答', interrupted: '已中断', error: '提问失败' };
+  const label = labels[status] || status;
+  if (!rec) {
+    if (answers.length) {
+      const text = answers.map((a) => {
+        const parts = [...(a.selected || [])];
+        if (a.other) parts.push('其他：' + a.other);
+        return a.question + ' → ' + (parts.join('、') || '（未选择）');
+      }).join('\n');
+      row(status === 'answered' ? 'system' : 'warn', '用户选择', text);
+    }
+    return;
+  }
+  rec.submitted = true;
+  setQuestionState(rec, status, '');
+  answers.forEach((a, i) => {
+    const selected = new Set(a.selected || []);
+    (rec.optEls[i] || []).forEach((b) => b.classList.toggle('picked', selected.has(b.dataset.label)));
+  });
+  const badge = rec.card.querySelector('.ask-badge');
+  if (badge) {
+    badge.textContent = label;
+    badge.dataset.state = status === 'answered' ? 'ok' : 'warn';
+  }
+  const res = el('div', 'ask-result');
+  if (answers.length) {
+    res.appendChild(el('div', 'ask-result-head', label));
+    answers.forEach((a) => {
+      const line = el('div', 'ask-result-line');
+      line.appendChild(el('span', 'ask-result-q', a.question || ''));
+      const parts = [...(a.selected || [])];
+      if (a.other) parts.push('其他：' + a.other);
+      line.appendChild(el('span', 'ask-result-a', parts.join('、') || '（未选择）'));
+      res.appendChild(line);
+    });
+  } else {
+    res.textContent = label + (p.note ? '：' + p.note : '');
+  }
+  rec.card.appendChild(res);
+  scrollStick();
+}
+
+
 /* ── 命令派发（选择器复用） ───────────────────────── */
 async function runCommand(text) {
   if (!S.id) await newSession();
@@ -2825,6 +3055,9 @@ function adoptSession(s) {
   S.live = {}; S.cards = {}; S.subagents = {}; S.think = null;
   S.lockBody = null;
   Object.keys(S.approvals).forEach(removeApproval);
+  S.questions = {};
+  S.pendingQuestions = new Set();
+  S.askToolIds = new Set();
   paintSnapshot(s);
   openSessionEvents();
   stickBottom(true);
@@ -2851,6 +3084,9 @@ function resetStream() {
   S.chg.selected = null;
   S.chg.follow = true;
   S.pendingApprovals = new Set();
+  S.questions = {};
+  S.pendingQuestions = new Set();
+  S.askToolIds = new Set();
   input.placeholder = '给 code-agent 发消息…';
   S.live = {}; S.cards = {}; S.subagents = {}; S.think = null;
   S.lockBody = null;

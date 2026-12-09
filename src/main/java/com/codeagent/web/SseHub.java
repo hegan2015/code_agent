@@ -290,7 +290,8 @@ public class SseHub {
         }
     }
 
-    public SseEmitter open(String sessionId, String lastEventId, List<String> pendingApprovals) {
+    public SseEmitter open(String sessionId, String lastEventId, List<String> pendingApprovals,
+                           List<String> pendingQuestions) {
         attach(sessionId);
         SseEmitter emitter = new SseEmitter(0L);
         Client client = new Client(emitter);
@@ -317,7 +318,8 @@ public class SseHub {
         try {
             emitter.send(SseEmitter.event().name("hello").data(Json.write(Map.of(
                     "session_id", sessionId, "last_event_id", from,
-                    "pending_approvals", pendingApprovals))));
+                    "pending_approvals", pendingApprovals,
+                    "pending_questions", pendingQuestions))));
             if (afterFileSeq >= 0) {
                 replayFileTail(sessionId, afterFileSeq, emitter);
             } else {

@@ -331,6 +331,7 @@ public class SessionManager {
                 id, s.approvals.size(), s.subagentTasks.size());
         s.interruptRequested.set(true);
         denyPendingApprovals(s, "用户中断，挂起审批按拒绝处理");
+        cancelPendingQuestions(s, "用户中断，挂起提问按未作答处理");
         for (AgentSession.SubAgentTask task : s.subagentTasks.values()) {
             AgentSession child = task.execution;
             if (child == null || child.cancelled.get()) {
@@ -340,6 +341,7 @@ public class SessionManager {
             child.interruptRequested.set(true);
             task.requestCancel();
             denyPendingApprovals(child, "父会话中断，子任务挂起审批按拒绝处理");
+            cancelPendingQuestions(child, "父会话中断，子任务挂起提问按未作答处理");
             for (AgentSession.BackgroundTask background : child.tasks.values()) {
                 if (background.process != null && background.process.isAlive()) {
                     background.process.descendants().forEach(ProcessHandle::destroyForcibly);
@@ -360,6 +362,101 @@ public class SessionManager {
                 r.future.complete(false);
             }
         }
+    }
+
+    private void cancelPendingQuestions(AgentSession s, String reason) {
+        for (AgentSession.QuestionRequest q : s.questions.values()) {
+            if ("pending".equals(q.status)) {
+                q.status = "interrupted";
+                q.by = "interrupt";
+                q.note = reason;
+                q.future.complete(null);
+            }
+        }
+    }
+
+    /** 作答：逐题校验后唤醒宿主；问题文本优先匹配，缺失时按序号兜底。 */
+    public Map<String, Object> resolveQuestion(String id, String requestId, List<Map<String, Object>> answers) {
+        AgentSession s = get(id);
+        AgentSession.QuestionRequest r = s.questions.get(requestId);
+        if (r == null) {
+            throw new IllegalArgumentException("提问请求不存在：" + requestId + "。当前挂起：" + s.questions.keySet());
+        }
+        if (!"pending".equals(r.status)) {
+            throw new IllegalStateException("提问已终结（" + r.status + "），不可重复作答");
+        }
+        List<Map<String, Object>> normalized = normalizeAnswers(r, answers);
+        r.answers = normalized;
+        r.by = "user";
+        r.status = "answered";
+        r.future.complete(normalized);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("request_id", requestId);
+        out.put("status", "answered");
+        out.put("by", "user");
+        out.put("answers", normalized);
+        return out;
+    }
+
+    private static List<Map<String, Object>> normalizeAnswers(AgentSession.QuestionRequest r,
+                                                             List<Map<String, Object>> submitted) {
+        List<Map<String, Object>> rows = submitted == null ? List.of() : submitted;
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (int i = 0; i < r.questions.size(); i++) {
+            Map<String, Object> q = r.questions.get(i);
+            String question = String.valueOf(q.get("question"));
+            Map<String, Object> a = null;
+            for (Map<String, Object> row : rows) {
+                if (question.equals(String.valueOf(row.get("question")))) {
+                    a = row;
+                    break;
+                }
+            }
+            if (a == null && i < rows.size() && !rows.get(i).containsKey("question")) {
+                a = rows.get(i);
+            }
+            if (a == null) {
+                throw new IllegalArgumentException("第 " + (i + 1) + " 题未作答：" + question);
+            }
+            Set<String> allowed = new LinkedHashSet<>();
+            if (q.get("options") instanceof List<?> opts) {
+                for (Object o : opts) {
+                    if (o instanceof Map<?, ?> om && om.get("label") != null) {
+                        allowed.add(String.valueOf(om.get("label")));
+                    }
+                }
+            }
+            List<String> selected = new ArrayList<>();
+            if (a.get("selected") instanceof List<?> sel) {
+                for (Object o : sel) {
+                    String label = o == null ? "" : String.valueOf(o).trim();
+                    if (label.isEmpty() || selected.contains(label)) {
+                        continue;
+                    }
+                    if (!allowed.contains(label)) {
+                        throw new IllegalArgumentException("第 " + (i + 1) + " 题选项不存在：" + label
+                                + "。可选：" + allowed);
+                    }
+                    selected.add(label);
+                }
+            }
+            String other = a.get("other") instanceof String s ? s.trim() : "";
+            if (other.length() > 2000) {
+                other = other.substring(0, 2000);
+            }
+            if (selected.isEmpty() && other.isEmpty()) {
+                throw new IllegalArgumentException("第 " + (i + 1) + " 题未选择任何选项：" + question);
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("question", question);
+            row.put("header", q.get("header"));
+            row.put("selected", selected);
+            if (!other.isEmpty()) {
+                row.put("other", other);
+            }
+            out.add(row);
+        }
+        return out;
     }
 
     /** 删除=归档：结束在册会话并把轨迹移入归档区（无历史区语义），返回是否已归档。 */

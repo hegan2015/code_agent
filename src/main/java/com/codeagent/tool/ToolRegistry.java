@@ -26,7 +26,7 @@ public class ToolRegistry {
     /** 收窄永不摘掉的元工具，否则会话会把自己锁死。 */
     private static final Set<String> META_TOOLS = Set.of(
             "LoadSkill", "ReadSkillResource", "ReloadSkills", "SearchSkills", "ApprovalQuery",
-            "RecordAssumption", "VerifyItem");
+            "RecordAssumption", "VerifyItem", "AskUserQuestion");
 
     /** 只读/计划模式下不出现在 schema 里的写工具：省 token，且这些模式本就无法落盘。 */
     private static final Set<String> WRITE_TOOLS = Set.of("WriteFile", "EditFile", "VerifyItem");
@@ -87,6 +87,10 @@ public class ToolRegistry {
             }
         }
         if (s != null) {
+            // 子 Agent 够不到用户，提问只会把父会话卡死：一律不给
+            if (s.subagentType != null) {
+                out.remove("AskUserQuestion");
+            }
             if (s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
                     || s.mode == com.codeagent.permission.PermissionMode.PLAN) {
                 out.keySet().removeAll(WRITE_TOOLS);

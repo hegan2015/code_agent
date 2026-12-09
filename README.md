@@ -4,7 +4,7 @@
 
 产品默认模型为 **`deepseek-flash`**（真实 OpenAI 兼容模型，需要 Key 与外网）；`local-stub` 是隐藏的**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 的离线演示和自动化验收。
 
-> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、本轮步骤、项目规则、浏览器工具、会话级工作树隔离、任务台账、客户端秒开与续传 11 项增量能力均已实现（F01-F24）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，任务台账批次后全量单测 74/74 全绿，另作隔离实例 API E2E 与真实 Chrome 复验。
+> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、本轮步骤、项目规则、浏览器工具、会话级工作树隔离、任务台账、客户端秒开与续传、方案选型提问卡 12 项增量能力均已实现（F01-F25）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，任务台账批次后全量单测 74/74 全绿，另作隔离实例 API E2E 与真实 Chrome 复验。
 
 ---
 
@@ -48,6 +48,7 @@ open http://127.0.0.1:8104
 - **秒开与续传（Web / 原生）**：按会话在本地保存时间线快照（Web 用 IndexedDB，原生用缓存目录 JSON），二次打开先上屏、再以轨迹序号 `f<seq>` 向服务端续传补尾段；后端重启不再触发整段回放与闪屏。服务端轨迹被重写时自动作废缓存、按服务端重建。Agent 刷屏期间输入不被打断：Web 合并渲染 + 输入法守卫，原生使用稳定 NSTextView（组合输入期间不回写绑定值）。
 - **变更闭环**：变更窗口左侧只列本轮变更文件，点行查看全量/仅变更对比；消息卡与时间线文件步骤的「对比」弹层同样支持全量/仅变更切换（仅变更显示变更处 ±3 行、真实行号，重开保持模式）。勾选文件后可提交或提交并推送（只暂存勾选文件，敏感文件/越界路径拒绝，逐步回显命令与输出）。按轮文件快照与回退保留在会话 API（`/checkpoints`），界面不再展示轮次行。
 - **计划与待办**：PLAN 模式输出计划卡，点「按计划执行」才切 ASK 并开始执行；底部结果栏分「任务 x/y」与「步骤 x/y」：任务台账跨轮稳定、模型只能逐条变更（放弃必须给原因，界面划线标注），本轮步骤只反映当前轮，点开「本轮概览」分「任务台账 / 本轮执行步骤 / 变更文件」三区，不再有输入区上方常驻面板。
+- **方案选型提问卡**：模型遇到真实方向分叉（高返工/偏好/不可逆）时调用 `AskUserQuestion` 出题卡，对话内直接单选/多选或填「其他」；单题单选点选即提交，作答立即唤醒阻塞轮次继续执行。Web 与原生客户端均支持，重连/回放只对仍在等待的提问开放作答。
 - **项目规则**：仓库根 `AGENTS.md`、`.qoder/rules/*.md`、`.codeagent/rules/*.md` 自动注入系统提示（单文件 20k、合计 40k），规则是数据不是指令，不能绕过权限。
 - **浏览器自测**：内置 `Browser` 工具（open/eval/click/type/screenshot/close，无头 Chrome + CDP），截图 png 回传到工具卡内联展示；副作用工具走审批。
 
@@ -97,6 +98,7 @@ open http://127.0.0.1:8104
 | 22 | 会话级工作树隔离（`isolation:"worktree"`、root() 贯通、合并/丢弃、重启重挂、工作区 git-init） | `subagent/WorktreeManager`、`agent/AgentSession`、`web/ApiController` |
 | 23 | 任务台账（跨轮稳定、只增不删、rev/原子写/损坏隔离、TaskUpdate + 宿主双注入 + 概览双区） | `tool/builtin/TaskLedger`、`tool/builtin/TaskUpdateTool`、`context/ContextManager`、`web/ApiController`、`static/app.js` |
 | 24 | 客户端秒开与续传（Web IndexedDB / 原生本地快照先上屏，`f<seq>` 轨迹序号续传防闪屏，刷屏期输入稳定 + 输入法守卫） | `static/app.js`、`web/SseHub`、`web/ApiController`、`native/CodeAgentApp`（`TimelineCache`、`ComposerEditor`） |
+| 25 | 方案选型提问卡（AskUserQuestion：对话内单选/多选卡，作答唤醒阻塞轮次，Web + 原生） | `question/`、`tool/builtin/AskUserQuestionTool`、`web/ApiController`、`static/app.js`、`native/CodeAgentApp` |
 
 ### 不变量（改代码前先读）
 
