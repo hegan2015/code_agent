@@ -57,6 +57,14 @@ extension TimelineItem {
         case "permission_ask":
             // B/S 同款：permission_ask 不进事件流，审批卡只出现在 #approvals 固定区（原生 ApprovalTray）
             return nil
+        case "question_ask":
+            // 提问卡由 AskCardView 自定义渲染：这里只提供行身份与兜底摘要
+            let qs = p["questions"].array
+            icon = "🙋"; title = "需要你拍板"; level = .warn
+            detail = qs.first?["question"].text ?? ""
+        case "question_result":
+            // 结果原地回写到 question_ask 行，不单独成行
+            return nil
         case "permission_result":
             let d = p["decision"].text
             icon = d == "allow" ? "👍" : "🚫"; title = "权限判定"; level = d == "allow" ? .ok : .warn
@@ -424,4 +432,31 @@ extension TimelineItem {
             return (["· [\(t["status"].text)] \(t["title"].text)"] + subs).joined(separator: "\n")
         }.joined(separator: "\n")
     }
+}
+
+/// 提问卡渲染视图的派生数据：题面/选项来自 question_ask 载荷，结果来自原地回写的 askResult
+extension TimelineItem {
+    var askQuestions: [AskQuestion] {
+        payload["questions"].array.map { q in
+            AskQuestion(
+                question: q["question"].text,
+                header: q["header"].text,
+                multi: q["multi_select"].boolOr(),
+                options: q["options"].array.map {
+                    AskOption(label: $0["label"].text, description: $0["description"].text)
+                }
+            )
+        }
+    }
+
+    var askAnswerLines: [AskAnswerLine] {
+        (askResult?["answers"].array ?? []).map { a in
+            AskAnswerLine(question: a["question"].text,
+                          selected: a["selected"].array.map { $0.text },
+                          other: a["other"].text)
+        }
+    }
+
+    var askStatus: String { askResult?["status"].text ?? "" }
+    var askNote: String { askResult?["note"].text ?? "" }
 }

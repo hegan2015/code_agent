@@ -161,6 +161,17 @@ final class Backend {
         try await request("api/sessions/\(id)/plan/approve", method: "POST", body: body)
     }
 
+    // MARK: - 提问（AskUserQuestion）
+
+    func questions(_ id: String) async throws -> [J] {
+        (try await request("api/sessions/\(id)/questions")).array
+    }
+
+    func answerQuestion(_ id: String, requestID: String, answers: [[String: Any]]) async throws -> J {
+        try await request("api/sessions/\(id)/questions/\(requestID)", method: "POST",
+                          body: ["answers": answers])
+    }
+
     // MARK: - 观测与配置
 
     func models() async throws -> J { try await request("api/models") }

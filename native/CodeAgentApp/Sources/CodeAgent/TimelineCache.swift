@@ -160,6 +160,7 @@ enum TimelineCache {
         if let s = it.resultText { d["result_text"] = s }
         if let s = it.changePath { d["change_path"] = s }
         if let t = it.endedAt { d["ended_at"] = t.timeIntervalSince1970 * 1000 }
+        if let r = it.askResult?.raw { d["ask_result"] = r }
         return d
     }
 
@@ -218,7 +219,8 @@ enum TimelineCache {
             endedAt: date(d["ended_at"]),
             mergeCount: int(d["merges"]) ?? 1,
             aggSaved: int(d["agg_saved"]) ?? 0,
-            aggKinds: (d["agg_kinds"] as? [String]) ?? [])
+            aggKinds: (d["agg_kinds"] as? [String]) ?? [],
+            askResult: d["ask_result"].map { J($0) })
     }
 
     private static func level(_ s: String?) -> TimelineItem.Level {

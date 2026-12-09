@@ -83,6 +83,32 @@ struct Approval: Identifiable, Equatable {
     var command: String { args["command"] ?? "" }
 }
 
+/// 提问卡（AskUserQuestion）的单题与选项：由 question_ask 载荷渲染
+struct AskQuestion: Equatable {
+    var question: String
+    var header: String
+    var multi: Bool
+    var options: [AskOption]
+}
+
+struct AskOption: Equatable {
+    var label: String
+    var description: String
+}
+
+/// question_result 回显的一行：题面 → 已选标签 + 自定义答案
+struct AskAnswerLine: Equatable {
+    var question: String
+    var selected: [String]
+    var other: String
+
+    var text: String {
+        var parts = selected
+        if !other.isEmpty { parts.append("其他：" + other) }
+        return parts.isEmpty ? "（未选择）" : parts.joined(separator: "、")
+    }
+}
+
 struct ModelInfo: Identifiable, Equatable {
     let id: String
     var contextWindow: Int
@@ -137,6 +163,8 @@ struct TimelineItem: Identifiable {
     // 连续 compressed 合并：累计节省与压缩类型集合（对应 B/S compactAgg）
     var aggSaved: Int = 0
     var aggKinds: [String] = []
+    /// 提问卡的 question_result 载荷：原地回写到对应 question_ask 行
+    var askResult: J? = nil
 
     enum Level { case info, ok, warn, error, tool, think }
 }
@@ -265,6 +293,9 @@ struct UIState {
     /// 概览浮层实测高度（向上弹出时偏移用）
     var turnSummaryPopH: CGFloat = 0
     var trayScopes: [String: String] = [:]
+    // 提问卡草稿：request_id → 每题已选标签 / 其他自由文本
+    var askPicks: [String: [Set<String>]] = [:]
+    var askOther: [String: [String]] = [:]
     var editingQueueID: String?
     var queueDraft = ""
     // composer 勾选（与 Web 同款「隔离/插话」）：插话→priority=HIGH；隔离→新会话用 worktree
@@ -327,12 +358,20 @@ final class AppState {
     /// 「本轮概览」用的任务子集（B/S turnScopedTasks）
     var turnTasks: [TurnStep] = []
     static let debugEvents = ProcessInfo.processInfo.environment["CA_DEBUG_EVENTS"] == "1"
-    private static let notifyNames: Set<String> = ["permission_ask", "permission_result", "cost_notice", "error", "result"]
+    private static let notifyNames: Set<String> = ["permission_ask", "permission_result", "question_ask",
+                                                  "cost_notice", "error", "result"]
     var turnFiles: [TurnFile] = []
     var turnHistory: [TurnChangeSet] = []
     var approvals: [Approval] = []
     /// 后端快照/轮询确认仍在待审批的 request_id：回放的历史 permission_ask 只按此集合恢复
     private var pendingApprovalIDs: Set<String> = []
+    /// 后端确认仍在等待作答的 request_id：回放的历史 question_ask 只按此集合开放交互
+    private var pendingQuestionIDs: Set<String> = []
+    /// 提问卡提交中/已提交：按钮立即置灰，避免重复 POST 与结果回显前的状态回退
+    private var askSubmitting: Set<String> = []
+    private var askSubmitted: Set<String> = []
+    /// AskUserQuestion 的 tool_use_id：对应 tool_call/tool_result 不再重复成行
+    private var askToolIDs: Set<String> = []
     var commands: [CommandInfo] = []
     var models: [ModelInfo] = []
     var checkpoints: [J] = []
@@ -459,6 +498,7 @@ final class AppState {
                 let front = await MainActor.run { NSApp.isActive }
                 if let id = self.selectedID, front {
                     await self.refreshApprovals(id, quiet: true)
+                    await self.refreshQuestions(id, quiet: true)
                     // B/S 每 5s refresh：活跃时长/费用/上下文走快照，轮次进行中也要跟着走
                     await self.loadSnapshot(id, quiet: true)
                 }
@@ -608,6 +648,12 @@ final class AppState {
             subIdx = [:]
             compactAggIndex = nil
             approvals = []
+            pendingQuestionIDs = []
+            askSubmitting = []
+            askSubmitted = []
+            askToolIDs = []
+            ui.askPicks = [:]
+            ui.askOther = [:]
             liveBudget = nil
             liveCumRounds = nil
             resetSessionPanels()
@@ -622,6 +668,12 @@ final class AppState {
         subIdx = [:]
         compactAggIndex = nil
         approvals = []
+        pendingQuestionIDs = []
+        askSubmitting = []
+        askSubmitted = []
+        askToolIDs = []
+        ui.askPicks = [:]
+        ui.askOther = [:]
         liveBudget = nil
         liveCumRounds = nil
         turnSteps = []
@@ -669,6 +721,7 @@ final class AppState {
         Task {
             await loadSnapshot(id)
             await refreshApprovals(id)
+            await refreshQuestions(id)
             await loadCommands(id)
         }
         // 右栏页签保持不变时，也要让会话绑定的数据跟着切换。
@@ -737,7 +790,8 @@ final class AppState {
     /// 回放头部里仍需应用到状态的帧（其余纯展示帧在窗口外直接跳过）。
     /// result 固化轮次历史；tasks/todos/budget 是全量快照；permission 决定待办审批。
     private static let replayStateNames: Set<String> = [
-        "result", "permission_ask", "permission_result", "tasks", "todos", "budget",
+        "result", "permission_ask", "permission_result", "question_ask", "question_result",
+        "tasks", "todos", "budget",
         "user_message", "queue_changed", "error", "cost_notice", "phase", "session_start",
         "model_switch", "plan_approved", "compressed", "compacting", "checkpoint_reverted",
         "worktree", "hello", "replay_notice",
@@ -886,6 +940,115 @@ final class AppState {
         }
     }
 
+    /// 拉取提问：pending 集合决定回放的历史提问卡能否作答；已结束的顺带回填结果
+    func refreshQuestions(_ id: String, quiet: Bool = false) async {
+        do {
+            let rows = try await backend.questions(id)
+            let pending = rows.filter { $0["status"].text == "pending" }
+            pendingQuestionIDs = Set(pending.map { $0["request_id"].text }.filter { !$0.isEmpty })
+            for r in pending {
+                let qid = r["request_id"].text
+                if let i = timeline.lastIndex(where: {
+                    $0.event == "question_ask" && $0.payload["request_id"].text == qid
+                }) {
+                    timeline[i].payload = r
+                }
+            }
+            // 结果尾帧错过时（窗口隐藏/断线）用服务端状态收口，避免卡片一直停在「待作答」
+            for r in rows where r["status"].text != "pending" {
+                let qid = r["request_id"].text
+                askSubmitting.remove(qid)
+                askSubmitted.remove(qid)
+                guard let i = timeline.lastIndex(where: {
+                    $0.event == "question_ask" && $0.payload["request_id"].text == qid
+                }), timeline[i].askResult == nil else { continue }
+                timeline[i].askResult = r
+                timeline[i].resulted = true
+            }
+        } catch {
+            if !quiet { failure = error.localizedDescription }
+        }
+    }
+
+    // MARK: 提问卡交互
+
+    func isAskPending(_ id: String) -> Bool { pendingQuestionIDs.contains(id) }
+    func isAskSubmitting(_ id: String) -> Bool { askSubmitting.contains(id) }
+    func isAskSubmitted(_ id: String) -> Bool { askSubmitted.contains(id) }
+
+    func askPicked(_ id: String, _ qi: Int, _ label: String) -> Bool {
+        guard let picks = ui.askPicks[id], qi < picks.count else { return false }
+        return picks[qi].contains(label)
+    }
+
+    func askOtherText(_ id: String, _ qi: Int) -> String {
+        guard let others = ui.askOther[id], qi < others.count else { return "" }
+        return others[qi]
+    }
+
+    func askToggle(_ id: String, index qi: Int, label: String, multi: Bool, count: Int) {
+        var picks = ui.askPicks[id] ?? Array(repeating: Set<String>(), count: count)
+        while picks.count <= qi { picks.append([]) }
+        if multi {
+            if picks[qi].contains(label) { picks[qi].remove(label) } else { picks[qi].insert(label) }
+        } else {
+            picks[qi] = [label]
+            // 单选换选项时清掉同题自由文本（与 Web 同款）
+            var others = ui.askOther[id] ?? Array(repeating: "", count: count)
+            while others.count <= qi { others.append("") }
+            others[qi] = ""
+            ui.askOther[id] = others
+        }
+        ui.askPicks[id] = picks
+    }
+
+    func askSetOther(_ id: String, index qi: Int, text: String, count: Int) {
+        var others = ui.askOther[id] ?? Array(repeating: "", count: count)
+        while others.count <= qi { others.append("") }
+        others[qi] = text
+        ui.askOther[id] = others
+    }
+
+    /// 当前卡片的作答集合；任一题未作答返回 nil
+    func askAnswers(_ id: String, payload: J) -> [[String: Any]]? {
+        let qs = payload["questions"].array
+        guard !qs.isEmpty else { return nil }
+        var out: [[String: Any]] = []
+        for (i, q) in qs.enumerated() {
+            let sel = (ui.askPicks[id].flatMap { i < $0.count ? Array($0[i]) : nil } ?? [])
+            let other = askOtherText(id, i).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sel.isEmpty || !other.isEmpty else { return nil }
+            var a: [String: Any] = ["question": q["question"].text, "selected": sel]
+            if !other.isEmpty { a["other"] = other }
+            out.append(a)
+        }
+        return out
+    }
+
+    func askMissing(_ id: String, payload: J) -> [Int] {
+        let qs = payload["questions"].array
+        return qs.indices.filter { i in
+            let picked = !(ui.askPicks[id].flatMap { i < $0.count ? $0[i] : nil } ?? []).isEmpty
+            return !picked && askOtherText(id, i).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }.map { $0 + 1 }
+    }
+
+    func askSubmit(_ id: String, payload: J) async {
+        guard let sid = selectedID, pendingQuestionIDs.contains(id),
+              !askSubmitting.contains(id), !askSubmitted.contains(id),
+              let answers = askAnswers(id, payload: payload) else { return }
+        askSubmitting.insert(id)
+        do {
+            _ = try await backend.answerQuestion(sid, requestID: id, answers: answers)
+            askSubmitting.remove(id)
+            pendingQuestionIDs.remove(id)
+            askSubmitted.insert(id)
+        } catch {
+            askSubmitting.remove(id)
+            failure = error.localizedDescription
+        }
+    }
+
     func loadCommands(_ id: String) async {
         do {
             commands = try await backend.commands(id).compactMap { row in
@@ -1000,6 +1163,27 @@ final class AppState {
             approvals.removeAll { $0.id == rid }
             pendingApprovalIDs.remove(rid)
             Notifier.shared.clearApproval(sessionID: id, requestID: rid)
+        case "question_ask":
+            let qid = p["request_id"].text
+            guard !qid.isEmpty else { break }
+            // 历史回放的提问不代表仍在等待：只认 GET/实时结果给出的 pending 集合（与审批同款）
+            let replayedQ = p["replayed"].boolOr()
+            if replayedQ {
+                if pendingQuestionIDs.contains(qid) { askSubmitted.remove(qid) }
+                break
+            }
+            pendingQuestionIDs.insert(qid)
+            askSubmitting.remove(qid)
+            askSubmitted.remove(qid)
+            if notifyOnApproval {
+                let first = p["questions"].array.first?["question"].text ?? ""
+                Notifier.shared.info(title: "需要你拍板", body: first)
+            }
+        case "question_result":
+            let qid = p["request_id"].text
+            pendingQuestionIDs.remove(qid)
+            askSubmitting.remove(qid)
+            askSubmitted.remove(qid)
         case "cost_notice":
             if notifyOnCost {
                 Notifier.shared.info(title: "成本提醒", body: p["message"].text.isEmpty ? p["note"].text : p["message"].text)
@@ -1155,6 +1339,32 @@ final class AppState {
         if name == "message", p["role"].text == "assistant",
            let t = TimelineItem.replayThinking(fromMessage: p, maxDetail: maxDetail) {
             timeline.append(t)
+        }
+        // AskUserQuestion 已由提问卡呈现：对应工具调用/结果不再重复成行
+        if name == "tool_call",
+           (p["name"].text.isEmpty ? p["tool"].text : p["name"].text) == "AskUserQuestion" {
+            if let tuid = p["tool_use_id"].string, !tuid.isEmpty { askToolIDs.insert(tuid) }
+            return
+        }
+        if name == "tool_result", let tuid = p["tool_use_id"].string, !tuid.isEmpty,
+           askToolIDs.remove(tuid) != nil { return }
+        if name == "question_ask" {
+            let qid = p["request_id"].text
+            // 重连/续传可能重复下发同一提问：只建一张卡
+            if qid.isEmpty || timeline.contains(where: {
+                $0.event == "question_ask" && $0.payload["request_id"].text == qid
+            }) { return }
+        }
+        if name == "question_result" {
+            let qid = p["request_id"].text
+            // 结果原地回写到提问卡；卡已被缓存裁掉时不再补行
+            if let i = timeline.lastIndex(where: {
+                $0.event == "question_ask" && $0.payload["request_id"].text == qid
+            }) {
+                timeline[i].askResult = p
+                timeline[i].resulted = true
+            }
+            return
         }
         guard var item = TimelineItem.from(event: name, payload: p, maxDetail: maxDetail) else { return }
         if name == "result" { item.turnFilesSnap = turnFiles }
