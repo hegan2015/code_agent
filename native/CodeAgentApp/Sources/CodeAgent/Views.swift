@@ -1201,7 +1201,7 @@ struct SessionDetailView: View {
         }
     }
 
-    /// 排队消息：空闲自动发送，可提权或删除（与 B/S 端 .queue 一致）
+    /// 排队消息：空闲自动发送，可插队或删除（与 B/S 端 .queue 一致）
     @ViewBuilder
     private var queuePanel: some View {
         let q = state.snapshot?["queued_messages"].array ?? []
@@ -1249,8 +1249,9 @@ struct SessionDetailView: View {
                                 state.ui.queueDraft = q[i]["text"].text
                             }
                             .buttonStyle(.webMini)
-                            Button("提权") { Task { await state.promote(queueID: qid) } }
+                            Button("插队") { Task { await state.promote(queueID: qid) } }
                                 .buttonStyle(.webMini)
+                                .help("在下一轮次边界提前执行")
                             Button("移除") { Task { await state.dropQueue(queueID: qid) } }
                                 .buttonStyle(.webMini)
                         }
@@ -3515,7 +3516,7 @@ struct CheckpointsPane: View {
         VStack(spacing: 0) {
             HStack(spacing: DS.gapS) {
                 IconChip(symbol: "clock.arrow.circlepath", color: DS.accent, size: 20)
-                Text("写前快照 · 可回退到任一轮之前（需 Touch ID）")
+                Text("写前快照 · 可回退到任一轮之前")
                     .font(.system(size: 11)).foregroundStyle(DS.sub)
                 Spacer()
                 Text("\(state.checkpoints.count) 个").font(.system(size: 11)).foregroundStyle(DS.faint)
@@ -4265,26 +4266,6 @@ struct SettingsSheet: View {
 
     private var securityTab: some View {
         Form {
-            Section("Touch ID 门控") {
-                Toggle("检查点回退前验指纹", isOn: state.binding(\.touchIDEnabled))
-                Text("生效场景：检查点回退；切模式与审批不验指纹。")
-                    .font(.system(size: 11)).foregroundStyle(DS.sub)
-                LabeledContent("本机生物识别") {
-                    Text(BiometricGate.biometricsAvailable ? "可用" : "不可用（退化为口令）")
-                        .font(.system(size: 12))
-                        .foregroundStyle(BiometricGate.biometricsAvailable ? DS.ok : DS.warn)
-                }
-                Button {
-                    Task {
-                        let ok = await BiometricGate.request(reason: "测试 code-agent 门控")
-                        state.notice = ok ? "验证通过" : "未通过"
-                        state.failure = ok ? nil : "Touch ID 未通过"
-                    }
-                } label: {
-                    Label("测试 Touch ID", systemImage: "touchid")
-                }
-                .buttonStyle(.webGhost)
-            }
             Section("Keychain 条目") {
                 if state.ui.keychainAccounts.isEmpty {
                     Text("（空）").font(.system(size: 11)).foregroundStyle(DS.faint)

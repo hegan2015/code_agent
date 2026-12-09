@@ -339,7 +339,6 @@ final class AppState {
     var failure: String?
     var input: String = ""
     var sending = false
-    var touchIDEnabled = true
     var notifyOnApproval = true
     var notifyOnCost = true
     var maxTimeline = 2000
@@ -1458,12 +1457,6 @@ final class AppState {
 
     func revert(round: Int) async {
         guard let id = selectedID else { return }
-        if touchIDEnabled && BiometricGate.biometricsAvailable {
-            guard await BiometricGate.request(reason: "回退到第 \(round) 轮之前") else {
-                failure = "Touch ID 未通过，已取消回退"
-                return
-            }
-        }
         do {
             _ = try await backend.revert(id, round: round)
             await loadCheckpoints()
