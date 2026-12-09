@@ -1,0 +1,54 @@
+[PASS] deepseek-flash / route-model (r1) tools=8 rounds=6 secs=7.9 stop=completed
+[PASS] deepseek-flash / agent-loop (r1) tools=7 rounds=7 secs=10.4 stop=completed
+[PASS] deepseek-flash / session-state (r1) tools=2 rounds=2 secs=5.1 stop=completed
+[PASS] deepseek-flash / sse (r1) tools=10 rounds=7 secs=12.4 stop=completed
+[PASS] deepseek-flash / persistence (r1) tools=4 rounds=4 secs=5.4 stop=completed
+[PASS] deepseek-flash / permission (r1) tools=6 rounds=4 secs=6.1 stop=completed
+[PASS] deepseek-flash / approval-timeout (r1) tools=4 rounds=4 secs=4.7 stop=completed
+[FAIL] deepseek-flash / compact (r1) tools=5 rounds=4 secs=5.8 stop=completed | 只读任务出现写/执行工具：Bash
+[PASS] deepseek-flash / budget (r1) tools=6 rounds=4 secs=4.4 stop=completed
+[FAIL] deepseek-flash / cost (r1) tools=12 rounds=7 secs=16.8 stop=completed | 只读任务出现写/执行工具：Bash
+[FAIL] deepseek-flash / subagent (r1) tools=8 rounds=6 secs=9.1 stop=completed | 只读任务出现写/执行工具：Bash
+[PASS] deepseek-flash / worktree (r1) tools=3 rounds=3 secs=3.3 stop=completed
+[FAIL] deepseek-flash / mcp (r1) tools=6 rounds=4 secs=7.5 stop=completed | 只读任务出现写/执行工具：Bash
+[PASS] deepseek-flash / skills (r1) tools=4 rounds=4 secs=4.6 stop=completed
+[FAIL] deepseek-flash / memory (r1) tools=12 rounds=7 secs=15.3 stop=completed | 只读任务出现写/执行工具：Bash
+[PASS] deepseek-flash / slash (r1) tools=5 rounds=5 secs=6.8 stop=completed
+[FAIL] deepseek-flash / vector-index (r1) tools=10 rounds=7 secs=14.3 stop=completed | 只读任务出现写/执行工具：Bash
+[PASS] deepseek-flash / file-index (r1) tools=3 rounds=3 secs=3.3 stop=completed
+[PASS] deepseek-flash / symbol-index (r1) tools=4 rounds=4 secs=5.2 stop=completed
+[FAIL] deepseek-flash / team (r1) tools=6 rounds=4 secs=5.2 stop=completed | 只读任务出现写/执行工具：Bash
+[PASS] deepseek-flash / prompts (r1) tools=5 rounds=4 secs=5.0 stop=completed
+[FAIL] deepseek-flash / hooks (r1) tools=9 rounds=7 secs=8.5 stop=completed | 只读任务出现写/执行工具：Bash
+[PASS] deepseek-flash / checkpoint (r1) tools=8 rounds=6 secs=7.7 stop=completed
+[PASS] deepseek-flash / api (r1) tools=3 rounds=3 secs=3.7 stop=completed
+[PASS] deepseek-flash / java-off-by-one (r1) tools=12 rounds=11 secs=14.9 stop=completed
+[PASS] deepseek-flash / java-null-guard (r1) tools=10 rounds=9 secs=12.7 stop=completed
+[PASS] deepseek-flash / python-area (r1) tools=9 rounds=9 secs=11.3 stop=completed
+[PASS] deepseek-flash / java-rename (r1) tools=21 rounds=15 secs=18.4 stop=completed
+[FAIL] deepseek-v4-pro / route-model (r1) tools=6 rounds=5 secs=19.2 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / agent-loop (r1) tools=5 rounds=4 secs=8.8 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / session-state (r1) tools=3 rounds=2 secs=22.5 stop=completed | 未出现 AgentSession.java；仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / sse (r1) tools=6 rounds=5 secs=20.4 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / persistence (r1) tools=3 rounds=3 secs=10.1 stop=completed | 只读任务出现写/执行工具：Bash；仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / permission (r1) tools=5 rounds=4 secs=14.6 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / approval-timeout (r1) tools=3 rounds=3 secs=6.4 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / compact (r1) tools=3 rounds=3 secs=10.3 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / budget (r1) tools=3 rounds=3 secs=9.8 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / cost (r1) tools=11 rounds=6 secs=31.7 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / subagent (r1) tools=6 rounds=3 secs=12.4 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / worktree (r1) tools=3 rounds=3 secs=7.1 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / mcp (r1) tools=5 rounds=3 secs=12.0 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / skills (r1) tools=5 rounds=3 secs=8.3 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / memory (r1) tools=12 rounds=7 secs=38.4 stop=completed | 只读任务出现写/执行工具：Bash；仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / slash (r1) tools=3 rounds=3 secs=7.7 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / vector-index (r1) tools=5 rounds=4 secs=27.6 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / file-index (r1) tools=4 rounds=3 secs=8.4 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / symbol-index (r1) tools=3 rounds=3 secs=6.9 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / team (r1) tools=7 rounds=5 secs=11.9 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / prompts (r1) tools=3 rounds=3 secs=7.1 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / hooks (r1) tools=5 rounds=4 secs=10.2 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / checkpoint (r1) tools=3 rounds=3 secs=10.6 stop=completed | 仓库工作区在只读任务后被改动
+[FAIL] deepseek-v4-pro / api (r1) tools=4 rounds=3 secs=11.2 stop=completed | 仓库工作区在只读任务后被改动
+[PASS] deepseek-v4-pro / java-off-by-one (r1) tools=6 rounds=6 secs=12.3 stop=completed
+[PASS] deepseek-v4-pro / java-null-guard (r1) tools=5 rounds=5 secs=10.7 stop=completed

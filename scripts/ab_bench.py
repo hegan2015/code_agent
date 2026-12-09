@@ -266,7 +266,8 @@ def git_status(repo):
     return cp.stdout if cp.returncode == 0 else None
 
 
-def run_locate(base, model, task, repo, timeout, before_status):
+def run_locate(base, model, task, repo, timeout):
+    before_status = git_status(repo)  # 每题自取自比：外部并发改动（如提交）不应污染后续任务
     sid = create_session(base, repo, "READ_ONLY", model)
     try:
         events, result, secs, _ = run_turn(base, sid, task["prompt"], timeout)
@@ -320,12 +321,12 @@ def run_edit(base, model, task, timeout):
         shutil.rmtree(ws, ignore_errors=True)
 
 
-def run_one(base, model, task, repo, timeout, repeat, before_status):
+def run_one(base, model, task, repo, timeout, repeat):
     kind = "locate" if "mentions" in task else "edit"
     rows = []
     for i in range(repeat):
         if kind == "locate":
-            fails, events, result, secs, ws = run_locate(base, model, task, repo, timeout, before_status)
+            fails, events, result, secs, ws = run_locate(base, model, task, repo, timeout)
         else:
             fails, events, result, secs, ws = run_edit(base, model, task, timeout)
         tools = tool_names(events)
@@ -521,11 +522,10 @@ def main():
         print(f"仓库不存在：{repo}", file=sys.stderr)
         sys.exit(2)
 
-    before_status = git_status(repo) if args.smoke is False and any("mentions" in t for t in tasks) else None
     rows = []
     for model in models:
         for task in tasks:
-            rows += run_one(base, model, task, repo, args.timeout, max(1, args.repeat), before_status)
+            rows += run_one(base, model, task, repo, args.timeout, max(1, args.repeat))
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
