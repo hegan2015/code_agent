@@ -520,7 +520,7 @@ enum ShotData {
             s.ui.treeCollapsed = true
             shot(SessionDetailView(state: s), "ca_files_closed", 1180, 900)
         case "files-big":
-            shot(FilesPane.BigFilePreview(state: s), "ca_files_big", 1100, 760)
+            shot(FilesPane.BigFilePreview(state: s, onClose: {}), "ca_files_big", 1100, 760)
         case "checkpoints":
             s.ui.tab = 2
             shot(SessionDetailView(state: s), "ca_checkpoints", 1180, 900)
@@ -612,7 +612,7 @@ enum ShotData {
 
     static func full(_ s: AppState) -> some View {
         HStack(spacing: 0) {
-            sidebar(s).frame(width: 290)
+            sidebar(s).frame(width: 400)
             Divider()
             SessionDetailView(state: s)
         }

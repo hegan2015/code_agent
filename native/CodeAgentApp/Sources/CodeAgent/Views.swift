@@ -327,15 +327,19 @@ struct RootView: View {
     let state: AppState
 
     var body: some View {
-        NavigationSplitView(columnVisibility: Binding(
-            get: { state.ui.sidebarCollapsed ? .detailOnly : .all },
-            set: { state.ui.sidebarCollapsed = ($0 == .detailOnly) }
-        )) {
-            sidebar
-        } detail: {
-            if state.selectedID == nil { NoSessionView(state: state) } else { SessionDetailView(state: state) }
+        // 不用 NavigationSplitView：它的分隔线在深色下是 1px 纯黑竖缝，和主题 line 色不一致，
+        // 两栏之间看出一条「缝隙」。这里自绘分隔条（主题线色 + 可拖拽调宽）。
+        HStack(spacing: 0) {
+            if !state.ui.sidebarCollapsed {
+                sidebar.frame(width: state.ui.sidebarWidth)
+                splitter
+            }
+            Group {
+                if state.selectedID == nil { NoSessionView(state: state) } else { SessionDetailView(state: state) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationSplitViewColumnWidth(min: 260, ideal: 300, max: 380)
+        .background(DS.bg)
         .sheet(isPresented: state.binding(\.ui.showNew)) { NewSessionSheet(state: state) }
         .sheet(isPresented: state.binding(\.ui.showSettings)) { SettingsSheet(state: state) }
         .frame(minWidth: 1040, minHeight: 660)
@@ -346,6 +350,38 @@ struct RootView: View {
         } message: {
             Text(state.failure ?? "").font(DS.mono(12))
         }
+    }
+
+    /// 1px 分隔条：命中区向两侧各扩 4pt 用于拖拽，宽度限制 340–520
+    private var splitter: some View {
+        Rectangle()
+            .fill(DS.line)
+            .frame(width: 1)
+            .frame(maxHeight: .infinity)
+            .overlay {
+                Color.clear
+                    .frame(width: 9)
+                    .contentShape(Rectangle())
+                    .onHover { inside in
+                        guard state.ui.splitterHover != inside else { return }
+                        state.ui.splitterHover = inside
+                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { v in
+                                if state.ui.splitterDragStart == nil {
+                                    state.ui.splitterDragStart = state.ui.sidebarWidth
+                                }
+                                let start = state.ui.splitterDragStart ?? state.ui.sidebarWidth
+                                state.ui.sidebarWidth = max(340, min(520, start + v.translation.width))
+                            }
+                            .onEnded { _ in
+                                state.ui.splitterDragStart = nil
+                                UserDefaults.standard.set(Double(state.ui.sidebarWidth), forKey: "caSidebarWidth")
+                            }
+                    )
+            }
     }
 
     /// .drawer：整块 panel 底 = 头部 + 搜索 + 分组列表 + 成本页脚
@@ -393,7 +429,7 @@ struct RootView: View {
             sidebarFooter
         }
         .background(DS.panel)
-        .frame(minWidth: 260)
+        .frame(minWidth: 340)
     }
 
     private var searchField: some View {
@@ -751,7 +787,7 @@ struct SessionDetailView: View {
                 TimelinePane(state: state)
                 if state.ui.tab != 0 {
                     Rectangle().fill(DS.line).frame(width: 1)
-                    rightPanel.frame(width: 620)
+                    rightPanel.frame(width: 560)
                 }
             }
             if state.turnSummaryVisible {
@@ -1621,7 +1657,7 @@ struct TimelinePane: View {
                         .id("tl-\(state.ui.onlyImportant ? "imp" : "all")-\(state.ui.repaintEpoch)")
                         Color.clear.frame(height: 1).id(Self.bottomAnchorID)
                     }
-                    .padding(.horizontal, DS.gapM).padding(.vertical, DS.gapS)
+                    .padding(.leading, DS.gapS).padding(.trailing, DS.gapM).padding(.vertical, DS.gapS)
                     .background(TimelineScrollProbe { at in
                         // 只有用户滚动会走到这里：上翻摘跟随、回底恢复；异步落状态避免改在视图更新中
                         DispatchQueue.main.async {
@@ -1632,6 +1668,13 @@ struct TimelinePane: View {
                     })
                 }
                 .background(DS.bg)
+                // 左侧留白与表头/侧栏同色：否则表头贴边、正文左侧却是一条暗色竖带，
+                // 两栏之间看起来多出一道「缝隙」
+                .overlay(alignment: .leading) {
+                    if !state.ui.sidebarCollapsed {
+                        Rectangle().fill(DS.panel).frame(width: DS.gapS).allowsHitTesting(false)
+                    }
+                }
                 .onChange(of: state.selectedID) { _, _ in
                     // 切会话会整段替换内容；旧滚动偏移若比新内容还深，视口就停在空白背景上
                     // （占位提示在顶部，用户看不到）。内容还没到时先把视口拉回顶部，
@@ -3350,13 +3393,13 @@ struct FilesPane: View {
                             }
                             .buttonStyle(.webGhost).controlSize(.small)
                             Button {
-                                state.ui.previewBig = true
+                                PreviewWindowManager.shared.open(state: state)
                             } label: {
                                 Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10))
                                     .frame(width: 14)
                             }
                             .buttonStyle(.webGhost).controlSize(.small)
-                            .help("弹出大窗预览")
+                            .help("在新窗口打开预览（可拖动、可缩放）")
                             Button {
                                 state.closePreview()
                             } label: {
@@ -3395,9 +3438,6 @@ struct FilesPane: View {
         .task(id: state.ui.previewOpenSeq) {
             await locatePreviewFile()
         }
-        .sheet(isPresented: state.binding(\.ui.previewBig)) {
-            BigFilePreview(state: state)
-        }
     }
 
     /// 预览文件变化时让目录树跟过去：不在当前列表就切到父目录，再滚动并高亮该行
@@ -3429,9 +3469,10 @@ struct FilesPane: View {
         }
     }
 
-    /// 大窗预览：sheet 弹出，渲染/源码互斥，右上角关闭
+    /// 大窗预览：独立 NSWindow 承载，渲染/源码互斥，右上角关闭
     struct BigFilePreview: View {
         let state: AppState
+        let onClose: () -> Void
 
         var body: some View {
             VStack(spacing: 0) {
@@ -3444,7 +3485,7 @@ struct FilesPane: View {
                     previewModeBtn("源码", on: !state.ui.mdRender) { state.ui.mdRender = false }
                     Spacer()
                     Button {
-                        state.ui.previewBig = false
+                        onClose()
                     } label: {
                         Label("关闭", systemImage: "xmark.circle")
                     }
@@ -3466,7 +3507,7 @@ struct FilesPane: View {
                 FilePreview(path: state.ui.previewPath, data: state.ui.previewData,
                             note: state.ui.previewNote, mdRender: state.ui.mdRender)
             }
-            .frame(minWidth: 1000, idealWidth: 1100, minHeight: 640, idealHeight: 760)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .preferredColorScheme(.dark)
         }
     }
@@ -3510,6 +3551,84 @@ struct FilesPane: View {
             return
         }
         await state.openFile(path: row.path)
+    }
+}
+
+/// 预览大窗：独立 NSWindow，可拖动、可自由缩放，方便与主窗口并排对比。
+final class PreviewWindowManager: NSObject, NSWindowDelegate {
+    static let shared = PreviewWindowManager()
+    private var window: NSWindow?
+
+    func open(state: AppState) {
+        if let w = window {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let host = NSHostingView(rootView: FilesPane.BigFilePreview(state: state,
+                                                                   onClose: { [weak self] in self?.close() }))
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
+                         styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                         backing: .buffered, defer: false)
+        w.title = "文件预览"
+        w.contentView = host
+        w.minSize = NSSize(width: 640, height: 420)
+        w.isReleasedWhenClosed = false
+        w.appearance = NSAppearance(named: .darkAqua)
+        w.backgroundColor = NSColor(DS.bg)
+        w.delegate = self
+        w.setFrameAutosaveName("CodeAgentFilePreview")
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window = w
+    }
+
+    func close() {
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+    }
+}
+
+/// 对比大窗：与文件预览同样独立成窗，可拖动、可自由缩放
+final class DiffWindowManager: NSObject, NSWindowDelegate {
+    static let shared = DiffWindowManager()
+    private var window: NSWindow?
+
+    func open(state: AppState) {
+        if let w = window {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let host = NSHostingView(rootView: ChangesPane.BigDiff(state: state,
+                                                               onClose: { [weak self] in self?.close() }))
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800),
+                         styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                         backing: .buffered, defer: false)
+        w.title = "文件对比"
+        w.contentView = host
+        w.minSize = NSSize(width: 720, height: 460)
+        w.isReleasedWhenClosed = false
+        w.appearance = NSAppearance(named: .darkAqua)
+        w.backgroundColor = NSColor(DS.bg)
+        w.delegate = self
+        w.setFrameAutosaveName("CodeAgentDiffWindow")
+        w.center()
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window = w
+    }
+
+    func close() {
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
     }
 }
 
@@ -3898,8 +4017,61 @@ struct ChangesPane: View {
             .pickerStyle(.segmented).labelsHidden().frame(width: 150)
             .help("diff 内容范围：全部行或仅 +/- 变更行")
             Spacer()
+            Button {
+                DiffWindowManager.shared.open(state: state)
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10))
+                    .frame(width: 14)
+            }
+            .buttonStyle(.webGhost).controlSize(.small)
+            .help("在新窗口打开对比（可拖动、可缩放）")
         }
         .padding(.horizontal, DS.gapM).padding(.top, DS.gapS)
+    }
+
+    /// 对比大窗内容：与文件预览同款独立窗口，顶部保留展示开关，底部铺满 diff
+    struct BigDiff: View {
+        let state: AppState
+        let onClose: () -> Void
+
+        var body: some View {
+            VStack(spacing: 0) {
+                HStack(spacing: DS.gapS) {
+                    Image(systemName: "plusminus").font(.system(size: 11)).foregroundStyle(DS.faint)
+                    Text(state.ui.changePath ?? "未选择文件")
+                        .font(.system(size: 12, design: .monospaced)).foregroundStyle(DS.fg)
+                        .lineLimit(1).truncationMode(.middle)
+                    Picker("", selection: state.binding(\.ui.diffMode)) {
+                        ForEach(DiffMode.allCases) { m in Text(m.rawValue).tag(m) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 110)
+                    .help("diff 展示方式：行内 / 并排")
+                    Picker("", selection: state.binding(\.ui.diffScopeAll)) {
+                        Text("全部对比").tag(true)
+                        Text("仅变更对比").tag(false)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 150)
+                    .help("diff 内容范围：全部行或仅 +/- 变更行")
+                    Spacer()
+                    Button {
+                        onClose()
+                    } label: {
+                        Label("关闭", systemImage: "xmark.circle")
+                    }
+                    .buttonStyle(.webGhost).controlSize(.small)
+                }
+                .padding(.horizontal, DS.gapL).padding(.vertical, 8)
+                .background(DS.panel)
+                Rectangle().fill(DS.line).frame(height: 1)
+                DiffViewer(before: state.ui.changeBefore ?? "", after: state.ui.changeAfter ?? "",
+                           mode: state.ui.diffMode, onlyChanged: !state.ui.diffScopeAll, maxHeight: 100000,
+                           resetKey: "big|\(state.ui.chgScope)|\(state.ui.changePath ?? "")")
+                    .padding(DS.gapM)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .preferredColorScheme(.dark)
+        }
     }
 
     private func histRow(_ f: TurnFile, selected: Bool, action: (() -> Void)? = nil) -> some View {

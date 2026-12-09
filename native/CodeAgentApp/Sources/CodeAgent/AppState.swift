@@ -199,6 +199,10 @@ extension Approval {
 struct UIState {
     var sidebarFilter = ""
     var sidebarCollapsed = false
+    // 会话栏宽度与分隔条拖拽态（自绘分隔条，340–520）
+    var sidebarWidth: CGFloat = 400
+    var splitterHover = false
+    var splitterDragStart: CGFloat?
     var onlyImportant = false
     var tab = 0
     var expanded = Set<UUID>()
@@ -234,7 +238,6 @@ struct UIState {
     var treeScrollTick = 0
     // 每次成功打开预览 +1，目录树据此跟到该文件（自检样本直接赋值 previewPath 不触发）
     var previewOpenSeq = 0
-    var previewBig = false
     var pendingImages: [(name: String, dataURL: String)] = []
     var planText = ""
     var fileQuery = ""
@@ -343,6 +346,11 @@ final class AppState {
     var notifyOnCost = true
     var maxTimeline = 2000
     var ui = UIState()
+
+    init() {
+        let w = UserDefaults.standard.double(forKey: "caSidebarWidth")
+        if w >= 340, w <= 520 { ui.sidebarWidth = CGFloat(w) }
+    }
 
     private var stream: EventStream?
     private var pollTask: Task<Void, Never>?
@@ -568,6 +576,8 @@ final class AppState {
         ui.previewData = nil
         ui.previewNote = ""
         ui.previewOpenSeq = 0
+        PreviewWindowManager.shared.close()
+        DiffWindowManager.shared.close()
         ui.changes = []
         ui.changesMeta = nil
         ui.changesLoading = false
@@ -1942,7 +1952,7 @@ final class AppState {
         ui.previewPath = ""
         ui.previewData = nil
         ui.previewNote = ""
-        ui.previewBig = false
+        PreviewWindowManager.shared.close()
     }
 
     /// 智能对比：HEAD 里有基线就用 git；未入库/无基线回退最近一次写前快照
