@@ -26,16 +26,24 @@ public class VectorIndex {
     private static final int WINDOW_LINES = 40;
     private static final int STRIDE_LINES = 30;
     private static final int TEXT_CAP = 500;
+    /** 结构感知分块：方法体上限与超长切段，避免整个类挤进一个 chunk。 */
+    private static final int STRUCT_SPLIT_LINES = 120;
+    private static final int STRUCT_TEXT_CAP = 1400;
+    private static final int STRUCT_MAX_CHUNKS = 400;
+    /** 索引格式版本：chunk 文本结构变化时递增，旧磁盘索引整体重建。 */
+    private static final String FORMAT = "v3";
 
     private final AppProps props;
     private final SettingsStore settings;
+    private final SymbolIndex symbols;
     private final ConcurrentHashMap<String, Ws> byHash = new ConcurrentHashMap<>();
     private volatile RemoteEmbedder cachedRemote;
     private volatile String cachedRemoteSig = "";
 
-    public VectorIndex(AppProps props, SettingsStore settings) {
+    public VectorIndex(AppProps props, SettingsStore settings, SymbolIndex symbols) {
         this.props = props;
         this.settings = settings;
+        this.symbols = symbols;
     }
 
     public record Chunk(String path, long mtime, long size, int chunkId, int line, String text, float[] vec) {
@@ -120,12 +128,17 @@ public class VectorIndex {
                 }
             }
             List<Chunk> fresh = new ArrayList<>();
+            Map<String, List<SymbolIndex.Symbol>> symsByPath = null;
             for (Map.Entry<String, long[]> e : files.entrySet()) {
                 long[] prev = old.files().get(e.getKey());
                 if (!rebuild && prev != null && prev[0] == e.getValue()[0] && prev[1] == e.getValue()[1]) {
                     continue;
                 }
-                fresh.addAll(chunkFile(workspace.resolve(e.getKey()), e.getKey(), e.getValue()));
+                if (symsByPath == null) {
+                    symsByPath = symbols.byPath(workspace);
+                }
+                fresh.addAll(chunkFile(workspace.resolve(e.getKey()), e.getKey(), e.getValue(),
+                        symsByPath.getOrDefault(e.getKey(), List.of())));
             }
             List<Chunk> all = new ArrayList<>(kept.size() + fresh.size());
             if (emb instanceof LocalTfidfEmbedder local) {
@@ -284,26 +297,203 @@ public class VectorIndex {
         return files;
     }
 
-    private List<Chunk> chunkFile(Path file, String rel, long[] meta) {
+    private List<Chunk> chunkFile(Path file, String rel, long[] meta, List<SymbolIndex.Symbol> fileSyms) {
         String text = IndexFiles.readTextOrNull(file);
         if (text == null || text.isBlank()) {
             return List.of();
         }
         String[] lines = text.split("\n", -1);
+        List<Chunk> structural = structuralChunks(rel, lines, fileSyms, meta);
+        if (!structural.isEmpty()) {
+            return structural;
+        }
+        return windowChunks(rel, lines, fileSyms, meta);
+    }
+
+    /**
+     * 结构感知分块（Java/JS/TS）：按方法/函数体切 chunk，头顶仍带 [sym]，让召回落在具体方法；
+     * 类声明/字段/导入等未覆盖区域回退滑窗。括号不配对或没有可调用符号时整体回退滑窗。
+     */
+    private List<Chunk> structuralChunks(String rel, String[] lines, List<SymbolIndex.Symbol> fileSyms, long[] meta) {
+        boolean java = rel.endsWith(".java");
+        boolean js = rel.endsWith(".ts") || rel.endsWith(".tsx") || rel.endsWith(".js") || rel.endsWith(".jsx")
+                || rel.endsWith(".mjs") || rel.endsWith(".cjs");
+        if (!java && !js) {
+            return List.of();
+        }
+        List<SymbolIndex.Symbol> callables = new ArrayList<>();
+        for (SymbolIndex.Symbol s : fileSyms) {
+            if (isCallable(s.kind()) && s.line() >= 1 && s.line() <= lines.length) {
+                callables.add(s);
+            }
+        }
+        if (callables.isEmpty()) {
+            return List.of();
+        }
+        boolean[] hit = new boolean[lines.length];
+        List<Chunk> out = new ArrayList<>();
+        int id = 0;
+        for (SymbolIndex.Symbol s : callables) {
+            int start = s.line() - 1;
+            int end = codeBlockEnd(lines, start);
+            if (end < start) {
+                end = start;
+            }
+            int len = end - start + 1;
+            for (int off = 0; off < len; off += STRUCT_SPLIT_LINES - 10) {
+                int to = Math.min(len, off + STRUCT_SPLIT_LINES);
+                String body = join(lines, start + off, start + to).strip();
+                if (!body.isEmpty()) {
+                    out.add(new Chunk(rel, meta[0], meta[1], id++, start + off + 1,
+                            symHeaderOf(s) + cap(body, STRUCT_TEXT_CAP), null));
+                }
+                if (to >= len || out.size() >= STRUCT_MAX_CHUNKS) {
+                    break;
+                }
+            }
+            for (int i = start; i <= end && i < lines.length; i++) {
+                hit[i] = true;
+            }
+            if (out.size() >= STRUCT_MAX_CHUNKS) {
+                return out;
+            }
+        }
+        int i = 0;
+        while (i < lines.length && out.size() < STRUCT_MAX_CHUNKS) {
+            if (hit[i]) {
+                i++;
+                continue;
+            }
+            int runEnd = i;
+            while (runEnd < lines.length && !hit[runEnd]) {
+                runEnd++;
+            }
+            for (int st = i; st < runEnd; st += STRIDE_LINES) {
+                int en = Math.min(runEnd, st + WINDOW_LINES);
+                String body = join(lines, st, en).strip();
+                if (meaningful(body)) {
+                    out.add(new Chunk(rel, meta[0], meta[1], id++, st + 1,
+                            symHeader(fileSyms, st + 1) + cap(body, TEXT_CAP), null));
+                }
+                if (en == runEnd || out.size() >= STRUCT_MAX_CHUNKS) {
+                    break;
+                }
+            }
+            i = runEnd;
+        }
+        return out;
+    }
+
+    private List<Chunk> windowChunks(String rel, String[] lines, List<SymbolIndex.Symbol> fileSyms, long[] meta) {
         List<Chunk> out = new ArrayList<>();
         int id = 0;
         for (int start = 0; start < lines.length; start += STRIDE_LINES) {
             int end = Math.min(lines.length, start + WINDOW_LINES);
-            String body = String.join("\n", java.util.Arrays.asList(lines).subList(start, end)).strip();
+            String body = join(lines, start, end).strip();
             if (!body.isEmpty()) {
-                String capped = body.length() > TEXT_CAP ? body.substring(0, TEXT_CAP) : body;
-                out.add(new Chunk(rel, meta[0], meta[1], id++, start + 1, capped, null));
+                out.add(new Chunk(rel, meta[0], meta[1], id++, start + 1,
+                        symHeader(fileSyms, start + 1) + cap(body, TEXT_CAP), null));
             }
             if (end == lines.length) {
                 break;
             }
         }
         return out;
+    }
+
+    private static boolean isCallable(String kind) {
+        return "method".equals(kind) || "function".equals(kind) || "ctor".equals(kind);
+    }
+
+    /** 至少 8 个字母数字，过滤掉纯括号/空行这类无检索价值的滑窗碎片。 */
+    private static boolean meaningful(String body) {
+        int n = 0;
+        for (int i = 0; i < body.length(); i++) {
+            if (Character.isLetterOrDigit(body.charAt(i)) && ++n >= 8) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String join(String[] lines, int from, int to) {
+        return String.join("\n", java.util.Arrays.asList(lines).subList(from, Math.min(to, lines.length)));
+    }
+
+    private static String cap(String body, int limit) {
+        return body.length() > limit ? body.substring(0, limit) : body;
+    }
+
+    /** 从声明行起做括号配对，返回块结束行（0-based）；无花括号的声明按分号/文件尾收口。 */
+    static int codeBlockEnd(String[] lines, int start) {
+        int depth = 0;
+        boolean seen = false;
+        boolean blockComment = false;
+        for (int i = start; i < lines.length; i++) {
+            String line = lines[i];
+            char quote = 0;
+            for (int p = 0; p < line.length(); p++) {
+                char c = line.charAt(p);
+                char next = p + 1 < line.length() ? line.charAt(p + 1) : 0;
+                if (blockComment) {
+                    if (c == '*' && next == '/') {
+                        blockComment = false;
+                        p++;
+                    }
+                    continue;
+                }
+                if (quote != 0) {
+                    if (c == '\\') {
+                        p++;
+                    } else if (c == quote) {
+                        quote = 0;
+                    }
+                    continue;
+                }
+                if (c == '/' && next == '/') {
+                    break;
+                }
+                if (c == '/' && next == '*') {
+                    blockComment = true;
+                    p++;
+                    continue;
+                }
+                if (c == '"' || c == '\'' || c == '`') {
+                    quote = c;
+                    continue;
+                }
+                if (c == '{') {
+                    depth++;
+                    seen = true;
+                } else if (c == '}') {
+                    depth--;
+                    if (seen && depth <= 0) {
+                        return i;
+                    }
+                }
+            }
+            if (!seen && line.stripTrailing().endsWith(";")) {
+                return i;
+            }
+        }
+        return lines.length - 1;
+    }
+
+    private static String symHeaderOf(SymbolIndex.Symbol s) {
+        String owner = s.owner() == null ? "" : s.owner().strip();
+        String name = owner.isEmpty() || owner.equals(s.name()) ? s.name() : owner + "." + s.name();
+        return "[sym] " + name + "\n";
+    }
+
+    /** chunk 头标注所属类型/方法，让向量命中携带结构语义（如 [sym] ModelRouter.decide）。 */
+    private static String symHeader(List<SymbolIndex.Symbol> fileSyms, int line) {
+        SymbolIndex.Symbol s = SymbolIndex.enclosing(fileSyms, line);
+        if (s == null || s.name() == null || s.name().isBlank()) {
+            return "";
+        }
+        String owner = s.owner() == null ? "" : s.owner().strip();
+        String name = owner.isEmpty() || owner.equals(s.name()) ? s.name() : owner + "." + s.name();
+        return "[sym] " + name + "\n";
     }
 
     private static Chunk withVec(Chunk c, float[] vec) {
@@ -334,6 +524,7 @@ public class VectorIndex {
         }
         atomicWrite(dir.resolve("vectors.jsonl"), jsonl.toString());
         Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("format", FORMAT);
         meta.put("embedder", snap.embedder());
         meta.put("built_at", snap.builtAt());
         meta.put("files", snap.files());
@@ -359,6 +550,11 @@ public class VectorIndex {
                 return Snapshot.empty();
             }
             Map<String, Object> meta = Json.readMap(Files.readString(metaFile));
+            Object format = meta.get("format");
+            if (!FORMAT.equals(format)) {
+                log.info("index format mismatch dir={} found={} expect={} (rebuild)", dir, format, FORMAT);
+                return Snapshot.empty();
+            }
             String embedder = meta.get("embedder") instanceof String s ? s : "";
             long builtAt = meta.get("built_at") instanceof Number n ? n.longValue() : 0L;
             Map<String, long[]> files = new LinkedHashMap<>();

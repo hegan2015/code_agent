@@ -1,0 +1,527 @@
+{
+  "base": "http://127.0.0.1:8114",
+  "repo": "/Users/hegan/Documents/Qoder/code-agent/target/search-bench/corpus",
+  "rows": [
+    {
+      "id": "model-route",
+      "query": "本轮用哪个模型是怎么路由的",
+      "expected": [
+        "src/main/java/com/codeagent/llm/ModelRouter.java",
+        "src/main/java/com/codeagent/llm/ModelCatalog.java"
+      ],
+      "hits": [
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/agent/AgentLoop.java",
+        "src/main/java/com/codeagent/agent/IntentClassifier.java",
+        "src/main/java/com/codeagent/llm/ModelRouter.java",
+        "src/main/java/com/codeagent/web/ApiController.java"
+      ],
+      "recall@5": 0.5,
+      "mrr": 0.25,
+      "error": null
+    },
+    {
+      "id": "session-state",
+      "query": "会话状态和审批队列定义在哪个文件",
+      "expected": [
+        "src/main/java/com/codeagent/agent/AgentSession.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/question/SessionQuestionHost.java",
+        "src/main/java/com/codeagent/permission/SessionApprovalHost.java",
+        "src/main/java/com/codeagent/agent/SessionManager.java",
+        "src/main/java/com/codeagent/agent/AgentSession.java",
+        "src/main/java/com/codeagent/web/ApiController.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.25,
+      "error": null
+    },
+    {
+      "id": "sse",
+      "query": "SSE 事件推送入口",
+      "expected": [
+        "src/main/java/com/codeagent/web/SseHub.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "src/main/java/com/codeagent/web/SseHub.java",
+        "docs/操作手册.md",
+        "src/main/java/com/codeagent/store/SessionStore.java",
+        "src/main/java/com/codeagent/subagent/WorktreeManager.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "persistence",
+      "query": "会话轨迹落盘与恢复",
+      "expected": [
+        "src/main/java/com/codeagent/store/SessionStore.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/store/SessionStore.java",
+        "docs/架构设计.md",
+        "src/main/java/com/codeagent/tool/builtin/Requirements.java",
+        "src/main/java/com/codeagent/config/AppProps.java",
+        "src/main/java/com/codeagent/tool/builtin/TaskLedger.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "permission",
+      "query": "危险命令权限判定链",
+      "expected": [
+        "src/main/java/com/codeagent/permission/PermissionChain.java"
+      ],
+      "hits": [
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/permission/PermissionChain.java",
+        "src/main/java/com/codeagent/permission/PermissionDecision.java",
+        "docs/架构设计.md",
+        "docs/操作手册.md"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "approval-timeout",
+      "query": "审批超时后按拒绝处理",
+      "expected": [
+        "src/main/java/com/codeagent/permission/SessionApprovalHost.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "src/main/java/com/codeagent/permission/SessionApprovalHost.java",
+        "docs/操作手册.md",
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/agent/SessionManager.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "compact",
+      "query": "上下文压缩淘汰与摘要策略",
+      "expected": [
+        "src/main/java/com/codeagent/context/ContextManager.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/context/ContextManager.java",
+        "src/main/java/com/codeagent/tool/builtin/TodoListTool.java",
+        "docs/架构设计.md",
+        "src/main/java/com/codeagent/agent/SessionManager.java",
+        "src/main/java/com/codeagent/command/BuiltinCommands.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "budget",
+      "query": "上下文预算按 system tools messages 分项统计",
+      "expected": [
+        "src/main/java/com/codeagent/context/BudgetBreakdown.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/context/ContextManager.java",
+        "src/main/java/com/codeagent/agent/SessionManager.java",
+        "src/main/java/com/codeagent/agent/AgentLoop.java",
+        "src/main/java/com/codeagent/context/BudgetBreakdown.java",
+        "src/main/java/com/codeagent/command/BuiltinCommands.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.25,
+      "error": null
+    },
+    {
+      "id": "cost",
+      "query": "token 成本单价折算与累计",
+      "expected": [
+        "src/main/java/com/codeagent/context/CostAccountant.java",
+        "src/main/java/com/codeagent/context/PricingTable.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/command/BuiltinCommands.java",
+        "src/main/java/com/codeagent/llm/ModelRouter.java",
+        "src/main/java/com/codeagent/context/CostAccountant.java",
+        "docs/操作手册.md",
+        "docs/功能说明.md"
+      ],
+      "recall@5": 0.5,
+      "mrr": 0.3333333333333333,
+      "error": null
+    },
+    {
+      "id": "subagent",
+      "query": "子 Agent 派发并发与结果汇总",
+      "expected": [
+        "src/main/java/com/codeagent/subagent/SubAgentRunner.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/subagent/SubAgentRunner.java",
+        "src/main/java/com/codeagent/agent/AgentLoop.java",
+        "docs/架构设计.md",
+        "docs/功能说明.md",
+        "src/main/resources/static/app.css"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "worktree",
+      "query": "git worktree 创建与清理",
+      "expected": [
+        "src/main/java/com/codeagent/subagent/WorktreeManager.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/subagent/WorktreeManager.java",
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "src/test/java/com/codeagent/subagent/SessionWorktreeTest.java",
+        "docs/架构设计.md",
+        "src/main/java/com/codeagent/context/ResourceGuard.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "mcp",
+      "query": "MCP 连接懒加载与工具转发",
+      "expected": [
+        "src/main/java/com/codeagent/mcp/McpManager.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/command/BuiltinCommands.java",
+        "src/main/java/com/codeagent/mcp/McpManager.java",
+        "src/main/java/com/codeagent/agent/AgentLoop.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.25,
+      "error": null
+    },
+    {
+      "id": "skills",
+      "query": "技能 SKILL.md 发现与加载分级",
+      "expected": [
+        "src/main/java/com/codeagent/skill/SkillsLoader.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/agent/AgentLoop.java",
+        "src/main/java/com/codeagent/skill/SkillsLoader.java",
+        "src/main/java/com/codeagent/command/BuiltinCommands.java",
+        "src/main/java/com/codeagent/tool/builtin/LoadSkillTool.java",
+        "src/main/java/com/codeagent/tool/builtin/ReadSkillResourceTool.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "memory",
+      "query": "记忆条目落盘并注入系统提示",
+      "expected": [
+        "src/main/java/com/codeagent/memory/MemoryService.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/command/BuiltinCommands.java",
+        "src/main/java/com/codeagent/memory/MemoryService.java",
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/tool/builtin/RememberTool.java",
+        "src/main/java/com/codeagent/tool/builtin/Assumptions.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "slash",
+      "query": "内置斜杠命令 mode cost compact 的实现",
+      "expected": [
+        "src/main/java/com/codeagent/command/BuiltinCommands.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/command/BuiltinCommands.java",
+        "src/main/java/com/codeagent/agent/AgentLoop.java",
+        "src/main/java/com/codeagent/context/CostAccountant.java",
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "src/main/java/com/codeagent/llm/ModelRouter.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "vector",
+      "query": "向量索引分块增量刷新与持久化",
+      "expected": [
+        "src/main/java/com/codeagent/index/VectorIndex.java",
+        "src/main/java/com/codeagent/index/LocalTfidfEmbedder.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/index/VectorIndex.java",
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/store/SessionStore.java",
+        "docs/操作手册.md",
+        "src/main/java/com/codeagent/tool/builtin/SemanticSearchTool.java"
+      ],
+      "recall@5": 0.5,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "file-index",
+      "query": "文件清单索引 TTL 缓存与文件名搜索",
+      "expected": [
+        "src/main/java/com/codeagent/index/FileIndex.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/index/FileIndex.java",
+        "src/main/java/com/codeagent/store/SessionStore.java",
+        "README.md",
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/index/SymbolIndex.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "symbol-index",
+      "query": "符号索引按类名方法名定位定义与引用",
+      "expected": [
+        "src/main/java/com/codeagent/index/SymbolIndex.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/tool/builtin/SymbolSearchTool.java",
+        "src/main/java/com/codeagent/index/SymbolIndex.java",
+        "docs/功能说明.md",
+        "docs/架构设计.md",
+        "src/main/java/com/codeagent/index/VectorIndex.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "team",
+      "query": "多成员团队启动消息路由与终止条件",
+      "expected": [
+        "src/main/java/com/codeagent/team/TeamRunner.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/team/TeamRunner.java",
+        "src/main/java/com/codeagent/team/TeamToolProvider.java",
+        "src/main/java/com/codeagent/team/TeamLoader.java",
+        "docs/架构设计.md",
+        "docs/功能说明.md"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "prompts",
+      "query": "系统提示词 BASE 段与收尾轮约束",
+      "expected": [
+        "src/main/java/com/codeagent/agent/SystemPrompts.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/agent/SystemPrompts.java",
+        "docs/架构设计.md",
+        "README.md",
+        "src/main/java/com/codeagent/agent/AgentLoop.java",
+        "src/main/java/com/codeagent/store/SessionStore.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "hooks",
+      "query": "PreToolUse PostToolUse Hook 执行与超时放行",
+      "expected": [
+        "src/main/java/com/codeagent/hook/HookBus.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/hook/HookEvent.java",
+        "src/main/java/com/codeagent/tool/ToolExecutor.java",
+        "src/main/java/com/codeagent/team/BuildLockHook.java",
+        "docs/架构设计.md",
+        "src/main/java/com/codeagent/hook/HookBus.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.2,
+      "error": null
+    },
+    {
+      "id": "checkpoint",
+      "query": "每轮文件改动快照与回滚",
+      "expected": [
+        "src/main/java/com/codeagent/checkpoint/CheckpointService.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "src/main/java/com/codeagent/checkpoint/CheckpointService.java",
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/agent/AgentLoop.java",
+        "README.md"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "api",
+      "query": "HTTP SSE 接口控制器 会话 消息 审批 模型",
+      "expected": [
+        "src/main/java/com/codeagent/web/ApiController.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/web/SseHub.java",
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "docs/架构设计.md",
+        "docs/功能说明.md",
+        "src/main/java/com/codeagent/agent/AgentLoop.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "ledger",
+      "query": "任务台账 acceptance 验收证据",
+      "expected": [
+        "src/main/java/com/codeagent/tool/builtin/TaskLedger.java",
+        "src/main/java/com/codeagent/tool/builtin/Evidence.java",
+        "src/main/java/com/codeagent/tool/builtin/VerifyItemTool.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/tool/builtin/TaskLedger.java",
+        "src/main/java/com/codeagent/tool/builtin/VerifyItemTool.java",
+        "src/main/java/com/codeagent/agent/SystemPrompts.java",
+        "src/test/java/com/codeagent/tool/TaskLedgerTest.java",
+        "src/main/java/com/codeagent/tool/builtin/TaskUpdateTool.java"
+      ],
+      "recall@5": 0.6666666666666666,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "tool-exec",
+      "query": "工具执行入口与权限链",
+      "expected": [
+        "src/main/java/com/codeagent/tool/ToolExecutor.java",
+        "src/main/java/com/codeagent/permission/PermissionChain.java"
+      ],
+      "hits": [
+        "docs/功能说明.md",
+        "docs/架构设计.md",
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "src/main/java/com/codeagent/tool/ToolExecutor.java",
+        "src/main/java/com/codeagent/agent/WorkspaceWriteGate.java"
+      ],
+      "recall@5": 0.5,
+      "mrr": 0.25,
+      "error": null
+    },
+    {
+      "id": "en-model",
+      "query": "what decides which model to use for a turn",
+      "expected": [
+        "src/main/java/com/codeagent/llm/ModelRouter.java",
+        "src/main/java/com/codeagent/llm/ModelCatalog.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/llm/ModelRouter.java",
+        "src/test/java/com/codeagent/index/SymbolIndexTest.java",
+        "src/main/java/com/codeagent/tool/builtin/SemanticSearchTool.java",
+        "src/test/java/com/codeagent/index/VectorIndexTest.java",
+        "src/main/java/com/codeagent/tool/builtin/WebSearchTool.java"
+      ],
+      "recall@5": 0.5,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "en-restore",
+      "query": "how are sessions restored from disk",
+      "expected": [
+        "src/main/java/com/codeagent/store/SessionStore.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/context/ResourceGuard.java",
+        "src/main/java/com/codeagent/store/SessionStore.java",
+        "src/main/java/com/codeagent/web/ApiController.java",
+        "src/main/java/com/codeagent/subagent/WorktreeManager.java",
+        "src/main/java/com/codeagent/index/RemoteEmbedder.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    },
+    {
+      "id": "en-vector",
+      "query": "vector index chunking refresh and persistence",
+      "expected": [
+        "src/main/java/com/codeagent/index/VectorIndex.java",
+        "src/main/java/com/codeagent/index/LocalTfidfEmbedder.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/index/VectorIndex.java",
+        "src/test/java/com/codeagent/index/VectorIndexTest.java",
+        "src/main/java/com/codeagent/tool/builtin/SemanticSearchTool.java",
+        "src/main/java/com/codeagent/store/SessionStore.java",
+        "src/main/java/com/codeagent/index/IndexFiles.java"
+      ],
+      "recall@5": 0.5,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "en-symbol",
+      "query": "symbol index definition and references lookup",
+      "expected": [
+        "src/main/java/com/codeagent/index/SymbolIndex.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/index/SymbolIndex.java",
+        "src/main/java/com/codeagent/tool/builtin/SemanticSearchTool.java",
+        "src/main/java/com/codeagent/index/VectorIndex.java",
+        "src/test/java/com/codeagent/index/SymbolIndexTest.java",
+        "src/main/java/com/codeagent/context/PricingTable.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 1.0,
+      "error": null
+    },
+    {
+      "id": "en-memory",
+      "query": "memory injection into system prompt",
+      "expected": [
+        "src/main/java/com/codeagent/memory/MemoryService.java",
+        "src/main/java/com/codeagent/agent/SystemPrompts.java"
+      ],
+      "hits": [
+        "src/main/java/com/codeagent/command/BuiltinCommands.java",
+        "src/main/java/com/codeagent/agent/SystemPrompts.java",
+        "src/main/java/com/codeagent/memory/MemoryService.java",
+        "src/main/java/com/codeagent/tool/builtin/RememberTool.java",
+        "src/main/java/com/codeagent/llm/OpenAiCompatChatModel.java"
+      ],
+      "recall@5": 1.0,
+      "mrr": 0.5,
+      "error": null
+    }
+  ],
+  "recall@5": 0.888888888888889,
+  "mrr": 0.6594444444444444
+}

@@ -2,6 +2,7 @@ package com.codeagent.tool.builtin;
 
 import com.codeagent.index.IndexFiles;
 import com.codeagent.index.LocalTfidfEmbedder;
+import com.codeagent.index.SymbolIndex;
 import com.codeagent.index.VectorIndex;
 import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
@@ -22,24 +23,47 @@ import java.util.Map;
 @Component
 public class SemanticSearchTool implements Tool {
 
-    private static final double VECTOR_WEIGHT = 0.6;
-    private static final double LEXICAL_WEIGHT = 0.4;
+    private static final double VECTOR_WEIGHT = 0.5;
+    private static final double LEXICAL_WEIGHT = 0.35;
+    private static final double SYMBOL_WEIGHT = 0.15;
     private static final int SNIPPET_CAP = 160;
 
     private final VectorIndex index;
+    private final SymbolIndex symbols;
 
-    public SemanticSearchTool(VectorIndex index) {
+    public SemanticSearchTool(VectorIndex index, SymbolIndex symbols) {
         this.index = index;
+        this.symbols = symbols;
     }
 
-    private record Merged(String path, int line, String snippet, double vector, double lexical) {
+    private record Merged(String path, int line, String snippet, double vector, double lexical, double symbol) {
 
         double score() {
-            return VECTOR_WEIGHT * vector + LEXICAL_WEIGHT * lexical;
+            return VECTOR_WEIGHT * vector + LEXICAL_WEIGHT * lexical + SYMBOL_WEIGHT * symbol + pathBonus(path);
         }
 
         String source() {
-            return vector > 0 && lexical > 0 ? "hybrid" : vector > 0 ? "vector" : "lexical";
+            int channels = (vector > 0 ? 1 : 0) + (lexical > 0 ? 1 : 0) + (symbol > 0 ? 1 : 0);
+            if (channels > 1) {
+                return "hybrid";
+            }
+            return vector > 0 ? "vector" : lexical > 0 ? "lexical" : "symbol";
+        }
+
+        /** 实现代码优先于测试与文档：检索结果排序的质量信号。 */
+        private static double pathBonus(String path) {
+            String p = path.replace('\\', '/').toLowerCase(Locale.ROOT);
+            if (p.contains("/src/test/") || p.startsWith("test/") || p.endsWith("test.java")
+                    || p.endsWith("test.ts") || p.endsWith("test.tsx") || p.endsWith("test.js")) {
+                return -0.06;
+            }
+            if (p.startsWith("docs/") || p.contains("/docs/")) {
+                return -0.03;
+            }
+            if (p.contains("/src/main/") || p.startsWith("src/main/")) {
+                return 0.06;
+            }
+            return 0;
         }
     }
 
@@ -51,8 +75,9 @@ public class SemanticSearchTool implements Tool {
     @Override
     public Map<String, Object> spec() {
         return Schemas.spec(name(),
-                "语义检索工作区代码/文档：向量召回与字面召回混合排序，返回 path:line + 来源(vector/lexical/hybrid) + snippet。"
-                        + "适合按意图找相关实现；精确正则请用 Grep。",
+                "语义检索工作区代码/文档：向量 + 字面 + 符号名三路召回混合排序，返回 path:line + 来源"
+                        + "(vector/lexical/symbol/hybrid) + snippet。适合按意图找相关实现；"
+                        + "已知符号名用 SymbolSearch，精确正则用 Grep。",
                 Schemas.props(
                         "query", Schemas.prop("string", "自然语言或关键词查询"),
                         "max_results", Schemas.prop("integer", "返回条数 1~20，默认 8")),
@@ -91,6 +116,16 @@ public class SemanticSearchTool implements Tool {
                     notes.add(st.note());
                 }
                 vectorHits = index.search(ws, query, Math.max(k * 2, 16));
+                String expanded = expandedQuery(query);
+                if (!expanded.isEmpty()) {
+                    List<VectorIndex.Hit> more = index.search(ws, expanded, Math.max(k * 2, 16));
+                    if (!more.isEmpty()) {
+                        List<VectorIndex.Hit> all = new ArrayList<>(vectorHits.size() + more.size());
+                        all.addAll(vectorHits);
+                        all.addAll(more);
+                        vectorHits = all;
+                    }
+                }
             } catch (Exception e) {
                 embedder = "none";
                 notes.add("向量召回不可用，已降级纯字面：" + e.getMessage());
@@ -104,7 +139,7 @@ public class SemanticSearchTool implements Tool {
             double v = Math.max(0, Math.min(1, h.score()));
             if (prev == null || v > prev.vector()) {
                 merged.put(h.path(), new Merged(h.path(), h.line(), firstLine(h.snippet()), v,
-                        prev == null ? 0 : prev.lexical()));
+                        prev == null ? 0 : prev.lexical(), prev == null ? 0 : prev.symbol()));
             }
         }
         Map<String, Merged> lexical = lexicalRecall(ws, query);
@@ -113,7 +148,18 @@ public class SemanticSearchTool implements Tool {
             if (prev == null) {
                 merged.put(l.path(), l);
             } else {
-                merged.put(l.path(), new Merged(prev.path(), prev.line(), prev.snippet(), prev.vector(), l.lexical()));
+                merged.put(l.path(), new Merged(prev.path(), prev.line(), prev.snippet(), prev.vector(),
+                        l.lexical(), prev.symbol()));
+            }
+        }
+        Map<String, Merged> symbolHits = symbolRecall(ws, query);
+        for (Merged sym : symbolHits.values()) {
+            Merged prev = merged.get(sym.path());
+            if (prev == null) {
+                merged.put(sym.path(), sym);
+            } else {
+                merged.put(sym.path(), new Merged(prev.path(), prev.line(), prev.snippet(), prev.vector(),
+                        prev.lexical(), sym.symbol()));
             }
         }
         List<Merged> ranked = new ArrayList<>(merged.values());
@@ -121,6 +167,7 @@ public class SemanticSearchTool implements Tool {
         StringBuilder head = new StringBuilder("[SemanticSearch] embedder=").append(embedder)
                 .append(" | 向量命中 ").append(vectorHits.size())
                 .append(" · 字面命中 ").append(lexical.size())
+                .append(" · 符号命中 ").append(symbolHits.size())
                 .append(" · 合并 ").append(ranked.size());
         for (String n : notes) {
             head.append('\n').append("[说明] ").append(n);
@@ -143,6 +190,50 @@ public class SemanticSearchTool implements Tool {
             return new ToolResult(true, body.toString()).truncated();
         }
         return ToolResult.ok(body.toString());
+    }
+
+    /** 查询改写：分词后用空格拼接做第二次向量检索，缓解自然语言长句与代码词形差异；单 token 不重复检索。 */
+    private static String expandedQuery(String query) {
+        LinkedHashSet<String> tokens = new LinkedHashSet<>();
+        for (String t : LocalTfidfEmbedder.tokenize(query)) {
+            if (t.length() >= 2) {
+                tokens.add(t);
+            }
+            if (tokens.size() >= 6) {
+                break;
+            }
+        }
+        if (tokens.size() < 2) {
+            return "";
+        }
+        String joined = String.join(" ", tokens);
+        return joined.equalsIgnoreCase(query.strip()) ? "" : joined;
+    }
+
+    /** 符号召回：query 分词后按名字匹配类型/方法定义，每个路径取最高分。 */
+    private Map<String, Merged> symbolRecall(Path ws, String query) {
+        LinkedHashSet<String> terms = new LinkedHashSet<>();
+        for (String t : LocalTfidfEmbedder.tokenize(query)) {
+            if (t.length() >= 3 && t.chars().anyMatch(c -> c < 0x4E00)) {
+                terms.add(t);
+            }
+            if (terms.size() >= 6) {
+                break;
+            }
+        }
+        Map<String, Merged> out = new LinkedHashMap<>();
+        for (String term : terms) {
+            List<SymbolIndex.Symbol> defs = symbols.find(ws, term, 5);
+            for (int i = 0; i < defs.size(); i++) {
+                SymbolIndex.Symbol s = defs.get(i);
+                double score = Math.max(0.4, 1.0 - i * 0.15);
+                Merged prev = out.get(s.path());
+                if (prev == null || score > prev.symbol()) {
+                    out.put(s.path(), new Merged(s.path(), s.line(), s.kind() + " " + s.name(), 0, 0, score));
+                }
+            }
+        }
+        return out;
     }
 
     /** 轻量字面召回：query 分词后做文件名/内容包含匹配，raw 分归一到 [0,1]。 */
@@ -213,7 +304,7 @@ public class SemanticSearchTool implements Tool {
             return out;
         }
         for (Raw r : raws) {
-            out.put(r.path(), new Merged(r.path(), r.line(), r.snippet(), 0, r.raw() / max));
+            out.put(r.path(), new Merged(r.path(), r.line(), r.snippet(), 0, r.raw() / max, 0));
         }
         return out;
     }
@@ -223,7 +314,7 @@ public class SemanticSearchTool implements Tool {
             return "";
         }
         for (String line : snippet.split("\n", -1)) {
-            if (!line.isBlank()) {
+            if (!line.isBlank() && !line.startsWith("[sym] ")) {
                 return cap(line.strip());
             }
         }

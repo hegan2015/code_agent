@@ -64,7 +64,7 @@ class ModelRouterTest {
                 List.of(cand("cheap", 0.01, null), cand("strong", 0.2, null)), "strong", true, 0, 5);
 
         assertThat(d.model()).isEqualTo("cheap");
-        assertThat(d.reason()).contains("只读/规划类请求").contains("名义估算");
+        assertThat(d.reason()).contains("只读快查请求").contains("名义估算");
     }
 
     @Test
@@ -95,6 +95,34 @@ class ModelRouterTest {
 
         assertThat(d.model()).isEqualTo("strong");
         assertThat(d.fallbacks()).containsExactly("cheap", "mid", "extra");
+    }
+
+    @Test
+    void thinkingRequestUsesConfiguredStrongModel() {
+        AgentSession s = new AgentSession("s5", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("mid", 128000, true, 2, 4),
+                model("strong", 128000, true, 10, 30)));
+        when(catalog.strongModel()).thenReturn("strong");
+
+        ModelRouter.Decision d = router.routeStrong(s, 1000, Set.of());
+
+        assertThat(d.model()).isEqualTo("strong");
+        assertThat(d.reason()).contains("规划/探索请求").contains("强模型");
+    }
+
+    @Test
+    void thinkingRequestFallsBackToPriciestUsableCandidate() {
+        AgentSession s = new AgentSession("s6", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 8000, true, 1, 2),
+                model("strong", 128000, true, 10, 30)));
+        when(catalog.strongModel()).thenReturn("missing");
+
+        assertThat(router.routeStrong(s, 1000, Set.of()).model()).isEqualTo("strong");
+        /* 窗口筛掉便宜档后，仍然落在能力档 */
+        assertThat(router.routeStrong(s, 10000, Set.of()).model()).isEqualTo("strong");
     }
 
     @Test

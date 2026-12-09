@@ -8,6 +8,8 @@ public class AppProps {
     private String home = System.getProperty("user.home") + "/.codeagent";
     private String workspace = System.getProperty("user.home") + "/codeagent-workspace";
     private String model = "local-stub";
+    /** 规划/探索阶段使用的强模型；空串表示按已配 Key 的最高单价模型自动选择。 */
+    private String strongModel = "";
     private int maxRounds = 1000;
     private int contextWindow = 128000;
     private int keepRecent = 6;
@@ -60,6 +62,14 @@ public class AppProps {
 
     public void setModel(String model) {
         this.model = model;
+    }
+
+    public String getStrongModel() {
+        return strongModel;
+    }
+
+    public void setStrongModel(String strongModel) {
+        this.strongModel = strongModel;
     }
 
     public int getMaxRounds() {

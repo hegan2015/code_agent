@@ -113,6 +113,42 @@ class TaskLedgerTest {
     }
 
     @Test
+    void afterDependencyValidatedAndReportedForReplan() {
+        ToolContext ctx = ctx("s1");
+        TaskLedger.Applied a = TaskLedger.apply(ctx, List.of(
+                op("add", "content", "先迁移数据库"),
+                op("add", "content", "再改接口")));
+        String dep = String.valueOf(a.tasks().get(0).get("id"));
+        String dependent = String.valueOf(a.tasks().get(1).get("id"));
+
+        TaskLedger.Applied b = TaskLedger.apply(ctx, List.of(
+                op("update", "id", dependent, "after", List.of(dep))));
+        assertEquals(List.of(dep), b.tasks().get(1).get("after"));
+
+        TaskLedger.Ledger reloaded = TaskLedger.load(ctx.session.workspace, "s1");
+        assertEquals(List.of(dep), reloaded.tasks().get(1).get("after"), "after 依赖落盘");
+
+        List<String> notes = TaskLedger.dependents(reloaded.tasks(), java.util.Set.of(dep));
+        assertEquals(1, notes.size());
+        assertTrue(notes.get(0).contains(dependent));
+        assertTrue(notes.get(0).contains("再改接口"));
+    }
+
+    @Test
+    void afterRejectsUnknownAndSelfDependency() {
+        ToolContext ctx = ctx("s1");
+        TaskLedger.Applied a = TaskLedger.apply(ctx, List.of(op("add", "content", "甲")));
+        String id = String.valueOf(a.tasks().get(0).get("id"));
+        TaskLedger.LedgerException unknown = assertThrows(TaskLedger.LedgerException.class,
+                () -> TaskLedger.apply(ctx, List.of(op("update", "id", id, "after", List.of("t99")))));
+        assertTrue(unknown.getMessage().contains("after"));
+        TaskLedger.LedgerException self = assertThrows(TaskLedger.LedgerException.class,
+                () -> TaskLedger.apply(ctx, List.of(op("update", "id", id, "after", List.of(id)))));
+        assertTrue(self.getMessage().contains("依赖自己"));
+        assertEquals(1, TaskLedger.load(ctx.session.workspace, "s1").rev(), "失败不落盘");
+    }
+
+    @Test
     void seedOnlyWhenLedgerMissing() {
         ToolContext ctx = ctx("s1");
         List<Map<String, Object>> steps = List.of(Map.of("content", "步骤甲", "status", "in_progress"));
@@ -201,5 +237,22 @@ class TaskLedgerTest {
             throw new AssertionError(e);
         }
         assertTrue(TaskLedger.load(ctx.session.workspace, "s1").tasks().isEmpty());
+    }
+
+    @Test
+    void addWithoutAcceptanceSuggestsMappedVerifyCommand() throws Exception {
+        Path ws = temp.resolve("ws");
+        Files.createDirectories(ws.resolve("src/test/java/com/x"));
+        Files.writeString(ws.resolve("pom.xml"), "<project/>");
+        Files.writeString(ws.resolve("src/test/java/com/x/RouterTest.java"), "class RouterTest {}");
+        AgentSession s = new AgentSession("s1", ws, "local-stub");
+        s.turnFiles = List.of(Map.of("path", "src/main/java/com/x/Router.java"));
+        ToolContext ctx = new ToolContext(s, ws, s.additionalDirectories);
+
+        ToolResult r = new com.codeagent.tool.builtin.TaskUpdateTool().execute(ctx,
+                Map.of("operations", List.of(op("add", "content", "改 Router"))));
+        assertTrue(r.ok);
+        assertTrue(r.text.contains("建议验收命令"));
+        assertTrue(r.text.contains("-Dtest=RouterTest"));
     }
 }

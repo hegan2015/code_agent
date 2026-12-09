@@ -60,6 +60,8 @@ public class SubAgentRunner {
     private final Map<String, Map<String, Object>> summaries = new ConcurrentHashMap<>();
     /** 子代理进度节流：token/thinking/budget 这类高频事件按任务合并，关键状态事件仍即时。 */
     private static final long PROGRESS_MIN_MS = Math.max(0, envLong("CA_SUBAGENT_PROGRESS_MS", 200));
+    /** 回执核对失败的自动修复轮数上限（同一子会话续跑，不新建任务）。 */
+    private static final int RECEIPT_RETRY_LIMIT = 1;
     private final Map<String, Long> lastProgressAt = new ConcurrentHashMap<>();
 
     private static long envLong(String key, long fallback) {
@@ -154,8 +156,9 @@ public class SubAgentRunner {
             }
             childModel = requestedModel;
         } else if ("explore".equals(kind) || "plan".equals(kind)) {
-            String cheapest = models.cheapestConfigured();
-            childModel = cheapest != null ? cheapest : effectiveModel(parent);
+            /* 探索与规划决定后续全部动作的质量：用能力档模型，而不是最便宜的 */
+            String strong = models.strongModel();
+            childModel = strong != null && !strong.isBlank() ? strong : effectiveModel(parent);
         } else {
             childModel = effectiveModel(parent);
         }
@@ -176,6 +179,7 @@ public class SubAgentRunner {
         child.hardCost = parent.hardCost;
         child.extra.put("max_rounds", 30);
         child.extra.put("readonly_memory", true);
+        child.extra.put("subagent_start_ms", System.currentTimeMillis());
         if (custom.containsKey(kind)) {
             child.extra.put("tool_narrowing", new ArrayList<Object>(List.of(custom.get(kind).tools())));
             child.extra.put("role_prompt", custom.get(kind).rolePrompt());
@@ -332,9 +336,36 @@ public class SubAgentRunner {
     private void finish(AgentSession parent, AgentSession child, AgentSession owner,
                         AgentSession.SubAgentTask task, WorktreeManager.Worktree worktree,
                         AgentLoop.Turn turn, String failure) {
-        Map<String, Object> summary = failure == null && !child.cancelled.get()
-                ? collect(parent, child, task.taskId, task.type, turn, worktree)
-                : failureSummary(parent, child, task, turn, failure);
+        Map<String, Object> summary;
+        if (failure == null && !child.cancelled.get()) {
+            AgentLoop.Turn current = turn;
+            summary = summarize(child, task.taskId, task.type, current);
+            attachReceipt(summary, child);
+            int retries = 0;
+            while (retries < RECEIPT_RETRY_LIMIT && !child.cancelled.get()
+                    && shouldRetryReceipt(task.type, summary)) {
+                retries++;
+                task.activity = "回执核对未通过，第 " + retries + " 次自动修复";
+                emitProgress(owner, task, "receipt_retry");
+                try {
+                    AgentLoop.Turn repaired = loop.getObject().run(child, SystemPrompts.receiptRepair(receiptIssues(summary)));
+                    if (repaired == null) {
+                        break;
+                    }
+                    current = repaired;
+                } catch (RuntimeException e) {
+                    log.warn("subagent receipt retry fail task={} msg={}", task.taskId, e.getMessage());
+                    break;
+                }
+                summary = summarize(child, task.taskId, task.type, current);
+                summary.put("receipt_retry", retries);
+                attachReceipt(summary, child);
+            }
+            finalizeRun(parent, child, task.taskId, summary, worktree);
+        } else {
+            summary = failureSummary(parent, child, task, turn, failure);
+        }
+        applyReceiptCheck(task, summary);
         summaries.put(task.taskId, summary);
         String terminal = String.valueOf(summary.get("status"));
         String conclusion = String.valueOf(summary.getOrDefault("conclusion", ""));
@@ -355,6 +386,129 @@ public class SubAgentRunner {
                 error == null ? "-" : brief(error));
         parent.queue.add(AgentSession.UserInput.queued(
                 "[子任务 " + task.taskId + " 回执]\n" + Json.write(summary), true, List.of()));
+    }
+
+    /** 只对有写权限且会被硬判失败的类型自动修复一次：回执有问题但子会话还能继续跑。 */
+    static boolean shouldRetryReceipt(String type, Map<String, Object> summary) {
+        if (!"general-purpose".equals(type)) {
+            return false;
+        }
+        if (!(summary.get("receipt_check") instanceof Map<?, ?> check)
+                || Boolean.TRUE.equals(check.get("ok"))) {
+            return false;
+        }
+        return check.get("issues") instanceof List<?> issues && !issues.isEmpty();
+    }
+
+    private static List<String> receiptIssues(Map<String, Object> summary) {
+        List<String> issues = new ArrayList<>();
+        if (summary.get("receipt_check") instanceof Map<?, ?> check
+                && check.get("issues") instanceof List<?> list) {
+            for (Object o : list) {
+                issues.add(String.valueOf(o));
+            }
+        }
+        return issues;
+    }
+
+    /**
+     * 回执核对（轻量版）：逐条验证 changed_files 真的动过、completed 台账项的 acceptance 真有通过证据。
+     * 可写子任务（general-purpose）核对失败先在同一会话自动修复 1 次；仍失败才降为 failed，防止「说改了没改」。
+     */
+    static Map<String, Object> receiptCheck(java.nio.file.Path workspace, String sessionId,
+                                            long startMs, List<?> changedFiles) {
+        List<String> issues = new ArrayList<>();
+        int checked = 0;
+        java.nio.file.Path root = workspace.toAbsolutePath().normalize();
+        for (Object o : changedFiles == null ? List.of() : changedFiles) {
+            String path = null;
+            String change = "modified";
+            if (o instanceof Map<?, ?> m) {
+                Object p = m.get("path");
+                Object c = m.get("change");
+                path = p == null ? "" : String.valueOf(p);
+                change = c == null ? "modified" : String.valueOf(c);
+            } else if (o instanceof String s) {
+                path = s;
+            }
+            if (path == null || path.isBlank() || path.startsWith("http")) {
+                continue;
+            }
+            java.nio.file.Path f = workspace.resolve(path).normalize();
+            if (!f.toAbsolutePath().normalize().startsWith(root)) {
+                issues.add("改动路径越界：" + path);
+                continue;
+            }
+            checked++;
+            boolean deleted = "deleted".equalsIgnoreCase(change);
+            if (deleted) {
+                if (java.nio.file.Files.exists(f)) {
+                    issues.add("声明删除但文件仍存在：" + path);
+                }
+            } else if (!java.nio.file.Files.exists(f)) {
+                issues.add("声明改动但文件不存在：" + path);
+            } else if (startMs > 0) {
+                try {
+                    if (java.nio.file.Files.getLastModifiedTime(f).toMillis() < startMs - 3000) {
+                        issues.add("声明改动但文件时间早于任务开始：" + path);
+                    }
+                } catch (Exception ignored) {
+                    // 读不到时间就不额外判定
+                }
+            }
+        }
+        com.codeagent.tool.builtin.TaskLedger.Ledger led =
+                com.codeagent.tool.builtin.TaskLedger.load(workspace, sessionId);
+        for (Map<String, Object> t : led.tasks()) {
+            if (!"completed".equals(String.valueOf(t.get("status")))) {
+                continue;
+            }
+            String acceptance = String.valueOf(t.getOrDefault("acceptance", "")).trim();
+            if (acceptance.isEmpty()) {
+                continue;
+            }
+            String id = String.valueOf(t.get("id"));
+            if (!com.codeagent.tool.builtin.Evidence.passed(workspace, sessionId, id, acceptance)) {
+                issues.add("台账项 " + id + " 标记完成但验收命令无通过证据：" + acceptance);
+            }
+        }
+        if (issues.size() > 6) {
+            issues = new ArrayList<>(issues.subList(0, 6));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", issues.isEmpty());
+        out.put("checked_files", checked);
+        out.put("issues", issues);
+        return out;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void applyReceiptCheck(AgentSession.SubAgentTask task, Map<String, Object> summary) {
+        Object raw = summary.get("receipt_check");
+        if (!(raw instanceof Map<?, ?> check) || Boolean.TRUE.equals(check.get("ok"))) {
+            return;
+        }
+        List<String> issues = new ArrayList<>();
+        if (check.get("issues") instanceof List<?> l) {
+            for (Object o : l) {
+                issues.add(String.valueOf(o));
+            }
+        }
+        if (issues.isEmpty()) {
+            return;
+        }
+        if ("general-purpose".equals(task.type)) {
+            summary.put("status", "failed");
+            summary.put("error", "子 Agent 回执核对未通过：" + String.join("；", issues));
+        }
+        List<Object> open = new ArrayList<>();
+        if (summary.get("open_questions") instanceof List<?> l) {
+            open.addAll(l);
+        }
+        for (String issue : issues) {
+            open.add("回执核对：" + issue);
+        }
+        summary.put("open_questions", open);
     }
 
     private Map<String, Object> failureSummary(AgentSession parent, AgentSession child, AgentSession.SubAgentTask task,
@@ -396,9 +550,9 @@ public class SubAgentRunner {
         return value instanceof Number n ? n.longValue() : fallback;
     }
 
+    /** 模型总结 + 结构化解析；可重试调用（自动修复后再汇总一次），不落收尾副作用。 */
     @SuppressWarnings("unchecked")
-    private Map<String, Object> collect(AgentSession parent, AgentSession child, String taskId, String kind,
-                                        AgentLoop.Turn turn, WorktreeManager.Worktree wt) {
+    private Map<String, Object> summarize(AgentSession child, String taskId, String kind, AgentLoop.Turn turn) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("task_id", taskId);
         out.put("status", statusOf(turn.reason()).name());
@@ -406,6 +560,7 @@ public class SubAgentRunner {
         String conclusion = turn.finalText();
         List<Object> changed = new ArrayList<>();
         List<Object> evidence = new ArrayList<>();
+        List<Object> touchPoints = new ArrayList<>();
         List<Object> open = new ArrayList<>();
         try {
             ChatModel model = models.get(effectiveModel(child));
@@ -423,6 +578,9 @@ public class SubAgentRunner {
             if (parsed.get("evidence") instanceof List<?> l) {
                 evidence.addAll(l);
             }
+            if (parsed.get("touch_points") instanceof List<?> l) {
+                touchPoints.addAll(l);
+            }
             if (parsed.get("open_questions") instanceof List<?> l) {
                 open.addAll(l);
             }
@@ -435,7 +593,24 @@ public class SubAgentRunner {
         out.put("conclusion", conclusion == null ? "" : conclusion);
         out.put("changed_files", changed);
         out.put("evidence", evidence);
+        out.put("touch_points", touchPoints);
         out.put("open_questions", open);
+        out.put("usage", usageOf(child));
+        out.put("stop_reason", turn.reason().name());
+        out.put("result_status", turn.reason().status().name());
+        return out;
+    }
+
+    private void attachReceipt(Map<String, Object> summary, AgentSession child) {
+        long startMs = child.extra.get("subagent_start_ms") instanceof Number n ? n.longValue() : 0L;
+        List<?> changed = summary.get("changed_files") instanceof List<?> l ? l : List.of();
+        summary.put("receipt_check", receiptCheck(child.workspace, child.id, startMs, changed));
+    }
+
+    /** 收尾副作用只在全部尝试结束后做一次：worktree 结算、成本归集父层、token 单列。 */
+    @SuppressWarnings("unchecked")
+    private void finalizeRun(AgentSession parent, AgentSession child, String taskId,
+                             Map<String, Object> out, WorktreeManager.Worktree wt) {
         if (wt != null) {
             WorktreeManager.Finish f = worktrees.finish(wt);
             out.put("worktree_branch", f.hasChanges() ? f.branch() : null);
@@ -445,20 +620,21 @@ public class SubAgentRunner {
                 out.put("conflict_prediction", worktrees.predictConflicts(wt));
             }
         }
-        Map<String, Object> usage = new LinkedHashMap<>();
-        usage.put("rounds", child.rounds.get());
-        usage.put("prompt_tokens", child.promptTokens);
-        usage.put("completion_tokens", child.completionTokens);
+        Map<String, Object> usage = usageOf(child);
         out.put("usage", usage);
-        out.put("stop_reason", turn.reason().name());
-        out.put("result_status", turn.reason().status().name());
-
         // 钱归集父，token 单列不混入（红线 16）
         cost.rollUpToParent(child, parent);
         Map<String, Object> subTokens = (Map<String, Object>) parent.extra.computeIfAbsent(
                 "subagent_tokens", k -> new LinkedHashMap<String, Object>());
         subTokens.put(taskId, usage);
-        return out;
+    }
+
+    private static Map<String, Object> usageOf(AgentSession child) {
+        Map<String, Object> usage = new LinkedHashMap<>();
+        usage.put("rounds", child.rounds.get());
+        usage.put("prompt_tokens", child.promptTokens);
+        usage.put("completion_tokens", child.completionTokens);
+        return usage;
     }
 
     private SubAgentStatus statusOf(StopReason reason) {

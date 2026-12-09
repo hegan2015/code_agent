@@ -19,8 +19,8 @@ public class ToolRegistry {
 
     /** 子 Agent 类型的工具集，必须是父集的子集（详细设计 §10.2）。 */
     public static final Map<String, Set<String>> SUBAGENT_TOOLSETS = Map.of(
-            "explore", Set.of("ReadFile", "Glob", "Grep"),
-            "plan", Set.of("ReadFile", "Glob", "Grep", "TodoList"),
+            "explore", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch"),
+            "plan", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch", "TodoList"),
             "general-purpose", Set.of());
 
     /** 收窄永不摘掉的元工具，否则会话会把自己锁死。 */

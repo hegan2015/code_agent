@@ -125,6 +125,18 @@ class SubAgentRunnerTest {
         assertEquals("cancelled", ((Map<?, ?>) receipt.payload().get("summary")).get("status"));
     }
 
+    @Test
+    void receiptRetryOnlyForWritableTypeWithIssues() {
+        Map<String, Object> failed = new LinkedHashMap<>();
+        failed.put("receipt_check", Map.of("ok", false,
+                "issues", List.of("声明改动但文件不存在：A.java")));
+        assertTrue(SubAgentRunner.shouldRetryReceipt("general-purpose", failed));
+        assertFalse(SubAgentRunner.shouldRetryReceipt("explore", failed));
+        assertFalse(SubAgentRunner.shouldRetryReceipt("general-purpose",
+                Map.of("receipt_check", Map.of("ok", true, "issues", List.of()))));
+        assertFalse(SubAgentRunner.shouldRetryReceipt("general-purpose", Map.of()));
+    }
+
     private record Event(String event, Map<String, Object> payload) {
     }
 

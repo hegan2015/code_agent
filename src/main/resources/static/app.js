@@ -2160,6 +2160,7 @@ function connect() {
     'message', 'budget', 'compacting', 'compressed', 'workspace_lock', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
     'question_ask', 'question_result',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
+    'failure_hint', 'spec_card', 'verify_run', 'verify_nudge',
     'todos', 'tasks', 'plan_approved', 'checkpoint_reverted', 'worktree'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
     // 只记"f<轨迹序号>"型 id：跨后端重启稳定；实时帧的环形序号交给 EventSource 自己重连用，
@@ -2500,6 +2501,25 @@ function handle(name, p) {
       applyQuestionResult(p);
       break;
     case 'cost_notice': compactLine('warn', '¥', String(p.message || '')); break;
+    case 'failure_hint':
+      compactLine('warn', '!', '同一错误连续出现 · ' + String(p.tool || '工具')
+        + (p.round ? ' · 第 ' + p.round + ' 轮' : ''));
+      break;
+    case 'verify_nudge':
+      compactLine('info', '✓', '改动后待验证 · 已给出验证建议'
+        + (p.round ? '（第 ' + p.round + ' 轮）' : ''));
+      break;
+    case 'verify_run': {
+      const vOk = p.ok !== false;
+      compactLine(vOk ? 'ok' : 'warn', vOk ? '✓' : '✗',
+        '宿主自动验收' + (vOk ? '通过' : '失败') + ' · ' + String(p.command || '')
+        + (p.duration_ms != null ? ' · ' + Math.round(Number(p.duration_ms) / 1000) + 's' : ''));
+      break;
+    }
+    case 'spec_card':
+      compactLine('info', '⌘', '编辑规格已确认 · 范围：' + String(p.scope || '默认')
+        + ' · 验收：' + String(p.verify || '默认'));
+      break;
     case 'error': {
       clearCompacting();
       const loopWarning = p.code === 'E_LOOP_WARN' || p.code === 'E_LOOP_MAX_ROUNDS';
@@ -4200,7 +4220,7 @@ async function toggleModelMenu() {
   } catch (e) { S.models = []; }
   const autoItem = el('button', 'pick-item' + (S.pendingModel === 'auto' ? ' active' : ''));
   autoItem.appendChild(el('span', 'pick-name', 'auto'));
-  autoItem.appendChild(el('span', 'pick-tag', '自动路由 · 只读/规划走最便宜'));
+  autoItem.appendChild(el('span', 'pick-tag', '自动路由 · 规划/探索走强模型'));
   autoItem.onclick = () => { closeMenus(); runCommand('/model auto'); };
   m.appendChild(autoItem);
   if (!S.models.length) m.appendChild(el('div', 'pick-empty', '尚未配置模型 · 请在 ⚙ 设置中添加'));

@@ -13,8 +13,8 @@ import java.util.Set;
 
 /**
  * auto 模型路由（详细设计 §4.6）。成本决策三件事：
- * 先用「可用性 + 上下文窗口」筛掉跑不动的候选，再按成本排序（有实测样本用实测，否则用挂牌单价估算），
- * 最后按已花金额决定是否从强模型降到最便宜可用模型。
+ * 规划/探索按能力选（routeStrong），其余按成本选：先用「可用性 + 上下文窗口」筛掉跑不动的候选，
+ * 再按成本排序（有实测样本用实测，否则用挂牌单价估算），最后按已花金额决定是否从强模型降到最便宜可用模型。
  */
 @Component
 public class ModelRouter {
@@ -62,7 +62,7 @@ public class ModelRouter {
         String reason;
         if (preferCheap) {
             chosen = cheap;
-            reason = "只读/规划类请求 → 最便宜可用 " + cheap.name()
+            reason = "只读快查请求 → 最便宜可用 " + cheap.name()
                     + costBasis(cheap) + windowNote(cheap);
         } else if (downgradeAt > 0 && spent >= downgradeAt) {
             chosen = cheap;
@@ -131,6 +131,41 @@ public class ModelRouter {
         double downgradeAt = props.getAutoDowngradeCost();
         return decide(candidates(s, occupancyTokens, excluded), catalog.strongDefault(), preferCheap,
                 spent, downgradeAt);
+    }
+
+    /**
+     * 规划/探索的能力优先路由：显式强模型在候选内则用它，否则取窗口够用的最贵候选。
+     * 不参与 cost 降档——这两类调用 token 量小，却是决定后续全部动作质量的地方。
+     */
+    public Decision routeStrong(AgentSession s, int occupancyTokens, Set<String> excluded) {
+        List<Candidate> pool = candidates(s, occupancyTokens, excluded);
+        if (pool.isEmpty()) {
+            return new Decision(null, "无可用候选（缺 Key/单价，或窗口容不下当前占用），沿用默认强模型",
+                    List.of());
+        }
+        String preferred = catalog.strongModel();
+        Candidate chosen = null;
+        for (Candidate c : pool) {
+            if (c.name().equals(preferred)) {
+                chosen = c;
+                break;
+            }
+        }
+        String reason;
+        if (chosen != null) {
+            reason = "规划/探索请求 → 强模型 " + chosen.name() + costBasis(chosen) + windowNote(chosen);
+        } else {
+            chosen = pool.get(pool.size() - 1);
+            reason = "规划/探索请求 → 能力候选 " + chosen.name() + costBasis(chosen) + windowNote(chosen)
+                    + (preferred == null || preferred.isBlank() ? "" : "（首选 " + preferred + " 不可用）");
+        }
+        List<String> fallbacks = new ArrayList<>();
+        for (Candidate c : pool) {
+            if (!c.name().equals(chosen.name()) && fallbacks.size() < 3) {
+                fallbacks.add(c.name());
+            }
+        }
+        return new Decision(chosen.name(), reason, fallbacks);
     }
 
     /** 压缩/摘要这类纯文本辅助调用：在窗口够用的候选里取最便宜的，没有则回退主模型。 */

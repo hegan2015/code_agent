@@ -80,6 +80,8 @@ public class AgentSession {
     public volatile String blockedReason = null;
     /** 用户原话中的硬约束，跨轮重注入系统提示。 */
     public final List<String> pinnedConstraints = Collections.synchronizedList(new ArrayList<>());
+    /** 会话焦点：最近读写的文件，供「它/这个文件」指代消解；最多 5 条，最近的在末尾。 */
+    public final List<String> focusFiles = Collections.synchronizedList(new ArrayList<>());
 
     public volatile long promptTokens = 0;
     public volatile long completionTokens = 0;
@@ -138,6 +140,20 @@ public class AgentSession {
 
     public boolean isolated() {
         return worktreePath != null;
+    }
+
+    /** 记录一次文件读写焦点；去重后 cap 5，最近的在末尾。 */
+    public void touchFocus(String path) {
+        if (path == null || path.isBlank()) {
+            return;
+        }
+        synchronized (focusFiles) {
+            focusFiles.remove(path);
+            focusFiles.add(path);
+            while (focusFiles.size() > 5) {
+                focusFiles.remove(0);
+            }
+        }
     }
 
     public List<Map<String, Object>> subagentTaskSnapshots() {

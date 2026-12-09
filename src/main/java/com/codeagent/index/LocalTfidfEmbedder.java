@@ -17,6 +17,20 @@ public final class LocalTfidfEmbedder implements Embedder {
     private static final Pattern RUN = Pattern.compile("[A-Za-z0-9_]+|[\\u4E00-\\u9FFF]+");
     private static final double DEFAULT_IDF = Math.log(2.0);
 
+    /** 中英对照：同一概念的双语 token 双向补齐，缓解中文提问检索英文代码/注释的鸿沟。 */
+    private static final String[][] GLOSSARY = {
+            {"重试", "retry"}, {"会话", "session"}, {"超时", "timeout"}, {"缓存", "cache"},
+            {"压缩", "compact"}, {"检索", "search"}, {"索引", "index"}, {"向量", "vector"},
+            {"台账", "ledger"}, {"验收", "verify"}, {"编译", "compile"}, {"构建", "build"},
+            {"错误", "error"}, {"诊断", "diagnostic"}, {"模型", "model"}, {"路由", "route"},
+            {"审批", "approval"}, {"权限", "permission"}, {"配置", "config"}, {"记忆", "memory"},
+            {"技能", "skill"}, {"工具", "tool"}, {"上下文", "context"}, {"预算", "budget"},
+            {"成本", "cost"}, {"事件", "event"}, {"回滚", "rollback"}, {"快照", "checkpoint"},
+            {"测试", "test"}, {"分支", "branch"}, {"子代理", "subagent"}, {"持久化", "persist"},
+            {"派发", "dispatch"}, {"并发", "concurrency"}, {"汇总", "summary"}, {"成员", "member"},
+            {"终止", "terminate"}, {"启动", "start"},
+    };
+
     private volatile Map<String, Double> idf = Map.of();
 
     @Override
@@ -72,7 +86,7 @@ public final class LocalTfidfEmbedder implements Embedder {
         return v;
     }
 
-    /** 分词：字母数字下划线串按 camelCase 拆分并小写；中文按字 bigram（单字保留）。 */
+    /** 分词：字母数字下划线串按 camelCase 拆分并小写；中文按字 bigram（单字保留）；末尾补中英同义词。 */
     public static List<String> tokenize(String text) {
         List<String> out = new ArrayList<>();
         if (text == null || text.isEmpty()) {
@@ -107,6 +121,19 @@ public final class LocalTfidfEmbedder implements Embedder {
                 out.add(whole);
             }
         }
+        expandGlossary(text, out);
         return out;
+    }
+
+    private static void expandGlossary(String text, List<String> out) {
+        String lower = text.toLowerCase(java.util.Locale.ROOT);
+        for (String[] pair : GLOSSARY) {
+            if (text.contains(pair[0])) {
+                out.add(pair[1]);
+            }
+            if (lower.contains(pair[1])) {
+                out.add(pair[0]);
+            }
+        }
     }
 }

@@ -144,13 +144,21 @@ public class StubChatModel implements ChatModel {
     }
 
     private int lastUserIndex(List<ChatMessage> messages) {
+        int latest = -1;
         for (int i = messages.size() - 1; i >= 0; i--) {
             ChatMessage m = messages.get(i);
-            if ("user".equals(m.role) && m.content != null && !m.content.startsWith("[早前会话摘要]")) {
+            if (!"user".equals(m.role) || m.content == null || m.content.startsWith("[早前会话摘要]")) {
+                continue;
+            }
+            // 宿主会在用户话之后追加指令（plan/explore nudge），脚本驱动必须仍落在真实用户消息上
+            if (m.content.contains("<script>")) {
                 return i;
             }
+            if (latest < 0) {
+                latest = i;
+            }
         }
-        return -1;
+        return latest;
     }
 
     @SuppressWarnings("unchecked")

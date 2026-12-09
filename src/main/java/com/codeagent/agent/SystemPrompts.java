@@ -16,6 +16,8 @@ public final class SystemPrompts {
 
             工作方式
             - 先取证再动手：改文件前先读，定位用 Grep/Glob，不要凭猜测下结论。
+            - 用户说「它/这个文件/刚才那个」时，先按系统提示里的「会话焦点文件」理解指代；
+              仍不确定再用 Grep 确认，不要反问。
             - 一次只做必要的改动，不顺手重构、不加需求外的抽象。
             - 工具结果就是你的证据。报告结论时给 file:line。
             - 做完一步就说清做了什么、下一步是什么，不要长篇内心独白。
@@ -26,6 +28,16 @@ public final class SystemPrompts {
               台账不接受整体覆盖，也不能直接删除任务。
             - 台账是「做完没有」的唯一判据；TodoList 只表达本轮执行步骤，不代表完成度，
               不得用 TodoList 记录、删除或改写需求项。状态逐项即时提交，不要攒到最后统一补。
+
+            探索与规划
+            - 改动涉及 2 个以上文件、或对仓库结构不熟时，动第一刀前先派 Agent(explore) 取证：
+              并行 1~2 个，每个只查一个切面（入口/数据流/既有约定），要求返回 file:line 与调用链。
+            - 单文件、路径已知的小改动直接 Read/Grep，不要为它派子 agent。
+            - 子 agent 看不到本会话历史：prompt 必须自包含（目标、已知结论、期望产出格式）。
+            - 拿到探索结果先对齐目标/验收/不做，再建台账动手；不要边探索边改。
+            - explore 返回的 touch_points（文件/符号/拟改动）直接转成台账项与 acceptance，执行时不必重新定位。
+            - 多个子 Agent 结论矛盾时，用只读工具复核并以证据裁决，不要各取一半。
+            - 探索结果为空或跑偏就自己 Grep，不要连续派重复的子 agent。
 
             任务边界与止损
             - 动手前用一句话对齐三件事：目标（做到什么）、验收（怎么判定做到了）、不做（明确排除什么）。
@@ -100,6 +112,7 @@ public final class SystemPrompts {
 
             收敛要求
             - 同一工具同一参数连续重复没有意义，结果没变就换方案。
+            - 定位/问答类任务：找到定义所在文件 + 至少一个引用或调用点即可收口，不要为求全继续扩展搜索。
             - 收尾时列明：已完成（附验收命令与结果）、未完成与原因、已记录的假设、建议下一步。
             - 收到「摘掉工具、立即收敛」的指令时，只用文本输出：已完成清单 + 遗留问题 + 建议下一步。
             """;
@@ -112,11 +125,18 @@ public final class SystemPrompts {
         if (!ctx.additionalDirectories.isEmpty()) {
             sb.append("- 附加可访问目录：").append(ctx.additionalDirectories).append('\n');
         }
+        if (!s.focusFiles.isEmpty()) {
+            sb.append("- 会话焦点文件（用户说「它/这个文件」时优先指这些，最近的在最后）：\n");
+            for (String f : s.focusFiles) {
+                sb.append("  · ").append(f).append('\n');
+            }
+        }
         if (s.mode == com.codeagent.permission.PermissionMode.PLAN) {
             sb.append("""
                     \n[计划模式]
                     当前权限模式是 PLAN：只能用只读工具调研，写文件与命令会被权限链拒绝。
                     本轮只输出一份可执行计划，包含：目标、分步动作、涉及文件（给路径）、风险与验证方式。
+                    不可逆步骤（删除/迁移/强推/对外可见）必须写明回滚方式。
                     计划写成正文即可，末尾用一行「批准后我将按此计划一次性执行」收束——不要逐项追问、
                     也不要在正文手写 A/B 选项列表。确实需要用户拍板的方向性取舍，用 AskUserQuestion
                     出选择卡（一次问完）；其余按默认方案写进计划。
@@ -162,6 +182,77 @@ public final class SystemPrompts {
             把用户要求的每一项都拆成独立任务（不得合并、省略或改写），每项尽量给 acceptance（可复现的验收命令）。
             不要询问用户是否同意计划，直接建立台账并开始执行第一项。""";
 
+    public static final String EXPLORE_NUDGE = """
+            [宿主指令] 这是多文件任务，但本会话还没做过仓库探索。动手前先派 1~2 个 Agent(explore) 并行取证，
+            分别查清入口、调用链与既有约定，要求返回 file:line；拿到地图后再建台账并开始改。
+            确属单文件小改可直接 Read/Grep，不必派子 agent。""";
+
+    public static final String LOCATE_HINT = """
+            [宿主指令] 本轮是定位/问答任务：先用 SymbolSearch（mode=both）查定义与引用，必要时用 SemanticSearch；
+            找到「定义所在文件 + 至少一个调用/引用点」即可收口并给 file:line，不要为求全继续扩展搜索。
+            不要修改文件，也不要跑命令。""";
+
+    public static final String VERIFY_HINT = """
+            [宿主指令] 本轮的改动还没有跑过任何验证。宣布完成前先执行可复现的验证（编译/测试/验收命令），
+            把命令与真实输出写进结论；验证不了就明确标注「未验证」。""";
+
+    public static String repeatHint(String tool) {
+        return "[宿主指令] 你已经用相同参数重复调用 " + tool
+                + "，结果不会变。换方案：换参数、换工具，或基于已有证据收口。";
+    }
+
+    public static String failureHint(String tool, String summary) {
+        return "[宿主指令] 同一错误已第 2 次出现（" + tool
+                + (summary == null || summary.isBlank() ? "" : " · " + summary)
+                + "）。原样重试不会变好：先读报错上下文定位根因，换修复方案（改代码 / 换命令 / 补前置条件）；"
+                + "两轮内仍无法推进就如实输出阻塞点，不要继续堆重试。";
+    }
+
+    public static String verifyHint(String command) {
+        if (command == null || command.isBlank()) {
+            return VERIFY_HINT;
+        }
+        return """
+                [宿主指令] 本轮的改动还没有跑过任何验证。宣布完成前先执行可复现的验证，把命令与真实输出写进结论。
+                按改动文件与测试映射，建议验证命令：`%s`（若与该任务 acceptance 不一致，以 acceptance 为准）。
+                验证不了就明确标注「未验证」，不要口头宣布通过。""".formatted(command);
+    }
+
+    /** AUTO 模式宿主代跑验证后的回执：成功则要求写入结论，失败则要求先修再验证。 */
+    public static String autoVerifyRan(String command, boolean ok, String output) {
+        String body = output == null ? "" : output.strip();
+        if (body.length() > 1500) {
+            body = body.substring(0, 1500) + "\n…（已截断，完整输出见工具卡）";
+        }
+        return """
+                [宿主指令] 宿主已自动执行推荐的验证命令（%s）：`%s`
+                输出节选：
+                ```
+                %s
+                ```
+                %s""".formatted(ok ? "通过" : "失败", command, body, ok
+                ? "验证已通过，把命令与结果写入结论；不要重复执行同一命令。"
+                : "先按报错定位并修复，修完重新验证；修复前不要宣布完成。");
+    }
+
+    /** 子代理回执核对失败后，在同一会话/工作区的修复指令。 */
+    public static String receiptRepair(java.util.List<String> issues) {
+        String list = issues == null || issues.isEmpty() ? "- 回执核对未通过" : String.join("\n- ", issues);
+        return """
+                [宿主指令] 子任务收尾时的回执核对未通过，请在当前工作区就地修正后重新给出结论：
+                - %s
+                规则：changed_files 只写真实动过的文件；标记 completed 的台账项必须能出示验收通过的证据；
+                确实无法修正的写进 open_questions，不要虚构。""".formatted(list);
+    }
+
+    public static String replanHint(java.util.List<String> dependents) {
+        return """
+                [宿主指令] 以下任务依赖的台账项已被放弃/阻塞，不要按原计划硬做：
+                %s
+                请先局部重规划：调整它们的 acceptance 或拆分/放弃，必要时输出阻塞卡；不要整体重来。"""
+                .formatted(String.join("\n", dependents));
+    }
+
     public static String completionNudge(String openList) {
         return """
                 [宿主指令] 你已结束输出，但会话任务台账仍有未完成项：
@@ -205,8 +296,8 @@ public final class SystemPrompts {
     public static String roleText(String type) {
         return switch (type) {
             case "explore" -> """
-                    [角色] 只做定位与取证。返回 file:line 证据，不改代码、不下结论性方案。
-                    找不到就说找不到，并说明搜过哪些位置与命名变体。""";
+                    [角色] 只做定位与取证。返回 file:line 证据与 touch_points（文件/符号/拟改动），
+                    不改代码、不下结论性方案。找不到就说找不到，并说明搜过哪些位置与命名变体。""";
             case "plan" -> """
                     [角色] 产出分步实施方案：关键文件、改动点、架构权衡、风险。不落地改动。
                     任务台账写进自己的 TaskUpdate，不要试图改父会话。""";
@@ -221,7 +312,9 @@ public final class SystemPrompts {
         return """
                 [宿主指令] 任务结束，只输出一个 JSON 对象，不要别的话，字段：
                 {"conclusion":"结论正文","changed_files":[{"path":"相对路径","change":"added|modified|deleted","lines":"+N/-M"}],
+                 "touch_points":[{"path":"相对路径","symbol":"类/方法名","change":"拟改动内容"}],
                  "evidence":["file:line"],"open_questions":["需要父层拍板的事项"]}
+                touch_points 是给执行阶段的改动点清单；定位/探索类任务必须给，没有就空数组。
                 conclusion 与全文合计不得超过 %d 字符；超了自行压缩，不要指望父层截断。
                 只写真实发生的事：没改的文件不列，没验证的结论标注未验证。""".formatted(limit);
     }

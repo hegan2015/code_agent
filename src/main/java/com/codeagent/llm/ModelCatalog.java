@@ -91,14 +91,33 @@ public class ModelCatalog {
         return m == null || m.isBlank() ? "local-stub" : m;
     }
 
-    /** 最便宜且已配 Key 的远程模型（按设置面板同口径排序）；没有可用项返回 null。 */
-    public String cheapestConfigured() {
-        for (Map<String, Object> m : describe()) {
-            if (Boolean.TRUE.equals(m.get("key_configured")) && m.get("input_price") != null) {
-                return String.valueOf(m.get("name"));
+    /**
+     * 规划/探索用能力档模型：显式 strong-model 配置优先；否则取已配 Key 的最高单价模型。
+     * 单价只作能力代理（贵的一般更强），显式配置可覆盖；都没配时退回默认模型。
+     */
+    public String strongModel() {
+        String explicit = props.getStrongModel();
+        if (explicit != null && !explicit.isBlank() && names().contains(explicit)) {
+            return explicit;
+        }
+        /* 显式配置了未知模型名时不整轮报错，退回按单价自动选择 */
+        String best = null;
+        double bestPrice = -1;
+        for (Map<String, Object> d : describe()) {
+            if (!Boolean.TRUE.equals(d.get("key_configured"))) {
+                continue;
+            }
+            if (!(d.get("input_price") instanceof Number in)) {
+                continue;
+            }
+            double p = in.doubleValue()
+                    + (d.get("output_price") instanceof Number out ? out.doubleValue() : 0d);
+            if (p > bestPrice) {
+                bestPrice = p;
+                best = String.valueOf(d.get("name"));
             }
         }
-        return null;
+        return best != null ? best : strongDefault();
     }
 
     /** 合法模型名（含 auto 虚拟模型）。 */

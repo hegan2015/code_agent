@@ -106,7 +106,11 @@ public class BashTool implements Tool {
                         + "\n已产生的 stdout：\n" + cap(out) + "\n如需长跑请改 run_in_background=true。");
             }
             int code = proc.exitValue();
-            String body = "exit_code=" + code + "\n--- stdout ---\n" + cap(out) + "\n--- stderr ---\n" + cap(err);
+            String diag = com.codeagent.build.BuildOutputParser.render(
+                    com.codeagent.build.BuildOutputParser.parse(out + "\n" + err));
+            String body = "exit_code=" + code + "\n"
+                    + (diag.isEmpty() ? "" : diag + "\n")
+                    + "--- stdout ---\n" + cap(out) + "\n--- stderr ---\n" + cap(err);
             return code == 0 ? ToolResult.ok(body) : new ToolResult(false, body);
         } catch (Exception e) {
             return ToolResult.fail("执行失败：" + command + "，原因 " + e.getMessage() + "。请确认命令存在且参数正确。");

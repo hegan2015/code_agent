@@ -216,6 +216,11 @@ public final class TaskLedger {
             requireLength(acceptance, "acceptance");
             task.put("acceptance", acceptance);
         }
+        List<String> after = stringList(op.get("after"));
+        if (!after.isEmpty()) {
+            validateAfter(tasks, after, null);
+            task.put("after", new ArrayList<>(after));
+        }
         tasks.add(task);
         notes.add("新增 " + task.get("id") + "：" + content);
     }
@@ -261,6 +266,12 @@ public final class TaskLedger {
             String note = text(op.get("note"));
             requireLength(note, "note");
             task.put("note", note);
+            changed = true;
+        }
+        if (op.containsKey("after")) {
+            List<String> after = stringList(op.get("after"));
+            validateAfter(tasks, after, String.valueOf(task.get("id")));
+            task.put("after", new ArrayList<>(after));
             changed = true;
         }
         if (!changed) {
@@ -329,6 +340,21 @@ public final class TaskLedger {
         if (tasks.size() > MAX_TASKS) {
             throw new LedgerException("任务数超过上限 " + MAX_TASKS + "。");
         }
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        for (Map<String, Object> t : tasks) {
+            ids.add(String.valueOf(t.get("id")));
+        }
+        for (Map<String, Object> t : tasks) {
+            String id = String.valueOf(t.get("id"));
+            for (String dep : stringList(t.get("after"))) {
+                if (dep.equals(id)) {
+                    throw new LedgerException("任务 " + id + " 不能依赖自己。");
+                }
+                if (!ids.contains(dep)) {
+                    throw new LedgerException("任务 " + id + " 的 after 引用了未知任务 id：" + dep);
+                }
+            }
+        }
         List<String> inProgress = new ArrayList<>();
         for (Map<String, Object> t : tasks) {
             if ("in_progress".equals(text(t.get("status")))) {
@@ -371,6 +397,7 @@ public final class TaskLedger {
         t.put("note", "");
         t.put("acceptance", "");
         t.put("verified_at", "");
+        t.put("after", new ArrayList<String>());
         t.put("source", source);
         t.put("drop_reason", "");
         t.put("created_round", round);
@@ -459,6 +486,7 @@ public final class TaskLedger {
         t.put("note", text(raw.get("note")));
         t.put("acceptance", text(raw.get("acceptance")));
         t.put("verified_at", text(raw.get("verified_at")));
+        t.put("after", stringList(raw.get("after")));
         t.put("source", text(raw.get("source")));
         t.put("drop_reason", text(raw.get("drop_reason")));
         t.put("created_round", number(raw.get("created_round")));
@@ -614,6 +642,54 @@ public final class TaskLedger {
 
     public static void clear(Path workspace, String sessionId) throws java.io.IOException {
         Files.deleteIfExists(file(workspace, sessionId));
+    }
+
+    /** 依赖给定任务（after 命中）且未放弃的任务，格式化后供宿主提示局部重规划。 */
+    public static List<String> dependents(List<Map<String, Object>> tasks, java.util.Set<String> droppedIds) {
+        List<String> out = new ArrayList<>();
+        if (droppedIds == null || droppedIds.isEmpty()) {
+            return out;
+        }
+        for (Map<String, Object> t : tasks) {
+            if ("dropped".equals(text(t.get("status")))) {
+                continue;
+            }
+            for (String dep : stringList(t.get("after"))) {
+                if (droppedIds.contains(dep)) {
+                    out.add("- " + t.get("id") + "（" + t.get("content") + "）依赖 " + dep);
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void validateAfter(List<Map<String, Object>> tasks, List<String> after, String selfId) {
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        for (Map<String, Object> t : tasks) {
+            ids.add(String.valueOf(t.get("id")));
+        }
+        for (String dep : after) {
+            if (dep.equals(selfId)) {
+                throw new LedgerException("任务不能依赖自己。");
+            }
+            if (!ids.contains(dep)) {
+                throw new LedgerException("after 引用了未知任务 id：" + dep + "。请先 add 该任务，或去掉该依赖。");
+            }
+        }
+    }
+
+    private static List<String> stringList(Object o) {
+        List<String> out = new ArrayList<>();
+        if (o instanceof List<?> list) {
+            for (Object item : list) {
+                String s = text(item);
+                if (!s.isBlank()) {
+                    out.add(s);
+                }
+            }
+        }
+        return out;
     }
 
     private static String normalize(String content) {

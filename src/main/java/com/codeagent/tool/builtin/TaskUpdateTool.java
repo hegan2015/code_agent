@@ -32,6 +32,8 @@ public class TaskUpdateTool implements Tool {
                 "acceptance", Schemas.prop("string", "验收命令（可复现的判定方式）；add/update 用。"
                         + "声明后必须先 VerifyItem 跑通才能 completed"),
                 "note", Schemas.prop("string", "备注，可选"),
+                "after", Schemas.prop("array", "依赖的任务 id 列表（add/update 用）：被依赖项放弃或阻塞时，"
+                        + "宿主会提示重规划下游任务"),
                 "reason", Schemas.prop("string", "放弃原因，drop 必填"),
                 "blocker", Schemas.prop("string", "drop 的阻塞类型：缺权限 | 缺环境 | 缺数据 | 方向不清 | 做不到 | 用户取消"),
                 "need_user", Schemas.prop("string", "drop 后需要用户做什么才能恢复，可选"));
@@ -91,9 +93,42 @@ public class TaskUpdateTool implements Tool {
         }
         try {
             TaskLedger.Applied applied = TaskLedger.apply(ctx, ops);
-            return ToolResult.ok(TaskLedger.renderSummary(applied.rev(), applied.tasks(), applied.notes()));
+            String summary = TaskLedger.renderSummary(applied.rev(), applied.tasks(), applied.notes());
+            String hint = acceptanceHint(ctx, ops);
+            return ToolResult.ok(hint.isEmpty() ? summary : summary + "\n" + hint);
         } catch (TaskLedger.LedgerException e) {
             return ToolResult.fail(e.getMessage());
         }
+    }
+
+    /** 新增项没写 acceptance 时，按最近改动文件与测试映射给一条可执行命令作参考。 */
+    private static String acceptanceHint(ToolContext ctx, List<Map<String, Object>> ops) {
+        boolean missing = false;
+        for (Map<String, Object> op : ops) {
+            if ("add".equals(String.valueOf(op.get("op")))
+                    && String.valueOf(op.getOrDefault("acceptance", "")).isBlank()) {
+                missing = true;
+                break;
+            }
+        }
+        if (!missing) {
+            return "";
+        }
+        java.util.List<String> files = new java.util.ArrayList<>();
+        if (ctx.session.turnFiles != null) {
+            for (Map<String, Object> f : ctx.session.turnFiles) {
+                if (f.get("path") instanceof String p && !p.isBlank()) {
+                    files.add(p);
+                }
+            }
+        }
+        if (files.isEmpty()) {
+            files.addAll(ctx.session.focusFiles);
+        }
+        String command = com.codeagent.index.TestMap.verifyCommand(ctx.session.workspace, files);
+        if (command == null || command.isBlank()) {
+            return "";
+        }
+        return "建议验收命令（依据最近改动文件与测试映射，可按任务实际判定调整）：" + command;
     }
 }
