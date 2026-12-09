@@ -33,7 +33,7 @@ public final class BashTokenizer {
     };
 
     private static final Pattern[] DANGEROUS = {
-            Pattern.compile("\\brm\\s+(-[a-zA-Z]*\\s+)*-?[rf]{1,2}\\b"),
+            Pattern.compile("\\brm\\b[^;|&]*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b"),
             Pattern.compile("\\bchmod\\s+777\\b"), Pattern.compile("\\bchown\\b"),
             Pattern.compile("\\bsudo\\b"), Pattern.compile("\\bdoas\\b"),
             Pattern.compile("(curl|wget)[^|]*\\|\\s*(sh|bash)\\b"),
@@ -44,8 +44,12 @@ public final class BashTokenizer {
             Pattern.compile("docker\\s+system\\s+prune"), Pattern.compile("kubectl\\s+delete")
     };
 
+    /** 非递归强制删除（rm -f）：目标全部落在工作区内且非敏感时才可免问，越界照旧询问。 */
+    private static final Pattern FORCE_DELETE =
+            Pattern.compile("\\brm\\b[^;|&]*(-[a-zA-Z]*f[a-zA-Z]*|--force)\\b");
+
     private static final String[] DANGEROUS_NAMES = {
-            "rm 递归/强制删除", "chmod 777", "chown", "sudo 提权", "doas 提权",
+            "rm 递归删除", "chmod 777", "chown", "sudo 提权", "doas 提权",
             "下载内容直接管道执行", "git push --force", "git reset --hard", "git clean -f",
             "写裸设备", "mkfs 格式化", "dd 写设备/文件", "docker system prune", "kubectl delete"
     };
@@ -54,20 +58,131 @@ public final class BashTokenizer {
         if (command == null || command.isBlank()) {
             return new Parsed(List.of(), true, "空命令", false, null);
         }
+        String literal = maskEscapedDynamic(maskQuotedHeredocBodies(command));
         for (int i = 0; i < UNPARSEABLE.length; i++) {
-            if (UNPARSEABLE[i].matcher(command).find()) {
+            if (UNPARSEABLE[i].matcher(literal).find()) {
                 return new Parsed(List.of(), true, UNPARSEABLE_NAMES[i], false, null);
             }
         }
         if (unbalancedQuotes(command)) {
             return new Parsed(List.of(), true, "未配对引号", false, null);
         }
+        String bodyMasked = maskQuotedHeredocBodies(command);
         for (int i = 0; i < DANGEROUS.length; i++) {
-            if (DANGEROUS[i].matcher(command).find()) {
-                return new Parsed(split(command), false, null, true, DANGEROUS_NAMES[i]);
+            if (DANGEROUS[i].matcher(bodyMasked).find()) {
+                return new Parsed(split(bodyMasked), false, null, true, DANGEROUS_NAMES[i]);
             }
         }
-        return new Parsed(split(command), false, null, false, null);
+        return new Parsed(split(bodyMasked), false, null, false, null);
+    }
+
+    /**
+     * shell 不会展开/执行的片段先抹成空格，再交给结构正则：
+     * 双引号里的 `\$`、`\`` 是字面量；带引号定界符的 heredoc 正文是纯数据。
+     * 未加引号的定界符正文仍会展开，保持原样参与判定。
+     */
+    private static String maskEscapedDynamic(String s) {
+        if (s.indexOf('\\') < 0) {
+            return s;
+        }
+        char[] out = s.toCharArray();
+        for (int i = 0; i + 1 < out.length; i++) {
+            if (out[i] == '\\' && (out[i + 1] == '$' || out[i + 1] == '`')) {
+                out[i] = ' ';
+                out[i + 1] = ' ';
+                i++;
+            }
+        }
+        return new String(out);
+    }
+
+    private static String maskQuotedHeredocBodies(String command) {
+        if (!command.contains("<<")) {
+            return command;
+        }
+        String[] lines = command.split("\n", -1);
+        StringBuilder out = new StringBuilder(command.length());
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            out.append(line);
+            String delim = quotedHeredocDelimiter(line);
+            if (delim == null) {
+                if (i < lines.length - 1) {
+                    out.append('\n');
+                }
+                continue;
+            }
+            int j = i + 1;
+            for (; j < lines.length; j++) {
+                out.append('\n');
+                String body = lines[j];
+                boolean end = body.strip().equals(delim);
+                out.append(" ".repeat(body.length()));
+                if (end) {
+                    break;
+                }
+            }
+            if (j >= lines.length) {
+                i = lines.length - 1;
+                continue;
+            }
+            i = j;
+            if (i < lines.length - 1) {
+                out.append('\n');
+            }
+        }
+        return out.toString();
+    }
+
+    /** 取本行 << 后的定界符；只有带引号（或反斜杠）的定界符才表示正文不展开。 */
+    private static String quotedHeredocDelimiter(String line) {
+        boolean single = false;
+        boolean dbl = false;
+        for (int i = 0; i + 1 < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == '\\') {
+                i++;
+                continue;
+            }
+            if (c == '\'' && !dbl) {
+                single = !single;
+                continue;
+            }
+            if (c == '"' && !single) {
+                dbl = !dbl;
+                continue;
+            }
+            if (single || dbl || c != '<' || line.charAt(i + 1) != '<') {
+                continue;
+            }
+            int j = i + 2;
+            if (j < line.length() && line.charAt(j) == '<') {
+                continue;
+            }
+            if (j < line.length() && line.charAt(j) == '-') {
+                j++;
+            }
+            while (j < line.length() && (line.charAt(j) == ' ' || line.charAt(j) == '\t')) {
+                j++;
+            }
+            if (j >= line.length()) {
+                return null;
+            }
+            char q = line.charAt(j);
+            if (q == '\'' || q == '"') {
+                int end = line.indexOf(q, j + 1);
+                return end > j + 1 ? line.substring(j + 1, end) : null;
+            }
+            if (q == '\\') {
+                int end = j + 1;
+                while (end < line.length() && !Character.isWhitespace(line.charAt(end))) {
+                    end++;
+                }
+                return end > j + 1 ? line.substring(j + 1, end) : null;
+            }
+            return null;
+        }
+        return null;
     }
 
     private static boolean unbalancedQuotes(String s) {
@@ -170,10 +285,16 @@ public final class BashTokenizer {
         return false;
     }
 
+    /** 非递归强制删除：与 {@link #dangerous} 分开，交给路径层判断目标是否都在工作区内。 */
+    public static boolean forcedDelete(String subCommand) {
+        return FORCE_DELETE.matcher(subCommand).find();
+    }
+
     /** 不可解析形态识别（单条原子命令）：展开后每段都要再过一遍，`$()` 不能成为绕过 eval 的通道。 */
     public static boolean opaque(String subCommand) {
+        String scan = maskEscapedDynamic(maskQuotedHeredocBodies(subCommand));
         for (Pattern p : UNPARSEABLE) {
-            if (p.matcher(subCommand).find()) {
+            if (p.matcher(scan).find()) {
                 return true;
             }
         }
@@ -191,7 +312,7 @@ public final class BashTokenizer {
             return List.of();
         }
         List<String> out = new ArrayList<>();
-        return new Expander(new LinkedHashMap<>(), out, 0).run(command) ? out : List.of();
+        return new Expander(new LinkedHashMap<>(), out, 0).run(maskQuotedHeredocBodies(command)) ? out : List.of();
     }
 
     private static int matchParen(String s, int open) {

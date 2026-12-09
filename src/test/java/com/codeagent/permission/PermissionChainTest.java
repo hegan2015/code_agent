@@ -305,6 +305,75 @@ class PermissionChainTest {
     }
 
     @Test
+    void escapedDollarAndBacktickAreNotUnparseable() {
+        String cmd = "python3 -c \"print(f'\\${nmi:04X}', '\\`x\\`')\"";
+
+        assertThat(BashTokenizer.parse(cmd).unparseable()).isFalse();
+        assertThat(BashTokenizer.atoms(cmd)).isNotEmpty();
+        for (String atom : BashTokenizer.atoms(cmd)) {
+            assertThat(BashTokenizer.opaque(atom)).isFalse();
+        }
+    }
+
+    @Test
+    void quotedHeredocBodyIsTreatedAsLiteralText() {
+        AgentSession session = session(temp);
+        String cmd = "cat >> docs/notes.md <<'EOF'\n`git push --force` 只是文案\nEOF";
+
+        assertThat(BashTokenizer.atoms(cmd)).containsExactly("cat >> docs/notes.md <<'EOF'");
+        assertThat(evaluateBash(session, cmd).verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
+    }
+
+    @Test
+    void autoModeAllowsEscapedDollarAndQuotedHeredoc() {
+        AgentSession session = session(temp);
+        session.mode = PermissionMode.AUTO;
+
+        assertThat(evaluateBash(session, "python3 -c \"print(f'\\${nmi:04X}')\"").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(evaluateBash(session, "python3 - <<'PY'\nprint(f\"\\${x:04X}\")\nPY").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ALLOW);
+    }
+
+    @Test
+    void maskingDoesNotWeakenDangerousOrUnquotedHeredoc() {
+        AgentSession session = session(temp);
+        session.mode = PermissionMode.AUTO;
+
+        assertThat(evaluateBash(session, "cat <<EOF\n$(rm -rf build)\nEOF").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "echo `rm -rf build`").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "sh -c 'rm -rf build'").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+    }
+
+    @Test
+    void forcedDeleteInsideWorkspaceIsAllowedButOutsideOrRecursiveStillAsks() {
+        AgentSession session = session(temp);
+        session.mode = PermissionMode.AUTO;
+
+        assertThat(evaluateBash(session, "rm -f t00.png chr_rgb.png").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(evaluateBash(session, "rm -f -r build").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "rm -rf build").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "rm -f /etc/hosts").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "rm -f .env").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "rm -f \"$target\"").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+    }
+
+    @Test
+    void askModeAllowsForcedDeleteOfWorkspaceFiles() {
+        assertThat(evaluateBash(session(temp), "rm -f a.png b.png").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ALLOW);
+    }
+
+    @Test
     void l1AutoAllowsWorkspaceWritesOnlyWhenEnabled() {
         AppProps props = new AppProps();
         PermissionChain c = new PermissionChain(new com.codeagent.team.TeamOwnership(), props);

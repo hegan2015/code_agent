@@ -328,6 +328,9 @@ public class PermissionChain {
             if (BashTokenizer.dangerous(sub)) {
                 return PermissionDecision.ask(40, "高危命令形态：" + sub);
             }
+            if (BashTokenizer.forcedDelete(sub) && !workspaceSafe(sub, ctx)) {
+                return PermissionDecision.ask(40, "强制删除目标越出工作区或不可核验，需审批");
+            }
             String head = BashTokenizer.head(sub);
             for (String rule : s.denyRules) {
                 if (matchesBash(rule, head, sub)) {
