@@ -223,11 +223,12 @@ struct WebButtonStyle: ButtonStyle {
     var kind: Kind = .primary
     var padH: CGFloat = 14
     var padV: CGFloat = 6
+    var fontSize: CGFloat? = nil
 
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
         configuration.label
-            .font(DS.mono(kind == .primary || kind == .ok || kind == .no ? 12 : 11,
+            .font(DS.mono(fontSize ?? (kind == .primary || kind == .ok || kind == .no ? 12 : 11),
                           kind == .ghost ? .regular : .semibold))
             .foregroundStyle(fg)
             .padding(.horizontal, padH).padding(.vertical, padV)
@@ -275,6 +276,8 @@ extension ButtonStyle where Self == WebButtonStyle {
     static var webOK: WebButtonStyle { WebButtonStyle(kind: .ok) }
     static var webNo: WebButtonStyle { WebButtonStyle(kind: .no) }
     static var webMini: WebButtonStyle { WebButtonStyle(kind: .ghost, padH: 8, padV: 2) }
+    /// 预览/对比工具条上的小按钮：比 webMini 再小一号字
+    static var webToolbar: WebButtonStyle { WebButtonStyle(kind: .ghost, padH: 7, padV: 2, fontSize: 10) }
     static var webSeg: WebButtonStyle { WebButtonStyle(kind: .seg, padH: 10, padV: 4) }
     static var webSegOn: WebButtonStyle { WebButtonStyle(kind: .segOn, padH: 10, padV: 4) }
 }
@@ -3503,9 +3506,9 @@ struct MonitorPane: View {
 private func previewModeBtn(_ title: String, on: Bool, _ act: @escaping () -> Void) -> some View {
     Button(action: act) {
         Text(title)
-            .font(.system(size: 11, weight: on ? .semibold : .regular))
+            .font(.system(size: 10, weight: on ? .semibold : .regular))
             .foregroundStyle(on ? DS.bg : DS.sub)
-            .padding(.horizontal, 9).padding(.vertical, 3)
+            .padding(.horizontal, 7).padding(.vertical, 2)
             .background(on ? DS.accent2 : Color.clear, in: Capsule())
             .overlay(Capsule().stroke(on ? DS.accent2 : DS.line, lineWidth: 1))
             .contentShape(Capsule())
@@ -3624,7 +3627,7 @@ struct FilesPane: View {
                                 Label("与 HEAD 对比", systemImage: "plusminus")
                                     .lineLimit(1).fixedSize()
                             }
-                            .buttonStyle(.webGhost).controlSize(.small)
+                            .buttonStyle(.webToolbar)
                             Button {
                                 let ws = state.snapshot?["workspace"].text ?? ""
                                 if !ws.isEmpty {
@@ -3635,22 +3638,22 @@ struct FilesPane: View {
                                 Label("在 Finder 中显示", systemImage: "folder")
                                     .lineLimit(1).fixedSize()
                             }
-                            .buttonStyle(.webGhost).controlSize(.small)
+                            .buttonStyle(.webToolbar)
                             Button {
                                 PreviewWindowManager.shared.open(state: state)
                             } label: {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10))
-                                    .frame(width: 14)
+                                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 9))
+                                    .frame(width: 12)
                             }
-                            .buttonStyle(.webGhost).controlSize(.small)
+                            .buttonStyle(.webToolbar)
                             .help("在新窗口打开预览（可拖动、可缩放）")
                             Button {
                                 state.closePreview()
                             } label: {
-                                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
-                                    .frame(width: 14)
+                                Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                                    .frame(width: 12)
                             }
-                            .buttonStyle(.webGhost).controlSize(.small)
+                            .buttonStyle(.webToolbar)
                             .help("关闭预览")
                         }
                     }
@@ -3733,9 +3736,9 @@ struct FilesPane: View {
                     } label: {
                         Label("关闭", systemImage: "xmark.circle")
                     }
-                    .buttonStyle(.webGhost).controlSize(.small)
+                    .buttonStyle(.webToolbar)
                 }
-                .padding(.horizontal, DS.gapL).padding(.vertical, 8)
+                .padding(.horizontal, DS.gapL).padding(.vertical, 6)
                 .background(DS.panel)
                 Rectangle().fill(DS.line).frame(height: 1)
                 if !state.ui.previewNote.isEmpty && state.ui.previewData != nil {
@@ -4252,22 +4255,22 @@ struct ChangesPane: View {
             Picker("", selection: state.binding(\.ui.diffMode)) {
                 ForEach(DiffMode.allCases) { m in Text(m.rawValue).tag(m) }
             }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 110)
+            .pickerStyle(.segmented).labelsHidden().frame(width: 96).controlSize(.small)
             .help("diff 展示方式：行内 / 并排")
             Picker("", selection: state.binding(\.ui.diffScopeAll)) {
                 Text("全部对比").tag(true)
                 Text("仅变更对比").tag(false)
             }
-            .pickerStyle(.segmented).labelsHidden().frame(width: 150)
+            .pickerStyle(.segmented).labelsHidden().frame(width: 132).controlSize(.small)
             .help("diff 内容范围：全部行或仅 +/- 变更行")
             Spacer()
             Button {
                 DiffWindowManager.shared.open(state: state)
             } label: {
-                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 10))
-                    .frame(width: 14)
+                Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 9))
+                    .frame(width: 12)
             }
-            .buttonStyle(.webGhost).controlSize(.small)
+            .buttonStyle(.webToolbar)
             .help("在新窗口打开对比（可拖动、可缩放）")
         }
         .padding(.horizontal, DS.gapM).padding(.top, DS.gapS)
@@ -4288,13 +4291,13 @@ struct ChangesPane: View {
                     Picker("", selection: state.binding(\.ui.diffMode)) {
                         ForEach(DiffMode.allCases) { m in Text(m.rawValue).tag(m) }
                     }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 110)
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 96).controlSize(.small)
                     .help("diff 展示方式：行内 / 并排")
                     Picker("", selection: state.binding(\.ui.diffScopeAll)) {
                         Text("全部对比").tag(true)
                         Text("仅变更对比").tag(false)
                     }
-                    .pickerStyle(.segmented).labelsHidden().frame(width: 150)
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 132).controlSize(.small)
                     .help("diff 内容范围：全部行或仅 +/- 变更行")
                     Spacer()
                     Button {
@@ -4302,9 +4305,9 @@ struct ChangesPane: View {
                     } label: {
                         Label("关闭", systemImage: "xmark.circle")
                     }
-                    .buttonStyle(.webGhost).controlSize(.small)
+                    .buttonStyle(.webToolbar)
                 }
-                .padding(.horizontal, DS.gapL).padding(.vertical, 8)
+                .padding(.horizontal, DS.gapL).padding(.vertical, 6)
                 .background(DS.panel)
                 Rectangle().fill(DS.line).frame(height: 1)
                 DiffViewer(before: state.ui.changeBefore ?? "", after: state.ui.changeAfter ?? "",
