@@ -13,8 +13,10 @@ import java.util.Set;
 
 /**
  * auto 模型路由（详细设计 §4.6）。成本决策三件事：
- * 规划/探索按能力选（routeStrong），其余按成本选：先用「可用性 + 上下文窗口」筛掉跑不动的候选，
- * 再按成本排序（有实测样本用实测，否则用挂牌单价估算），最后按已花金额决定是否从强模型降到最便宜可用模型。
+ * 规划/探索、只读定位、修复阶段按能力选（routeStrong/routeReadOnly/routeRepair），
+ * 其余按成本选：先用「可用性 + 上下文窗口」筛掉跑不动的候选，再按成本排序
+ * （有实测样本用实测，否则用挂牌单价估算），最后按已花金额决定是否从强模型降到最便宜可用模型。
+ * 只读定位曾走最便宜档，评测显示便宜模型会拿 Bash 代替检索、编造引用，故改回能力优先。
  */
 @Component
 public class ModelRouter {
@@ -45,7 +47,7 @@ public class ModelRouter {
     }
 
     /** 纯决策函数，便于单测；pool 需已按可用性与窗口过滤并按成本升序。 */
-    public static Decision decide(List<Candidate> pool, String strong, boolean preferCheap,
+    public static Decision decide(List<Candidate> pool, String strong,
                                   double spent, double downgradeAt) {
         if (pool.isEmpty()) {
             return new Decision(null, "无可用候选（缺 Key/单价，或窗口容不下当前占用），沿用默认强模型", List.of());
@@ -60,11 +62,7 @@ public class ModelRouter {
         }
         Candidate chosen;
         String reason;
-        if (preferCheap) {
-            chosen = cheap;
-            reason = "只读快查请求 → 最便宜可用 " + cheap.name()
-                    + costBasis(cheap) + windowNote(cheap);
-        } else if (downgradeAt > 0 && spent >= downgradeAt) {
+        if (downgradeAt > 0 && spent >= downgradeAt) {
             chosen = cheap;
             reason = "已花 " + spent + " 达自动降档线 " + downgradeAt + " → 切最便宜可用 "
                     + cheap.name() + costBasis(cheap);
@@ -126,11 +124,10 @@ public class ModelRouter {
     }
 
     /** auto 主模型选择；返回 null 模型表示交回调用方回退 strongDefault。 */
-    public Decision route(AgentSession s, int occupancyTokens, boolean preferCheap, Set<String> excluded) {
+    public Decision route(AgentSession s, int occupancyTokens, Set<String> excluded) {
         double spent = cost.gateAmount(s);
         double downgradeAt = props.getAutoDowngradeCost();
-        return decide(candidates(s, occupancyTokens, excluded), catalog.strongDefault(), preferCheap,
-                spent, downgradeAt);
+        return decide(candidates(s, occupancyTokens, excluded), catalog.strongDefault(), spent, downgradeAt);
     }
 
     /**
@@ -138,6 +135,16 @@ public class ModelRouter {
      * 不参与 cost 降档——这两类调用 token 量小，却是决定后续全部动作质量的地方。
      */
     public Decision routeStrong(AgentSession s, int occupancyTokens, Set<String> excluded) {
+        return routeCapability(s, occupancyTokens, excluded, "规划/探索");
+    }
+
+    /** 只读定位同样能力优先：便宜模型会用 Bash 代替检索、编造引用，省下的钱不够返工。 */
+    public Decision routeReadOnly(AgentSession s, int occupancyTokens, Set<String> excluded) {
+        return routeCapability(s, occupancyTokens, excluded, "只读定位");
+    }
+
+    private Decision routeCapability(AgentSession s, int occupancyTokens, Set<String> excluded,
+                                     String phase) {
         List<Candidate> pool = candidates(s, occupancyTokens, excluded);
         if (pool.isEmpty()) {
             return new Decision(null, "无可用候选（缺 Key/单价，或窗口容不下当前占用），沿用默认强模型",
@@ -153,10 +160,10 @@ public class ModelRouter {
         }
         String reason;
         if (chosen != null) {
-            reason = "规划/探索请求 → 强模型 " + chosen.name() + costBasis(chosen) + windowNote(chosen);
+            reason = phase + "请求 → 强模型 " + chosen.name() + costBasis(chosen) + windowNote(chosen);
         } else {
             chosen = pool.get(pool.size() - 1);
-            reason = "规划/探索请求 → 能力候选 " + chosen.name() + costBasis(chosen) + windowNote(chosen)
+            reason = phase + "请求 → 能力候选 " + chosen.name() + costBasis(chosen) + windowNote(chosen)
                     + (preferred == null || preferred.isBlank() ? "" : "（首选 " + preferred + " 不可用）");
         }
         List<String> fallbacks = new ArrayList<>();

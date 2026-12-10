@@ -28,8 +28,12 @@ public class ToolRegistry {
             "LoadSkill", "ReadSkillResource", "ReloadSkills", "SearchSkills", "ApprovalQuery",
             "RecordAssumption", "VerifyItem", "AskUserQuestion");
 
-    /** 只读/计划模式下不出现在 schema 里的写工具：省 token，且这些模式本就无法落盘。 */
-    private static final Set<String> WRITE_TOOLS = Set.of("WriteFile", "EditFile", "RenameSymbol", "VerifyItem");
+    /**
+     * 只读/计划模式下不出现在 schema 里的工具：写工具本就无法落盘；Bash 权限链会拒绝，
+     * 留在 schema 里只会诱导模型拿它代替检索（评测里便宜模型因此浪费整轮）。
+     */
+    private static final Set<String> READONLY_HIDDEN = Set.of(
+            "WriteFile", "EditFile", "RenameSymbol", "VerifyItem", "Bash");
 
     private final org.springframework.beans.factory.ObjectProvider<ToolProvider> providerSource;
     private volatile List<ToolProvider> cached;
@@ -93,7 +97,7 @@ public class ToolRegistry {
             }
             if (s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
                     || s.mode == com.codeagent.permission.PermissionMode.PLAN) {
-                out.keySet().removeAll(WRITE_TOOLS);
+                out.keySet().removeAll(READONLY_HIDDEN);
             }
             Set<String> narrow = narrowing(s);
             if (narrow != null) {

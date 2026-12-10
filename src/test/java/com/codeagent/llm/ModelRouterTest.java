@@ -51,7 +51,7 @@ class ModelRouterTest {
 
     @Test
     void emptyPoolKeepsDefaultStrongModel() {
-        ModelRouter.Decision d = ModelRouter.decide(List.of(), "strong", true, 0, 5);
+        ModelRouter.Decision d = ModelRouter.decide(List.of(), "strong", 0, 5);
 
         assertThat(d.model()).isNull();
         assertThat(d.reason()).contains("无可用候选");
@@ -59,12 +59,17 @@ class ModelRouterTest {
     }
 
     @Test
-    void readOnlyRequestTakesCheapestCandidate() {
-        ModelRouter.Decision d = ModelRouter.decide(
-                List.of(cand("cheap", 0.01, null), cand("strong", 0.2, null)), "strong", true, 0, 5);
+    void readOnlyRequestUsesCapabilityModelNotCheapest() {
+        AgentSession s = new AgentSession("s7", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("strong", 128000, true, 10, 30)));
+        when(catalog.strongModel()).thenReturn("strong");
 
-        assertThat(d.model()).isEqualTo("cheap");
-        assertThat(d.reason()).contains("只读快查请求").contains("名义估算");
+        ModelRouter.Decision d = router.routeReadOnly(s, 1000, Set.of());
+
+        assertThat(d.model()).isEqualTo("strong");
+        assertThat(d.reason()).contains("只读定位请求").contains("名义估算");
     }
 
     @Test
@@ -72,8 +77,8 @@ class ModelRouterTest {
         List<ModelRouter.Candidate> pool = List.of(cand("cheap", 0.01, null),
                 cand("mid", 0.05, null), cand("strong", 0.2, null));
 
-        assertThat(ModelRouter.decide(pool, "strong", false, 4.9, 5).model()).isEqualTo("strong");
-        ModelRouter.Decision after = ModelRouter.decide(pool, "strong", false, 5.0, 5);
+        assertThat(ModelRouter.decide(pool, "strong", 4.9, 5).model()).isEqualTo("strong");
+        ModelRouter.Decision after = ModelRouter.decide(pool, "strong", 5.0, 5);
         assertThat(after.model()).isEqualTo("cheap");
         assertThat(after.reason()).contains("自动降档线");
     }
@@ -81,7 +86,7 @@ class ModelRouterTest {
     @Test
     void unavailableStrongModelFallsBackToCheapest() {
         ModelRouter.Decision d = ModelRouter.decide(
-                List.of(cand("cheap", 0.01, null), cand("mid", 0.05, null)), "strong", false, 0, 0);
+                List.of(cand("cheap", 0.01, null), cand("mid", 0.05, null)), "strong", 0, 0);
 
         assertThat(d.model()).isEqualTo("cheap");
         assertThat(d.reason()).contains("strong 不可用").contains("降级到最便宜可用");
@@ -91,7 +96,7 @@ class ModelRouterTest {
     void fallbacksAreCheapestFirstAndExcludeChosen() {
         ModelRouter.Decision d = ModelRouter.decide(List.of(cand("cheap", 0.01, null),
                 cand("mid", 0.05, null), cand("strong", 0.2, null), cand("extra", 0.9, null)),
-                "strong", false, 0, 5);
+                "strong", 0, 5);
 
         assertThat(d.model()).isEqualTo("strong");
         assertThat(d.fallbacks()).containsExactly("cheap", "mid", "extra");
@@ -162,7 +167,7 @@ class ModelRouterTest {
 
         assertThat(pool.get(0).name()).isEqualTo("mid");
         assertThat(pool.get(0).measuredPerCall()).isNotNull();
-        assertThat(ModelRouter.decide(pool, "strong", true, 0, 5).reason()).contains("实测均次");
+        assertThat(ModelRouter.decide(pool, "strong", 0, 5).reason()).contains("实测均次");
         assertThat(router.auxModel(s, 1000, "strong", Set.of())).isEqualTo("mid");
     }
 

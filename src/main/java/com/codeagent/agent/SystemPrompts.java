@@ -138,6 +138,14 @@ public final class SystemPrompts {
                 sb.append("  · ").append(f).append('\n');
             }
         }
+        if (s.mode == com.codeagent.permission.PermissionMode.READ_ONLY) {
+            sb.append("""
+                    \n[只读定位]
+                    当前权限模式是 READ_ONLY：Bash 已从工具列表摘除，写工具也不可用。
+                    定位/查代码用 Grep、Glob、ReadFile、SymbolSearch、ModuleMap、CodeIntel，不要用命令代替检索。
+                    引用必须来自实际读到的内容：写 path:line 前先确认文件存在、行号在该文件范围内。
+                    """);
+        }
         if (s.mode == com.codeagent.permission.PermissionMode.PLAN) {
             sb.append("""
                     \n[计划模式]

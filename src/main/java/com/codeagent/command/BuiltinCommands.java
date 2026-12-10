@@ -233,8 +233,8 @@ public class BuiltinCommands {
                     ? "（本轮实际 " + s.lastModelUsed + "）" : "");
             String auto = "\nauto 路由：候选先过「已配 Key + 有单价 + 窗口 ≥ 当前占用×1.2」，再按成本排序"
                     + "（该模型本会话有 ≥3 次实测样本时用实测均次成本，否则用挂牌单价估算）；"
-                    + "规划/探索与 explore/plan 子代理取能力档强模型（" + models.strongModel()
-                    + "），只读快查与压缩摘要取最便宜可用，其余取 " + models.strongDefault()
+                    + "规划/探索、explore/plan 子代理与只读定位取能力档强模型（" + models.strongModel()
+                    + "），压缩摘要取最便宜可用，其余取 " + models.strongDefault()
                     + "；累计金额达 " + props.getAutoDowngradeCost() + " 后降到窗口够用的最便宜可用"
                     + "（0=不降档，规划/探索不受影响）；模型调用失败一次即剔出本轮候选换下一个。";
             Object reasonRaw = s.extra.get("auto_reason");
@@ -249,8 +249,8 @@ public class BuiltinCommands {
             s.modelName = name;
             s.lastModelUsed = null;
             s.extra.remove("auto_excluded");
-            return Command.Result.ok("已切换为 auto 路由：窗口达标的候选里，规划/探索用能力档强模型，"
-                    + "只读快查与压缩摘要用最便宜可用，其余用 " + models.strongDefault()
+            return Command.Result.ok("已切换为 auto 路由：窗口达标的候选里，规划/探索与只读定位用能力档强模型，"
+                    + "压缩摘要用最便宜可用，其余用 " + models.strongDefault()
                     + "；累计金额达 " + props.getAutoDowngradeCost()
                     + " 自动降档。下一轮生效，当前轮流式不中断。",
                     Map.of("model", name));

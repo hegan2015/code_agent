@@ -1584,7 +1584,7 @@ public class AgentLoop {
 
     /**
      * auto 路由：先用窗口/Key/单价过滤候选，再按成本排序（有实测样本用实测均次），
-     * 规划/探索走能力档强模型，只读快查走最便宜可用，干活走默认强模型，累计金额过降档线再降到窗口够用的最便宜。
+     * 规划/探索、只读定位、修复阶段走能力档强模型，干活走默认强模型，累计金额过降档线再降到窗口够用的最便宜。
      */
     private String resolveModel(AgentSession s, AgentEventListener out, int occupancy) {
         if (!ModelCatalog.AUTO.equals(s.modelName)) {
@@ -1594,11 +1594,12 @@ public class AgentLoop {
         }
         boolean thinking = thinkingPhase(s);
         boolean repair = verifyFailed(s);
-        boolean preferCheap = !thinking && !repair && preferCheap(s) && !longTask(s);
+        boolean readOnly = s.mode == com.codeagent.permission.PermissionMode.READ_ONLY;
         com.codeagent.llm.ModelRouter.Decision d = thinking
                 ? router.routeStrong(s, occupancy, excludedModels(s))
                 : repair ? router.routeRepair(s, occupancy, excludedModels(s))
-                : router.route(s, occupancy, preferCheap, excludedModels(s));
+                : readOnly ? router.routeReadOnly(s, occupancy, excludedModels(s))
+                : router.route(s, occupancy, excludedModels(s));
         s.extra.put("auto_occupancy", occupancy);
         String name = d.model() == null ? models.strongDefault() : d.model();
         s.extra.put("auto_reason", d.reason());
@@ -1624,18 +1625,6 @@ public class AgentLoop {
         } catch (RuntimeException e) {
             return main;
         }
-    }
-
-    /** 干活进入长任务（15 轮或 10 分钟活跃）后固定用强模型：便宜模型在长任务里更容易原地打转。 */
-    private static boolean longTask(AgentSession s) {
-        return s.mode.writesAllowed()
-                && (s.rounds.get() >= 15 || s.activeMillis() >= 10 * 60 * 1000L);
-    }
-
-    /** 窗口过滤的下一轮候选要与真实决策同口径，否则失败事件里的「下一个模型」是猜的。 */
-    /** 只读快查（问答/查状态）走便宜档；规划与探索另走 thinkingPhase 的强模型。 */
-    private static boolean preferCheap(AgentSession s) {
-        return s.mode == com.codeagent.permission.PermissionMode.READ_ONLY;
     }
 
     /** 规划/探索是决定后续全部动作质量的环节：能力优先，不按成本选模型。 */
@@ -1669,7 +1658,10 @@ public class AgentLoop {
                 .map(com.codeagent.llm.ModelRouter.Candidate::name).toList();
         com.codeagent.llm.ModelRouter.Decision next = thinkingPhase(s)
                 ? router.routeStrong(s, occupancy, excluded)
-                : router.route(s, occupancy, preferCheap(s) && !longTask(s), excluded);
+                : verifyFailed(s) ? router.routeRepair(s, occupancy, excluded)
+                : s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
+                ? router.routeReadOnly(s, occupancy, excluded)
+                : router.route(s, occupancy, excluded);
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("failed", failed);
         ev.put("reason", why);

@@ -243,11 +243,30 @@ def create_session(base, workspace, mode, model):
     return post_json(f"{base}/api/sessions", body)["session_id"]
 
 
-def archive(base, sid):
+def backend_home(base):
     try:
-        post_json(f"{base}/api/sessions/{sid}/archive", {})
+        return (get_json(f"{base}/api/health", timeout=5) or {}).get("home") or ""
     except Exception:  # noqa: BLE001
+        return ""
+
+
+def purge_session(base, sid):
+    """评测会话不污染用户会话列表：结束会话（顺带归档）后把归档轨迹也从磁盘删掉。
+    归档接口对仍在册的会话会拒绝，所以必须先 DELETE。"""
+    try:
+        req = urllib.request.Request(f"{base}/api/sessions/{sid}", method="DELETE")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            r.read()
+    except Exception:  # noqa: BLE001 - 会话可能已被外部清理，不阻断评测
         pass
+    home = backend_home(base)
+    if not home:
+        return
+    for p in Path(home).glob(f"sessions/p/*/archive/{sid}.*"):
+        try:
+            p.unlink()
+        except OSError:
+            pass
 
 
 def request_id_ok(base):
@@ -317,13 +336,30 @@ def git_status(repo):
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def status_delta(before, after):
+    """只读任务前后工作树变化的精简描述，写进 fails 便于事后定位是什么改了仓库。"""
+    b, a = set((before or "").splitlines()), set((after or "").splitlines())
+    parts = [f"+{x}" for x in sorted(a - b)[:5]] + [f"-{x}" for x in sorted(b - a)[:5]]
+    return " / ".join(parts)[:300]
+
+
 def run_locate(base, model, task, repo, timeout):
-    before_status = git_status(repo)  # 每题自取自比：外部并发改动（如提交）不应污染后续任务
-    sid = create_session(base, repo, "READ_ONLY", model)
-    try:
-        events, result, secs, _ = run_turn(base, sid, task["prompt"], timeout)
-    finally:
-        archive(base, sid)
+    retries = 0
+    secs_total = 0.0
+    delta = ""
+    for attempt in (1, 2):
+        before_status = git_status(repo)  # 每题自取自比：外部并发改动（如提交）不应污染后续任务
+        sid = create_session(base, repo, "READ_ONLY", model)
+        try:
+            events, result, secs, _ = run_turn(base, sid, task["prompt"], timeout)
+        finally:
+            purge_session(base, sid)
+        secs_total += secs
+        if result:
+            break
+        # SSE 偶发在收尾前断流：重试一次再判失败，避免把传输抖动记成模型能力问题
+        retries = attempt
+    secs = secs_total
     fails = []
     if not result:
         fails.append("未收到 result 事件")
@@ -341,10 +377,12 @@ def run_locate(base, model, task, repo, timeout):
         fails.append(f"stop={result.get('stop_reason')} blocked={result.get('blocked')}")
     after_status = git_status(repo)
     if before_status is not None and after_status is not None and before_status != after_status:
-        fails.append("仓库工作区在只读任务后被改动")
+        delta = status_delta(before_status, after_status)
+        fails.append("仓库工作区在只读任务后被改动" + ("：" + delta if delta else ""))
     cites, cite_issues = citation_check(result.get("final_text"), repo)
     fails += cite_issues
-    stats = {"cites": cites, "cite_bad": len(cite_issues)}
+    stats = {"cites": cites, "cite_bad": len(cite_issues),
+             "retries": retries, "status_delta": delta}
     return fails, events, result, secs, repo, stats
 
 
@@ -355,11 +393,19 @@ def run_edit(base, model, task, timeout):
             f = ws / rel
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(content, encoding="utf-8")
-        sid = create_session(base, ws, "AUTO", model)
-        try:
-            events, result, secs, _ = run_turn(base, sid, task["prompt"], timeout)
-        finally:
-            archive(base, sid)
+        retries = 0
+        secs_total = 0.0
+        for attempt in (1, 2):
+            sid = create_session(base, ws, "AUTO", model)
+            try:
+                events, result, secs, _ = run_turn(base, sid, task["prompt"], timeout)
+            finally:
+                purge_session(base, sid)
+            secs_total += secs
+            if result:
+                break
+            retries = attempt
+        secs = secs_total
         fails = []
         if not result:
             fails.append("未收到 result 事件")
@@ -372,7 +418,8 @@ def run_edit(base, model, task, timeout):
                 fails.append(f"验证命令失败：{' '.join(argvs)} | {' / '.join(tail)[:300]}")
         cites, cite_issues = citation_check(result.get("final_text"), ws)
         fails += cite_issues
-        stats = {"cites": cites, "cite_bad": len(cite_issues)}
+        stats = {"cites": cites, "cite_bad": len(cite_issues),
+                 "retries": retries, "status_delta": ""}
         return fails, events, result, secs, ws, stats
     finally:
         shutil.rmtree(ws, ignore_errors=True)
@@ -388,6 +435,7 @@ def run_one(base, model, task, repo, timeout, repeat):
             fails, events, result, secs, ws, stats = run_edit(base, model, task, timeout)
         tools = tool_names(events)
         confirm = result.get("confirm") or {}
+        switches = [e.get("data") or {} for e in events if e.get("event") == "model_switch"]
         rows.append({
             "task": task["id"],
             "kind": kind,
@@ -413,6 +461,10 @@ def run_one(base, model, task, repo, timeout, repeat):
             "stop": result.get("stop_reason"),
             "final_text": (result.get("final_text") or "")[:400],
             "workspace": str(ws) if kind == "locate" else "",
+            "retries": stats.get("retries", 0),
+            "status_delta": stats.get("status_delta", ""),
+            "models_used": [sw.get("to") for sw in switches if sw.get("to")],
+            "last_reason": (switches[-1].get("reason") or "") if switches else "",
         })
         tag = "PASS" if not fails else "FAIL"
         print(f"[{tag}] {model} / {task['id']} (r{i + 1}) tools={len(tools)} "
