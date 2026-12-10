@@ -241,8 +241,7 @@ public class TeamRunner {
             AgentSession parent = sessions.all().stream().filter(x -> x.id.equals(parentId)).findFirst().orElse(null);
             if (parent != null) {
                 parent.childCost += money;
-                parent.queue.add(AgentSession.UserInput.queued(
-                        "[团队 " + teamId + " 汇总]\n" + com.codeagent.util.Json.write(out), true, List.of()));
+                sessions.deliverReceipt(parent, "[团队 " + teamId + " 汇总]\n" + com.codeagent.util.Json.write(out));
             }
         }
         ownership.drop(teamId);

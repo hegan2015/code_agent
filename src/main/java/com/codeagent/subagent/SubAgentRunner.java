@@ -384,8 +384,8 @@ public class SubAgentRunner {
                 child.completionTokens, child.totalCost(),
                 summary.get("changed_files") instanceof List<?> f ? f.size() : 0,
                 error == null ? "-" : brief(error));
-        parent.queue.add(AgentSession.UserInput.queued(
-                "[子任务 " + task.taskId + " 回执]\n" + Json.write(summary), true, List.of()));
+        sessions.deliverReceipt(parent,
+                "[子任务 " + task.taskId + " 回执]\n" + Json.write(summary));
     }
 
     /** 只对有写权限且会被硬判失败的类型自动修复一次：回执有问题但子会话还能继续跑。 */

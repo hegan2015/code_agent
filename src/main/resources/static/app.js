@@ -1092,6 +1092,22 @@ function row(kind, who, text, target = null) {
   return b;
 }
 function mdBody(b, text) { b.innerHTML = MD.render(text); MD.bindCopy(b); }
+
+/* 子代理回执正文是结构化 JSON：时间线只留标题行与终态，细节以子任务卡为准 */
+function clipReceipt(text) {
+  const raw = String(text || '');
+  const first = raw.split('\n')[0];
+  const at = raw.indexOf('{');
+  if (at >= 0) {
+    try {
+      const status = JSON.parse(raw.slice(at)).status;
+      if (status) return first + ' · ' + status;
+    } catch (_) {
+      /* 非 JSON 回执只显示标题行 */
+    }
+  }
+  return first;
+}
 function addMsgActs(r, b, kind) {
   const acts = el('div', 'msgacts');
   const copy = el('button', 'ghost mini', '复制');
@@ -1973,6 +1989,20 @@ function renderQueue(items) {
     const row = el('div', 'queue-item');
     row.dataset.id = item.id;
     const order = el('span', 'queue-order', String(item.position).padStart(2, '0'));
+    if (item.internal) {
+      // 子代理回执由宿主自动送达，正文是结构化 JSON，不提供编辑/插队
+      const text = el('span', 'queue-text', clipReceipt(item.text));
+      text.title = item.text;
+      const status = el('span', 'queue-status high', '轮次边界自动送达');
+      const actions = el('div', 'queue-actions');
+      const remove = el('button', 'queue-remove', '移除');
+      remove.type = 'button';
+      remove.onclick = () => removeQueued(item.id, remove);
+      actions.append(remove);
+      row.append(order, text, status, actions);
+      box.appendChild(row);
+      return;
+    }
     const text = el('span', 'queue-text', item.text);
     text.title = item.text;
     const status = el('span', 'queue-status' + (item.priority === 'HIGH' ? ' high' : ''),
@@ -2320,6 +2350,11 @@ function handle(name, p) {
       S.tasks = [];
       S.turnStartRound = null;
       S.turnStartedAt = uiNow();
+      if (p.internal) {
+        // 子代理回执是系统注入的续跑输入，不伪装成用户发言
+        row('system', '子代理回执', clipReceipt(p.text));
+        break;
+      }
       row('user', '你', p.text);
       break;
     case 'token': {

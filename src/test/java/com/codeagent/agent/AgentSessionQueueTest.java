@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -53,6 +54,19 @@ class AgentSessionQueueTest {
         assertEquals(List.of("NORMAL", "HIGH"), session.queuedMessages().stream().map(item -> item.get("priority")).toList());
         assertSame(second, session.promoteQueued(second.id()));
         assertNull(session.promoteQueued("missing"));
+    }
+
+    @Test
+    void receiptInputsAreInternalHighPriorityAndSnapshotFlagged() {
+        AgentSession session = session();
+        AgentSession.UserInput receipt = AgentSession.UserInput.receipt("[子任务 task_1 回执]\n{}");
+        session.queue.add(receipt);
+
+        assertTrue(receipt.internal());
+        assertTrue(receipt.highPriority());
+        Map<String, Object> item = session.queuedMessages().getFirst();
+        assertEquals(true, item.get("internal"));
+        assertEquals("HIGH", item.get("priority"));
     }
 
     private static AgentSession session() {

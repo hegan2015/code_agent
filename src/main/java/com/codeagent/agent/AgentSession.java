@@ -217,22 +217,30 @@ public class AgentSession {
         public volatile String text;
         private volatile boolean highPriority;
         private final List<String> attachments;
+        /** 系统注入（子代理回执等）而非用户输入：前端不渲染成用户气泡，不计入需求原文档案。 */
+        private final boolean internal;
 
-        private UserInput(String id, String text, boolean highPriority, List<String> attachments) {
+        private UserInput(String id, String text, boolean highPriority, List<String> attachments, boolean internal) {
             this.id = id;
             this.text = text;
             this.highPriority = highPriority;
             this.attachments = attachments;
+            this.internal = internal;
         }
 
         public static UserInput queued(String text, boolean highPriority, List<String> attachments) {
-            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, highPriority, attachments);
+            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, highPriority, attachments, false);
+        }
+
+        public static UserInput receipt(String text) {
+            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, true, List.of(), true);
         }
 
         public String id() { return id; }
         public String text() { return text; }
         public boolean highPriority() { return highPriority; }
         public List<String> attachments() { return attachments; }
+        public boolean internal() { return internal; }
     }
 
     public UserInput updateQueued(String queueId, String text) {
@@ -267,6 +275,9 @@ public class AgentSession {
             item.put("text", input.text());
             item.put("priority", input.highPriority() ? "HIGH" : "NORMAL");
             item.put("position", position++);
+            if (input.internal()) {
+                item.put("internal", true);
+            }
             items.add(item);
         }
         return items;

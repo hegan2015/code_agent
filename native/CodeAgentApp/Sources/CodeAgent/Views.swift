@@ -1277,19 +1277,29 @@ struct SessionDetailView: View {
                             .stroke(DS.accent, lineWidth: 1))
                     } else {
                         HStack(spacing: 6) {
-                            Text(q[i]["text"].text).font(DS.mono(11)).foregroundStyle(DS.sub)
-                                .lineLimit(1).truncationMode(.tail)
-                            Spacer(minLength: 4)
-                            Button("编辑") {
-                                state.ui.editingQueueID = qid
-                                state.ui.queueDraft = q[i]["text"].text
+                            if q[i]["internal"].boolOr() {
+                                // 子代理回执由宿主自动送达，正文是结构化 JSON，不允许编辑/插队
+                                Text("子代理回执 · 轮次边界自动送达")
+                                    .font(DS.mono(11)).foregroundStyle(DS.sub)
+                                    .lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                Button("移除") { Task { await state.dropQueue(queueID: qid) } }
+                                    .buttonStyle(.webMini)
+                            } else {
+                                Text(q[i]["text"].text).font(DS.mono(11)).foregroundStyle(DS.sub)
+                                    .lineLimit(1).truncationMode(.tail)
+                                Spacer(minLength: 4)
+                                Button("编辑") {
+                                    state.ui.editingQueueID = qid
+                                    state.ui.queueDraft = q[i]["text"].text
+                                }
+                                .buttonStyle(.webMini)
+                                Button("插队") { Task { await state.promote(queueID: qid) } }
+                                    .buttonStyle(.webMini)
+                                    .help("在下一轮次边界提前执行")
+                                Button("移除") { Task { await state.dropQueue(queueID: qid) } }
+                                    .buttonStyle(.webMini)
                             }
-                            .buttonStyle(.webMini)
-                            Button("插队") { Task { await state.promote(queueID: qid) } }
-                                .buttonStyle(.webMini)
-                                .help("在下一轮次边界提前执行")
-                            Button("移除") { Task { await state.dropQueue(queueID: qid) } }
-                                .buttonStyle(.webMini)
                         }
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .background(DS.panel2, in: RoundedRectangle(cornerRadius: 6, style: .continuous))

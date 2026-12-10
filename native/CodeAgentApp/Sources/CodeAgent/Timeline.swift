@@ -27,6 +27,13 @@ extension TimelineItem {
         case "user_message":
             // B/S：排队中的用户消息只进队列面板，不成行、不切段
             if p["queued"].boolOr() { return nil }
+            if p["internal"].boolOr() {
+                // 子代理回执是宿主注入的续跑输入，不渲染成「你」；正文 JSON 留给子任务卡
+                icon = "↩︎"; title = "子代理回执"; level = .info
+                let raw = p["text"].text
+                detail = clip(raw.components(separatedBy: "\n").first ?? raw, maxDetail)
+                break
+            }
             icon = "🧑"; title = "你"; level = .info
             detail = clip(p["text"].text.isEmpty ? p["content"].text : p["text"].text, maxDetail)
         case "message":

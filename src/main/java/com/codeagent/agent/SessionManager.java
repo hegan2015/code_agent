@@ -230,6 +230,7 @@ public class SessionManager {
                 runTurns(s, finalText);
             } finally {
                 s.endLoop();
+                pumpQueue(s);
             }
         });
         return ack;
@@ -241,11 +242,76 @@ public class SessionManager {
             loop.getObject().run(s, next);
             AgentSession.UserInput queued = s.queue.poll();
             next = queued == null ? null : queued.text();
-            if (next != null) {
-                bus.emit(s.id, "user_message", Map.of("queue_id", queued.id(), "text", next, "queued", false, "dequeued", true));
-                emitQueueChanged(s);
+            if (queued != null) {
+                emitDequeued(s, queued);
             }
         }
+    }
+
+    /**
+     * 子代理回执：空闲时立即开新轮送达（后台任务完成即续跑，不等用户再发消息）；
+     * 运行中按 HIGH 高优先级入队，由轮次边界插话或轮末出队消费。
+     */
+    public void deliverReceipt(AgentSession s, String text) {
+        if (s.cancelled.get()) {
+            return;
+        }
+        // 子会话（嵌套子代理）的轮次由 SubAgentRunner 直接驱动，不归 runTurns 管；
+        // 给它自动开轮会和子任务收尾竞态，交给它自己的轮次边界插入即可
+        if (s.depth == 0 && s.startLoop()) {
+            bus.emit(s.id, "user_message", Map.of("text", text, "queued", false, "internal", true));
+            pool.submit(() -> {
+                try {
+                    runTurns(s, text);
+                } finally {
+                    s.endLoop();
+                    pumpQueue(s);
+                }
+            });
+            return;
+        }
+        AgentSession.UserInput input = AgentSession.UserInput.receipt(text);
+        s.queue.add(input);
+        bus.emit(s.id, "user_message", Map.of("queue_id", input.id(), "text", text,
+                "queued", true, "steered", true, "internal", true));
+        emitQueueChanged(s);
+    }
+
+    /** 轮次循环退出后的队列兜底：退出与入队交错时把留存消息接着跑，避免「排队中」永久停留。 */
+    private void pumpQueue(AgentSession s) {
+        if (s.cancelled.get() || s.queue.isEmpty() || !s.startLoop()) {
+            return;
+        }
+        pool.submit(() -> {
+            try {
+                while (!s.cancelled.get()) {
+                    AgentSession.UserInput queued = s.queue.poll();
+                    if (queued == null) {
+                        break;
+                    }
+                    emitDequeued(s, queued);
+                    loop.getObject().run(s, queued.text());
+                }
+            } finally {
+                s.endLoop();
+                if (!s.queue.isEmpty()) {
+                    pumpQueue(s);
+                }
+            }
+        });
+    }
+
+    private void emitDequeued(AgentSession s, AgentSession.UserInput input) {
+        Map<String, Object> ev = new LinkedHashMap<>();
+        ev.put("queue_id", input.id());
+        ev.put("text", input.text());
+        ev.put("queued", false);
+        ev.put("dequeued", true);
+        if (input.internal()) {
+            ev.put("internal", true);
+        }
+        bus.emit(s.id, "user_message", ev);
+        emitQueueChanged(s);
     }
 
     public Map<String, Object> updateQueued(String id, String queueId, String text) {

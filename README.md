@@ -156,7 +156,7 @@ open http://127.0.0.1:8104
 | POST | `/sessions/{id}/plan/approve` | PLAN 模式计划确认，切 ASK 并开始执行（非 PLAN 或忙碌时 400/409） |
 | GET | `/sessions/{id}/screenshots/{name}` | 回传浏览器工具截图 png（校验名、`no-store`、`nosniff`） |
 
-权威队列变化通过 `queue_changed` SSE 事件推送，载荷包含 `queued` 与 `queued_messages`；入队/出队通过 `user_message` 中的 `queued` / `dequeued` 区分。
+权威队列变化通过 `queue_changed` SSE 事件推送，载荷包含 `queued` 与 `queued_messages`；入队/出队通过 `user_message` 中的 `queued` / `dequeued` 区分。子代理/团队回执以 `internal:true` 标记：父会话空闲时自动开一轮送达，运行中排到轮次边界，前端不将其渲染为用户消息。
 
 ---
 
