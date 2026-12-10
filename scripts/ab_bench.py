@@ -310,7 +310,11 @@ def citation_check(final_text, root):
 
 def git_status(repo):
     cp = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True)
-    return cp.stdout if cp.returncode == 0 else None
+    if cp.returncode != 0:
+        return None
+    # 宿主自身会往工作区写 .codeagent/（会话蒸馏等），不算任务对仓库的污染
+    lines = [ln for ln in cp.stdout.splitlines() if not ln[3:].startswith(".codeagent/")]
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
 def run_locate(base, model, task, repo, timeout):
