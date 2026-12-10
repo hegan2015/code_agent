@@ -383,6 +383,7 @@ def run_one(base, model, task, repo, timeout, repeat):
         else:
             fails, events, result, secs, ws, stats = run_edit(base, model, task, timeout)
         tools = tool_names(events)
+        confirm = result.get("confirm") or {}
         rows.append({
             "task": task["id"],
             "kind": kind,
@@ -392,6 +393,10 @@ def run_one(base, model, task, repo, timeout, repeat):
             "fails": fails,
             "fail_kind": fail_kind(fails),
             "tools": len(tools),
+            "asks": sum(1 for e in events if e.get("event") == "question_ask"),
+            "specs": sum(1 for e in events if e.get("event") == "spec_card"),
+            "plan_cards": confirm.get("plan_cards", 0) or 0,
+            "wait_ms": confirm.get("wait_ms", 0) or 0,
             "write_tools": sum(1 for t in tools if t in ("WriteFile", "EditFile")),
             "bash_tools": sum(1 for t in tools if t == "Bash"),
             "cites": stats.get("cites", 0),
@@ -450,6 +455,8 @@ def summarize(rows, models):
                 f"{sum(r['cites'] - r['cite_bad'] for r in rs)}/{sum(r['cites'] for r in rs)}"),
                ("平均工具数", lambda rs: f"{sum(r['tools'] for r in rs) / len(rs):.1f}"),
                ("平均 Bash 数", lambda rs: f"{sum(r['bash_tools'] for r in rs) / len(rs):.1f}"),
+               ("确认打扰(卡/任务)", lambda rs: f"{sum(r['asks'] + r['specs'] + r['plan_cards'] for r in rs) / len(rs):.2f}"),
+               ("确认阻塞(s/任务)", lambda rs: f"{sum(r['wait_ms'] for r in rs) / len(rs) / 1000:.1f}"),
                ("平均轮次", lambda rs: f"{sum((r['rounds'] or 0) for r in rs) / len(rs):.1f}"),
                ("平均输入 token", lambda rs: f"{sum(r['prompt_tokens'] for r in rs) / len(rs):,.0f}"),
                ("平均输出 token", lambda rs: f"{sum(r['completion_tokens'] for r in rs) / len(rs):,.0f}"),

@@ -75,6 +75,7 @@ const S = {
   todos: [],
   tasks: [],
   planCard: null,
+  lastPlanHash: '',
   hasTools: false,
   turnTools: new Set(),
   approvals: {},
@@ -407,6 +408,7 @@ function resetStepTracking() {
   S.todos = [];
   S.chg.unchecked = new Set();
   S.planCard = null;
+  S.lastPlanHash = '';
   $('turnSummary').classList.add('hidden');
   $('turnSummaryPopover').classList.add('hidden');
   $('turnSummaryToggle').setAttribute('aria-expanded', 'false');
@@ -965,6 +967,21 @@ function applyTasks(tasks) {
 }
 
 /* ── 计划确认卡 ───────────────────────────────────── */
+const READONLY_INTENTS = new Set(['QUESTION', 'ANALYZE', 'LOCATE', 'REPORT']);
+/* 只在「真的是计划」时弹卡：只读意图、缺三件套、与上次计划同文都不打扰用户。 */
+function shouldRenderPlanCard(p) {
+  const text = String(p.final_text || '').trim();
+  if (!text) return false;
+  if (READONLY_INTENTS.has(String(p.intent || ''))) return false;
+  if (!(text.includes('验收标准') && text.includes('影响文件')
+        && (text.includes('风险') || text.includes('回滚')))) return false;
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) | 0;
+  const key = String(hash);
+  if (key === S.lastPlanHash) return false;
+  S.lastPlanHash = key;
+  return true;
+}
 function renderPlanCard(text) {
   if (S.planCard) S.planCard.remove();
   const card = el('div', 'card plan-card');
@@ -2643,7 +2660,7 @@ function handle(name, p) {
         input.placeholder = '给 code-agent 发消息…';
       }
       if (p.team_summary) ev.body.appendChild(eventDetails('团队汇总', JSON.stringify(p.team_summary, null, 2)));
-      if (S.pendingMode === 'PLAN' && status !== 'failed' && String(p.final_text || '').trim()) {
+      if (S.pendingMode === 'PLAN' && status !== 'failed' && shouldRenderPlanCard(p)) {
         renderPlanCard(p.final_text);
       }
       if (S.think) closeThinking();
@@ -2914,9 +2931,11 @@ function updateQuestionCard(rec) {
   });
   rec.submit.disabled = !answers;
   const single = rec.payload.questions.length === 1 && !rec.payload.questions[0].multi_select;
+  const waitSec = Math.max(1, Math.round((rec.payload.timeout_ms || 90000) / 1000));
   rec.note.textContent = missing.length
     ? '请作答第 ' + missing.join('、') + ' 题'
-    : (single ? '选中即提交，也可以填「其他」' : '答案会直接回传给 Agent 继续执行');
+    : (single ? '选中即提交，也可以填「其他」' : '答案会直接回传给 Agent 继续执行')
+      + ' · ' + waitSec + 's 未答按首选项继续';
 }
 
 async function submitQuestion(rec) {
@@ -2959,7 +2978,7 @@ function applyQuestionResult(p) {
   const rec = S.questions[p.request_id];
   const answers = Array.isArray(p.answers) ? p.answers : [];
   const status = p.status || 'answered';
-  const labels = { answered: '已作答', timeout: '超时未答', interrupted: '已中断', error: '提问失败' };
+  const labels = { answered: '已作答', timeout: '超时·按首选项继续', interrupted: '已中断', error: '提问失败' };
   const label = labels[status] || status;
   if (!rec) {
     if (answers.length) {

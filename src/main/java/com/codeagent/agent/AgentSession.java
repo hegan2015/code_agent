@@ -78,6 +78,11 @@ public class AgentSession {
     public volatile boolean reportOnlyTurn = false;
     public volatile int turnToolBudget = -1;
     public volatile String blockedReason = null;
+    /** 提问卡限流与打扰度统计：每轮/每会话张数、累计阻塞时长。 */
+    public final AtomicInteger turnAskCards = new AtomicInteger(0);
+    public final AtomicInteger sessionAskCards = new AtomicInteger(0);
+    public final java.util.concurrent.atomic.AtomicLong askWaitMs =
+            new java.util.concurrent.atomic.AtomicLong(0);
     /** 用户原话中的硬约束，跨轮重注入系统提示。 */
     public final List<String> pinnedConstraints = Collections.synchronizedList(new ArrayList<>());
     /** 会话焦点：最近读写的文件，供「它/这个文件」指代消解；最多 5 条，最近的在末尾。 */

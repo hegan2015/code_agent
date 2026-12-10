@@ -58,8 +58,9 @@ public class AskUserQuestionTool implements Tool {
                 "向用户展示可点选的选择卡并等待作答。仅用于你无法自行决定的方向性取舍："
                         + "不同做法返工成本高、涉及用户偏好/对外行为/不可逆取舍。"
                         + "禁止用它做流程确认（「要我继续吗」「可以开始吗」），也禁止问代码/配置里能查到的事实。"
-                        + "每个选项必须给出 label 与 description；问题一次问完（1-4 个），不要逐条追问。"
-                        + "用户作答后你会收到逐题结果；超时未答时按最稳妥且可逆的默认方案继续并在正文说明。",
+                        + "每个选项必须给出 label 与 description，首选项即推荐项；问题一次问完（1-4 个）。"
+                        + "限流：每轮最多 1 张、每会话最多 2 张，超限会直接返回「按默认方案继续」。"
+                        + "用户作答后你会收到逐题结果；超时（默认 90 秒）按各题首选项继续并在正文说明。",
                 Schemas.props("questions", questions), List.of("questions"));
     }
 
@@ -99,18 +100,52 @@ public class AskUserQuestionTool implements Tool {
                 return ToolResult.fail(error);
             }
         }
-        QuestionHost.Outcome outcome = host.ask(ctx.session, questions);
+        if (ctx.session != null) {
+            int perTurn = envInt("CA_ASK_CARDS_PER_TURN", 1);
+            int perSession = envInt("CA_ASK_CARDS_PER_SESSION", 2);
+            if (perTurn > 0 && ctx.session.turnAskCards.get() >= perTurn) {
+                return ToolResult.ok("[提问卡限流] 本轮已用过提问卡，不再打扰用户。"
+                        + "直接按默认方案继续，用 RecordAssumption 记录你采用的假设并在正文一句话说明。");
+            }
+            if (perSession > 0 && ctx.session.sessionAskCards.get() >= perSession) {
+                return ToolResult.ok("[提问卡限流] 本会话提问卡已用完（" + perSession + " 张），不再打扰用户。"
+                        + "直接按默认方案继续，用 RecordAssumption 记录你采用的假设并在正文一句话说明。");
+            }
+            ctx.session.turnAskCards.incrementAndGet();
+            ctx.session.sessionAskCards.incrementAndGet();
+        }
+        long t0 = System.currentTimeMillis();
+        QuestionHost.Outcome outcome;
+        try {
+            outcome = host.ask(ctx.session, questions);
+        } finally {
+            if (ctx.session != null) {
+                ctx.session.askWaitMs.addAndGet(System.currentTimeMillis() - t0);
+            }
+        }
         return switch (outcome.status()) {
             case "answered" -> ToolResult.ok(renderAnswers(questions, outcome.answers()));
             case "timeout" -> ToolResult.ok(renderAnswers(questions, outcome.answers())
-                    + "\n[用户 " + humanTimeout(outcome.note()) + " 未作答] 不要再次提问。"
-                    + "按最稳妥且可逆的默认方案继续，并在正文用一句话说明你采用的默认与该选择的风险。");
+                    + "\n[提问超时] " + (outcome.note() == null ? "用户未在时限内作答" : outcome.note())
+                    + "。不要再提问：按首选项推进，并在正文用一句话说明这是超时默认。");
             case "interrupted" -> ToolResult.fail("用户中断了本轮，提问未作答。不要继续施工，等待新的用户输入。");
             case "headless" -> ToolResult.fail("当前无交互宿主（Headless），无法向用户提问。"
                     + "请用 RecordAssumption 记录你的默认假设并继续；确实无法继续时输出阻塞卡。");
             default -> ToolResult.fail("提问通道失败：" + (outcome.note() == null ? "未知原因" : outcome.note())
                     + "。信息足够就按默认方案继续，不要原地重试。");
         };
+    }
+
+    private static int envInt(String key, int fallback) {
+        String v = System.getenv(key);
+        if (v == null || v.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(v.trim());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 
     private String normalizeQuestion(int index, Map<?, ?> m, List<Map<String, Object>> out) {
@@ -180,17 +215,6 @@ public class AskUserQuestionTool implements Tool {
                     .append(" → ").append(parts.isEmpty() ? "（未选择）" : String.join("、", parts)).append('\n');
         }
         return sb.toString().stripTrailing();
-    }
-
-    private static String humanTimeout(String note) {
-        if (note == null) {
-            return "长时限";
-        }
-        int idx = note.indexOf('（');
-        if (idx > 0) {
-            return note.substring(0, idx);
-        }
-        return note;
     }
 
     private static String clamp(String s, int max) {

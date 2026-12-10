@@ -2789,7 +2789,7 @@ struct AskCardView: View {
         if submitting { return "提交中…" }
         if state.isAskSubmitted(qid) { return "已提交" }
         if !status.isEmpty {
-            return ["answered": "已作答", "timeout": "超时未答", "interrupted": "已中断",
+            return ["answered": "已作答", "timeout": "超时·按首选项继续", "interrupted": "已中断",
                     "error": "提问失败"][status] ?? status
         }
         return pending ? "\(questions.count) 个问题" : "已结束"

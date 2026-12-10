@@ -17,8 +17,8 @@ public class AppProps {
     private double compactSummaryRatio = 0.85;
     private double compactRejectRatio = 0.95;
     private long approvalTimeoutMs = 300_000;
-    /** AskUserQuestion 等待作答时限：问答不是审批，30 分钟未答按超时返回给模型自行决策。 */
-    private long questionTimeoutMs = 1_800_000;
+    /** AskUserQuestion 等待作答时限：超时后按各题首选项作答，把「默认选择」如实带回模型。 */
+    private long questionTimeoutMs = 90_000;
     private long bashTimeoutMs = 120_000;
     private long backgroundMaxAliveMs = 7_200_000;
     private long activeSoftMs = 1_800_000;

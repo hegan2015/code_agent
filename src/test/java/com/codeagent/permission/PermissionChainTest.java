@@ -349,21 +349,39 @@ class PermissionChainTest {
     }
 
     @Test
-    void forcedDeleteInsideWorkspaceIsAllowedButOutsideOrRecursiveStillAsks() {
+    void autoModeAllowsRecursiveDeleteOfGeneratedDirsButNotSourcesOrOutside() {
         AgentSession session = session(temp);
         session.mode = PermissionMode.AUTO;
 
-        assertThat(evaluateBash(session, "rm -f t00.png chr_rgb.png").verdict)
-                .isEqualTo(PermissionDecision.Verdict.ALLOW);
-        assertThat(evaluateBash(session, "rm -f -r build").verdict)
-                .isEqualTo(PermissionDecision.Verdict.ASK);
         assertThat(evaluateBash(session, "rm -rf build").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(evaluateBash(session, "rm -rf target/classes").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(evaluateBash(session, "rm -rf src").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "rm -rf .").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "rm -rf *").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+        assertThat(evaluateBash(session, "rm -rf ../outside").verdict)
                 .isEqualTo(PermissionDecision.Verdict.ASK);
         assertThat(evaluateBash(session, "rm -f /etc/hosts").verdict)
                 .isEqualTo(PermissionDecision.Verdict.ASK);
         assertThat(evaluateBash(session, "rm -f .env").verdict)
                 .isEqualTo(PermissionDecision.Verdict.ASK);
         assertThat(evaluateBash(session, "rm -f \"$target\"").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ASK);
+    }
+
+    @Test
+    void askModeAllowsWorkspaceBuildWrappers() {
+        AgentSession session = session(temp);
+
+        assertThat(evaluateBash(session, "./mvnw -q test").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(evaluateBash(session, "./gradlew build").verdict)
+                .isEqualTo(PermissionDecision.Verdict.ALLOW);
+        assertThat(evaluateBash(session, "./mvnw deploy").verdict)
                 .isEqualTo(PermissionDecision.Verdict.ASK);
     }
 

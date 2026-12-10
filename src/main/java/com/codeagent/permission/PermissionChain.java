@@ -52,6 +52,11 @@ public class PermissionChain {
     /** 构建工具里会对外发布或改全局环境的动作，不自动放行。 */
     private static final Set<String> BUILD_EXTERNAL = Set.of(
             "publish", "unpublish", "deploy", "dist-tag", "login", "logout", "adduser");
+    /** AUTO 模式下允许递归删除的生成目录名（出现在路径任一段即可）；源码目录仍需审批。 */
+    private static final Set<String> GENERATED_DIRS = Set.of(
+            "target", "build", "dist", "out", "bin", "coverage", "node_modules", ".next", ".nuxt",
+            ".cache", ".turbo", ".parcel-cache", ".gradle", "__pycache__", ".pytest_cache",
+            ".mypy_cache", ".ruff_cache", "tmp", "temp", "logs");
     /** L0：只写会话元数据/技能/记忆的宿主内部工具，不触达工作区与命令，询问只会打断多步任务。 */
     private static final Set<String> INTERNAL_TOOLS = Set.of(
             "TaskUpdate", "TodoList", "Remember", "RecordAssumption", "VerifyItem",
@@ -218,7 +223,8 @@ public class PermissionChain {
             if (!ruleAllowed && !parsed.dangerous() && !units.isEmpty()) {
                 boolean safe = true;
                 for (String sub : units) {
-                    safe &= !BashTokenizer.opaque(sub) && !BashTokenizer.dangerous(sub) && workspaceSafe(sub, ctx);
+                    safe &= !BashTokenizer.opaque(sub) && !BashTokenizer.dangerous(sub)
+                            && !BashTokenizer.recursiveDelete(sub) && workspaceSafe(sub, ctx);
                 }
                 ruleAllowed = safe;
                 workspaceSafeCommand = safe;
@@ -328,6 +334,10 @@ public class PermissionChain {
             if (BashTokenizer.dangerous(sub)) {
                 return PermissionDecision.ask(40, "高危命令形态：" + sub);
             }
+            if (BashTokenizer.recursiveDelete(sub)
+                    && (parsed.unparseable() || !autoRecursiveDelete(s, sub, ctx))) {
+                return PermissionDecision.ask(40, "递归删除需审批（AUTO 仅放行工作区内的生成目录）：" + sub);
+            }
             if (BashTokenizer.forcedDelete(sub) && !workspaceSafe(sub, ctx)) {
                 return PermissionDecision.ask(40, "强制删除目标越出工作区或不可核验，需审批");
             }
@@ -371,13 +381,14 @@ public class PermissionChain {
         }
         String head = BashTokenizer.head(sub);
         String cmd = head.split(" ", 2)[0];
+        String bare = cmd.startsWith("./") ? cmd.substring(2) : cmd;
         boolean dynamic = sub.indexOf(BashTokenizer.DYN) >= 0;
         if ("git".equals(cmd)) {
             String gitSub = gitSubcommand(tokens);
             if (!SAFE_GIT.contains(gitSub) || touchesGlobal(tokens)) {
                 return false;
             }
-        } else if (SAFE_BUILD.contains(cmd)) {
+        } else if (SAFE_BUILD.contains(bare)) {
             if (touchesGlobal(tokens)) {
                 return false;
             }
@@ -394,6 +405,88 @@ public class PermissionChain {
         }
         /* 动态值进不了路径位：展开后仍带占位符说明取值判不了，交上层询问 */
         return argsInsideWorkspace(tokens, ctx, !dynamic);
+    }
+
+    /**
+     * AUTO 模式的常规清理：rm -r/-rf 的目标全部在工作区内、属于生成目录（target/build/node_modules…）
+     * 且非敏感路径时免审批；源码目录、通配符、越界路径与符号链接逃逸照旧询问。
+     */
+    private boolean autoRecursiveDelete(AgentSession s, String sub, ToolContext ctx) {
+        if (s.mode != PermissionMode.AUTO) {
+            return false;
+        }
+        Path root = ctx.workspaceRoot.toAbsolutePath().normalize();
+        List<String> targets = new ArrayList<>();
+        boolean first = true;
+        for (String raw : BashTokenizer.tokenize(sub)) {
+            String t = stripRedirect(raw);
+            if (t.isEmpty()) {
+                continue;
+            }
+            if (first) {
+                first = false;
+                /* 只放行「命令本身就是 rm」的形态；掩码/嵌套里的 rm 不享受常规清理豁免 */
+                if (!"rm".equals(t)) {
+                    return false;
+                }
+                continue;
+            }
+            if (t.startsWith("-") || "--".equals(t)) {
+                continue;
+            }
+            targets.add(t);
+        }
+        if (targets.isEmpty()) {
+            return false;
+        }
+        for (String t : targets) {
+            if (t.indexOf(BashTokenizer.DYN) >= 0) {
+                return false;
+            }
+            if (".".equals(t) || "..".equals(t) || "/".equals(t) || "~".equals(t)
+                    || t.indexOf('*') >= 0 || t.indexOf('?') >= 0 || t.startsWith("[")) {
+                return false;
+            }
+            Path p = ctx.resolve(t).toAbsolutePath().normalize();
+            if (!p.startsWith(root) || p.equals(root)) {
+                return false;
+            }
+            boolean generated = false;
+            for (Path seg : root.relativize(p)) {
+                if (GENERATED_DIRS.contains(seg.toString())) {
+                    generated = true;
+                    break;
+                }
+            }
+            if (!generated) {
+                return false;
+            }
+            for (String g : SENSITIVE_GLOBS) {
+                if (matcher(g).matches(p)) {
+                    return false;
+                }
+            }
+            if (!realInside(root, p)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 真实路径校验：最近已存在祖先（含目标本身）解析符号链接后仍须在工作区内。 */
+    private static boolean realInside(Path root, Path target) {
+        try {
+            Path probe = target;
+            while (probe != null && !Files.exists(probe, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                probe = probe.getParent();
+            }
+            if (probe == null || !Files.exists(probe)) {
+                return false;
+            }
+            return probe.toRealPath().startsWith(root.toRealPath());
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** 取 git 子命令：跳过 `-C <path>`、`-c k=v` 这类带值开关，否则 `git -C repo status` 会被认成 `-C`。 */

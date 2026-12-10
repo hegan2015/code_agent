@@ -53,6 +53,8 @@ public class AgentLoop {
     static final int COMMIT_TOOL_BUDGET = 20;
     static final int LOCATE_TOOL_BUDGET = 14;
     static final int QUESTION_TOOL_BUDGET = 12;
+    /** 分析/方案类：允许较多只读取证，但不写文件。 */
+    static final int ANALYZE_TOOL_BUDGET = 30;
     static final int NO_PROGRESS_WARN = 6;
     static final int NO_PROGRESS_BLOCK = 9;
     static final long TURN_ACTIVE_CAP_MS = 1_800_000L;
@@ -66,6 +68,13 @@ public class AgentLoop {
             "[\\w./-]+\\.[A-Za-z0-9]{1,8}\\b");
     private static final java.util.regex.Pattern BROAD_CHANGE = java.util.regex.Pattern.compile(
             "所有|全部|统一|批量|全仓|整个项目|各处|各调用点");
+    /** 用户明确只要分析/方案时的止损措辞：这类原话不弹规格确认卡。 */
+    private static final java.util.regex.Pattern ANALYSIS_SKIP = java.util.regex.Pattern.compile(
+            "(?s).*(先分析|只分析|先给方案|只给方案|出个方案|给个方案|不要动工|先不要|暂时不要"
+                    + "|只讨论|别改|不要改|不改代码|先规划|先评估|评估一下|先调研|可行性).*");
+    /** 规格卡只对含明确写动作的原话触发，避免「优化/调整」这类模糊措辞也弹卡。 */
+    private static final java.util.regex.Pattern WRITE_ACTION = java.util.regex.Pattern.compile(
+            "(?s).*(改|修复|实现|新增|添加|删除|移除|重构|重命名|迁移).*");
 
     private final AppProps props;
     private final ToolRegistry registry;
@@ -202,12 +211,14 @@ public class AgentLoop {
         String turnKind = classifyTurn(userText);
         IntentClassifier.Intent intent = IntentClassifier.classify(userText);
         s.extra.put("turn_intent", intent.name());
-        s.reportOnlyTurn = intent == IntentClassifier.Intent.REPORT;
+        s.reportOnlyTurn = intent == IntentClassifier.Intent.REPORT
+                || intent == IntentClassifier.Intent.ANALYZE;
         s.turnToolBudget = switch (intent) {
             case REPORT -> REPORT_TOOL_BUDGET;
             case COMMIT -> COMMIT_TOOL_BUDGET;
             case LOCATE -> LOCATE_TOOL_BUDGET;
             case QUESTION -> QUESTION_TOOL_BUDGET;
+            case ANALYZE -> ANALYZE_TOOL_BUDGET;
             default -> -1;
         };
         s.blockedReason = null;
@@ -219,6 +230,7 @@ public class AgentLoop {
         int droppedAtStart = countDropped(s);
         boolean dropWarned = false;
         boolean locateHinted = false;
+        boolean analyzeHinted = false;
         Map<String, Integer> repeatCounts = new HashMap<>();
         Set<String> repeatWarned = new HashSet<>();
         Map<String, Integer> failureCounts = new HashMap<>();
@@ -235,6 +247,7 @@ public class AgentLoop {
         try {
             s.toolsWithdrawn = false;
             s.consecutiveFailures = 0;
+            s.turnAskCards.set(0);
             s.extra.remove("auto_excluded");
             s.extra.remove("plan_nudged");
             s.extra.remove("verify_failed_turn");
@@ -380,6 +393,12 @@ public class AgentLoop {
                             && intent == IntentClassifier.Intent.LOCATE) {
                         locateHinted = true;
                         wire.add(ChatMessage.user(SystemPrompts.LOCATE_HINT));
+                        bus.emit(s.id, "intent_hint", Map.of("intent", intent.name(), "round", turnRounds));
+                    }
+                    if (!analyzeHinted && turnRounds == 1 && !s.toolsWithdrawn
+                            && intent == IntentClassifier.Intent.ANALYZE) {
+                        analyzeHinted = true;
+                        wire.add(ChatMessage.user(SystemPrompts.ANALYZE_HINT));
                         bus.emit(s.id, "intent_hint", Map.of("intent", intent.name(), "round", turnRounds));
                     }
                     resp = model.call(wire, schemas, new AgentEventListenerSink(out, messageId));
@@ -553,8 +572,9 @@ public class AgentLoop {
                             || intent == IntentClassifier.Intent.QUESTION;
                     error(out, ErrorCode.E_LOOP_WARN, "本轮已用 " + toolCallsThisTurn + " 次工具，达到"
                             + budgetLabel(intent) + "预算 " + s.turnToolBudget + "，已摘工具收敛");
-                    s.history.add(ChatMessage.user(readOnlyClosing
-                            ? SystemPrompts.REPORT_CONVERGE : SystemPrompts.CONVERGE));
+                    String closing = intent == IntentClassifier.Intent.ANALYZE
+                            ? SystemPrompts.ANALYZE_CONVERGE : SystemPrompts.REPORT_CONVERGE;
+                    s.history.add(ChatMessage.user(readOnlyClosing ? closing : SystemPrompts.CONVERGE));
                     reason = readOnlyClosing ? StopReason.completed : StopReason.unfinished;
                 }
 
@@ -770,6 +790,12 @@ public class AgentLoop {
             rp.put("intent", intent.name());
             rp.put("tool_calls", toolCallsThisTurn);
             rp.put("tool_budget", s.turnToolBudget);
+            Map<String, Object> confirm = new LinkedHashMap<>();
+            confirm.put("question_cards", s.sessionAskCards.get());
+            confirm.put("spec_cards", intExtra(s, "spec_cards_asked"));
+            confirm.put("plan_cards", planCardShown(s, intent, finalText) ? 1 : 0);
+            confirm.put("wait_ms", s.askWaitMs.get());
+            rp.put("confirm", confirm);
             if (reason == StopReason.blocked) {
                 rp.put("blocked", true);
                 rp.put("blocked_reason", s.blockedReason == null ? "需要用户决定" : s.blockedReason);
@@ -866,8 +892,26 @@ public class AgentLoop {
             case COMMIT -> "提交/推送";
             case LOCATE -> "定位";
             case QUESTION -> "问答";
+            case ANALYZE -> "分析/方案";
             default -> "本轮";
         };
+    }
+
+    /** 与前端计划卡渲染条件保持一致：PLAN 模式、非只读意图、正文含三件套。 */
+    private static boolean planCardShown(AgentSession s, IntentClassifier.Intent intent, String text) {
+        if (s.mode != com.codeagent.permission.PermissionMode.PLAN || text == null || text.isBlank()) {
+            return false;
+        }
+        boolean readOnly = switch (intent) {
+            case QUESTION, ANALYZE, LOCATE, REPORT -> true;
+            default -> false;
+        };
+        return !readOnly && text.contains("验收标准") && text.contains("影响文件") && text.contains("风险");
+    }
+
+    private static int intExtra(AgentSession s, String key) {
+        Object v = s.extra.get(key);
+        return v instanceof Number n ? n.intValue() : 0;
     }
 
     /** 只读/写工具成功执行后登记会话焦点文件，供「它/这个文件」指代。 */
@@ -895,9 +939,12 @@ public class AgentLoop {
                 || text.contains("已被拒绝") || text.contains("权限链"));
     }
 
-    /** 保守触发：编辑意图、未给验收命令，且从原话能看出改动面 ≥3 文件（路径或「所有/统一」类措辞）。 */
+    /** 保守触发：编辑意图、原话含明确写动作、未给验收命令，且从原话能看出改动面 ≥3 文件。 */
     static boolean needsSpecConfirmation(String text, IntentClassifier.Intent intent) {
         if (intent != IntentClassifier.Intent.EDIT || text == null || text.isBlank()) {
+            return false;
+        }
+        if (ANALYSIS_SKIP.matcher(text).find() || !WRITE_ACTION.matcher(text).find()) {
             return false;
         }
         if (ACCEPTANCE_CMD.matcher(text).find()) {
@@ -944,7 +991,11 @@ public class AgentLoop {
                 List.of(new String[]{"./mvnw test（全量测试）", "跑全量单测，最稳但慢"},
                         new String[]{"./mvnw -q compile（仅编译）", "只验证能编过，最快"},
                         new String[]{"先不验收，改完再说", "未验证的项不能标记完成，风险最高"}));
+        long askStarted = System.currentTimeMillis();
         com.codeagent.question.QuestionHost.Outcome o = host.ask(s, List.of(scope, verify));
+        s.askWaitMs.addAndGet(System.currentTimeMillis() - askStarted);
+        s.extra.merge("spec_cards_asked", 1,
+                (a, b) -> ((Number) a).intValue() + ((Number) b).intValue());
         if ("interrupted".equals(o.status())) {
             return "interrupted";
         }

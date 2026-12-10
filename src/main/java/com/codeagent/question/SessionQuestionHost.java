@@ -15,7 +15,7 @@ import java.util.concurrent.TimeoutException;
 
 /**
  * 提问宿主：发出 question_ask 后阻塞工具线程，客户端作答经 resolveQuestion 唤醒。
- * 与审批的区别：超时不等于拒绝，而是把「未作答」如实带回模型，由模型按默认方案继续。
+ * 超时按各题首选项（推荐项）作答，status 仍记 timeout，模型据此知道「这是默认而非用户确认」。
  */
 @Component
 public class SessionQuestionHost implements QuestionHost {
@@ -84,7 +84,8 @@ public class SessionQuestionHost implements QuestionHost {
         } catch (TimeoutException e) {
             req.status = "timeout";
             req.by = "timeout";
-            req.note = "等待作答超时（" + timeoutMs + "ms）";
+            req.answers = firstOptions(questions);
+            req.note = "等待作答超时（" + Math.max(1, timeoutMs / 1000) + "s），已按首选项继续";
         } catch (Exception e) {
             req.status = "error";
             req.by = "system";
@@ -95,6 +96,25 @@ public class SessionQuestionHost implements QuestionHost {
         }
         return new Outcome(req.status, req.by,
                 req.answers == null ? List.of() : req.answers, req.note);
+    }
+
+    /** 超时默认：每题取首选项（协议约定首选项=推荐项），形状与客户端作答一致。 */
+    private static List<Map<String, Object>> firstOptions(List<Map<String, Object>> questions) {
+        List<Map<String, Object>> answers = new java.util.ArrayList<>();
+        for (Map<String, Object> q : questions) {
+            List<String> selected = List.of();
+            if (q.get("options") instanceof List<?> options && !options.isEmpty()
+                    && options.get(0) instanceof Map<?, ?> first
+                    && first.get("label") instanceof String label) {
+                selected = List.of(label);
+            }
+            Map<String, Object> a = new java.util.LinkedHashMap<>();
+            a.put("selected", selected);
+            a.put("other", "");
+            a.put("auto_default", true);
+            answers.add(a);
+        }
+        return answers;
     }
 
     private void emitResult(AgentSession session, AgentSession owner, AgentSession.QuestionRequest req) {

@@ -33,7 +33,6 @@ public final class BashTokenizer {
     };
 
     private static final Pattern[] DANGEROUS = {
-            Pattern.compile("\\brm\\b[^;|&]*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b"),
             Pattern.compile("\\bchmod\\s+777\\b"), Pattern.compile("\\bchown\\b"),
             Pattern.compile("\\bsudo\\b"), Pattern.compile("\\bdoas\\b"),
             Pattern.compile("(curl|wget)[^|]*\\|\\s*(sh|bash)\\b"),
@@ -48,8 +47,12 @@ public final class BashTokenizer {
     private static final Pattern FORCE_DELETE =
             Pattern.compile("\\brm\\b[^;|&]*(-[a-zA-Z]*f[a-zA-Z]*|--force)\\b");
 
+    /** 递归删除：是否放行交给上层按目标路径判定（AUTO 范围仅限工作区内生成目录）。 */
+    private static final Pattern RECURSIVE_DELETE =
+            Pattern.compile("\\brm\\b[^;|&]*(-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\\b");
+
     private static final String[] DANGEROUS_NAMES = {
-            "rm 递归删除", "chmod 777", "chown", "sudo 提权", "doas 提权",
+            "chmod 777", "chown", "sudo 提权", "doas 提权",
             "下载内容直接管道执行", "git push --force", "git reset --hard", "git clean -f",
             "写裸设备", "mkfs 格式化", "dd 写设备/文件", "docker system prune", "kubectl delete"
     };
@@ -288,6 +291,11 @@ public final class BashTokenizer {
     /** 非递归强制删除：与 {@link #dangerous} 分开，交给路径层判断目标是否都在工作区内。 */
     public static boolean forcedDelete(String subCommand) {
         return FORCE_DELETE.matcher(subCommand).find();
+    }
+
+    /** 递归删除（rm -r / rm -rf / --recursive）：由权限层按模式与目标路径决定是否免问。 */
+    public static boolean recursiveDelete(String subCommand) {
+        return RECURSIVE_DELETE.matcher(subCommand).find();
     }
 
     /** 不可解析形态识别（单条原子命令）：展开后每段都要再过一遍，`$()` 不能成为绕过 eval 的通道。 */
