@@ -743,6 +743,20 @@ public class SessionStore {
                 }
             }
         }
+        // 任务级断点：最后一个用户消息之后没有 result，说明崩溃/强退在轮中，台账与需求仍可接续
+        boolean openTurn = false;
+        for (Map<String, Object> r : records) {
+            String event = String.valueOf(r.get("event"));
+            if ("message".equals(event) && "user".equals(String.valueOf(r.get("role")))) {
+                openTurn = true;
+            } else if ("result".equals(event)) {
+                openTurn = false;
+            }
+        }
+        if (openTurn) {
+            warnings.add("检测到上一轮未收尾（崩溃或进程退出）：工具配对已修复，台账/需求原文/验收证据均保留，"
+                    + "直接发消息即可从断点继续，无需重建会话");
+        }
         int fixed = repairPairing(history);
         if (fixed > 0) {
             warnings.add("修复 " + fixed + " 个孤立工具调用，补「结果未知」合成结果（不声称成功也不声称失败）");

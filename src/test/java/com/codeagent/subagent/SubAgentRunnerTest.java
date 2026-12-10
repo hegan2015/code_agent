@@ -148,7 +148,7 @@ class SubAgentRunnerTest {
         final ModelCatalog models = mock(ModelCatalog.class);
         final AgentTypeLoader types = mock(AgentTypeLoader.class);
         final WorktreeManager worktrees = mock(WorktreeManager.class);
-        final List<Event> events = new ArrayList<>();
+        final List<Event> events = new java.util.concurrent.CopyOnWriteArrayList<>();
         final SessionStore store;
         final SessionManager sessions;
         final SubAgentRunner runner;

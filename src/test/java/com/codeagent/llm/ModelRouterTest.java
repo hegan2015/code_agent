@@ -42,7 +42,7 @@ class ModelRouterTest {
         cost = new CostAccountant(new PricingTable(props));
         catalog = mock(ModelCatalog.class);
         when(catalog.strongDefault()).thenReturn("strong");
-        router = new ModelRouter(catalog, cost, props);
+        router = new ModelRouter(catalog, cost, props, new ModelHealth(), new ModelProfile(props));
     }
 
     private static ModelRouter.Candidate cand(String name, double est, Integer measured) {
@@ -197,6 +197,54 @@ class ModelRouterTest {
         /* 压缩调用不反映主循环成本，不参与均次 */
         cost.record(s, "cheap", new Usage(90000, 500, 0, 90000, true), "compact");
         assertThat(cost.measuredCostPerCall(s, "cheap")).isCloseTo(perCall, org.assertj.core.data.Offset.offset(1e-9));
+    }
+
+    @Test
+    void lightRequestTakesCheapestUsableCandidate() {
+        AgentSession s = new AgentSession("s8", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("strong", 128000, true, 10, 30)));
+
+        ModelRouter.Decision d = router.routeLight(s, 1000, Set.of());
+
+        assertThat(d.model()).isEqualTo("cheap");
+        assertThat(d.reason()).contains("问答/汇报请求").contains("成本优先");
+    }
+
+    @Test
+    void profilePassRateOutranksConfiguredStrongModel() throws Exception {
+        AgentSession s = new AgentSession("s9", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("mid", 128000, true, 5, 10),
+                model("strong", 128000, true, 10, 30)));
+        when(catalog.strongModel()).thenReturn("strong");
+        Files.writeString(temp.resolve("model-profile.json"), """
+                {"locate":{"mid":{"pass":9,"n":10},"strong":{"pass":3,"n":10}}}
+                """);
+
+        ModelRouter.Decision d = router.routeReadOnly(s, 1000, Set.of());
+
+        assertThat(d.model()).isEqualTo("mid");
+        assertThat(d.reason()).contains("实测通过率最优").contains("90");
+    }
+
+    @Test
+    void unhealthyModelIsSkippedUntilCooldownRecovers() {
+        AgentSession s = new AgentSession("s10", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("strong", 128000, true, 10, 30)));
+        when(catalog.strongModel()).thenReturn("strong");
+        for (int i = 0; i < 6; i++) {
+            router.health().record("cheap", false);
+        }
+
+        assertThat(router.routeLight(s, 1000, Set.of()).model()).isEqualTo("strong");
+
+        router.health().record("cheap", true);
+        assertThat(router.routeLight(s, 1000, Set.of()).model()).isEqualTo("cheap");
     }
 
     private static Map<String, Object> model(String name, int window, boolean key, Integer input, Integer output) {

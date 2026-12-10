@@ -32,10 +32,13 @@ public class SemanticSearchTool implements Tool {
 
     private final VectorIndex index;
     private final SymbolIndex symbols;
+    private final com.codeagent.distill.DistillStore distill;
 
-    public SemanticSearchTool(VectorIndex index, SymbolIndex symbols) {
+    public SemanticSearchTool(VectorIndex index, SymbolIndex symbols,
+                              com.codeagent.distill.DistillStore distill) {
         this.index = index;
         this.symbols = symbols;
+        this.distill = distill;
     }
 
     private record Merged(String path, int line, String snippet, double vector, double lexical, double symbol) {
@@ -170,6 +173,11 @@ public class SemanticSearchTool implements Tool {
                 .append(" · 合并 ").append(ranked.size()).append("（RRF 融合）");
         for (String n : notes) {
             head.append('\n').append("[说明] ").append(n);
+        }
+        /* 会话蒸馏的历史修复经验并进检索结果：同类报错再次出现时先看到上次的解法 */
+        String experience = distill.hints(ws, query);
+        if (!experience.isBlank()) {
+            head.append("\n[历史经验] ").append(experience);
         }
         if (ranked.isEmpty()) {
             return ToolResult.ok(head + "\n[无结果] query=" + query + "。可换关键词、放宽措辞，或用 Grep 做精确正则检索。");

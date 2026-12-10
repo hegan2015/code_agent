@@ -169,7 +169,7 @@ public final class TaskLedger {
                 }
                 String kind = text(op.get("op"));
                 switch (kind) {
-                    case "add" -> add(tasks, op, round, now, notes);
+                    case "add" -> add(ctx, tasks, op, round, now, notes);
                     case "update" -> update(ctx, tasks, op, round, now, notes);
                     case "drop" -> drop(tasks, op, round, now, notes);
                     case "reopen" -> reopen(tasks, op, round, now, notes);
@@ -188,8 +188,8 @@ public final class TaskLedger {
         }
     }
 
-    private static void add(List<Map<String, Object>> tasks, Map<String, Object> op, int round, String now,
-                            List<String> notes) {
+    private static void add(ToolContext ctx, List<Map<String, Object>> tasks, Map<String, Object> op, int round,
+                            String now, List<String> notes) {
         String content = text(op.get("content"));
         if (content.isBlank()) {
             throw new LedgerException("add 需要非空 content。");
@@ -215,6 +215,10 @@ public final class TaskLedger {
         if (!acceptance.isBlank()) {
             requireLength(acceptance, "acceptance");
             task.put("acceptance", acceptance);
+        } else if (ctx.session.extra.get("default_acceptance") instanceof String def && !def.isBlank()) {
+            // 规格卡已确认验收命令：新任务默认继承，避免验收只停在首条占位任务上
+            task.put("acceptance", def);
+            notes.add("新任务继承本轮验收命令：" + def);
         }
         List<String> after = stringList(op.get("after"));
         if (!after.isEmpty()) {

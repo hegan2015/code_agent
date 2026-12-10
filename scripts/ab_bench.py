@@ -179,8 +179,9 @@ def get_json(url, timeout=30):
 
 
 def run_turn(base, sid, text, timeout):
-    """订阅 SSE 后发消息，收集事件直到 result；审批一律 once 放行（评测提示词均无害）。"""
-    stream = urllib.request.urlopen(f"{base}/api/sessions/{sid}/events", timeout=timeout)
+    """订阅 SSE 后发消息，收集事件直到 result；审批一律 once 放行（评测提示词均无害）。
+    SSE 偶发断流时按 Last-Event-ID 续订（服务端会补缓冲/轨迹帧），最多 4 次，
+    避免把传输抖动记成模型失败（历史基线 5/56 未收到 result 即此类）。"""
     ack = {}
 
     def send():
@@ -191,47 +192,71 @@ def run_turn(base, sid, text, timeout):
 
     sender = threading.Thread(target=send, daemon=True)
     sender.start()
-    events, result, event = [], None, None
+    events, result = [], None
     started = time.time()
+    last_id = None
+    seen_ids = set()
     try:
-        for raw in stream:
-            line = raw.decode("utf-8", "replace").rstrip("\n")
-            if line.startswith("event:"):
-                event = line[6:].strip()
-            elif line.startswith("data:"):
-                raw_data = line[5:].strip()
-                try:
-                    data = json.loads(raw_data)
-                except json.JSONDecodeError:
-                    data = {"raw": raw_data}
-                events.append({"event": event, "data": data})
-                if event == "permission_ask" and isinstance(data, dict):
-                    rid = data.get("request_id")
-                    if rid:
-                        try:
-                            post_json(f"{base}/api/sessions/{sid}/approvals/{rid}",
-                                      {"decision": "allow", "scope": "once"})
-                        except Exception:  # noqa: BLE001 - 放行失败就等审批超时，不中断评测
-                            pass
-                if event == "question_ask" and isinstance(data, dict):
-                    # 规格确认卡/澄清问题：按每题第一个选项作答，模拟最保守的用户选择
-                    rid = data.get("request_id")
-                    if rid:
-                        answers = []
-                        for q in data.get("questions") or []:
-                            opts = q.get("options") or []
-                            label = opts[0].get("label") if opts and isinstance(opts[0], dict) else None
-                            answers.append({"selected": [label]} if label else {"other": "按默认执行"})
-                        owner = data.get("session_id") or sid
-                        try:
-                            post_json(f"{base}/api/sessions/{owner}/questions/{rid}", {"answers": answers})
-                        except Exception:  # noqa: BLE001 - 作答失败就等提问超时，不中断评测
-                            pass
-                if event == "result":
-                    result = data
-                    break
+        for _ in range(4):
+            headers = {"Last-Event-ID": last_id} if last_id else {}
+            try:
+                req = urllib.request.Request(f"{base}/api/sessions/{sid}/events", headers=headers)
+                stream = urllib.request.urlopen(req, timeout=timeout)
+            except Exception:  # noqa: BLE001 - 连不上就交给上层判失败
+                break
+            event = None
+            try:
+                for raw in stream:
+                    line = raw.decode("utf-8", "replace").rstrip("\n")
+                    if line.startswith("id:"):
+                        last_id = line[3:].strip()
+                        continue
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    raw_data = line[5:].strip()
+                    try:
+                        data = json.loads(raw_data)
+                    except json.JSONDecodeError:
+                        data = {"raw": raw_data}
+                    dedupe = (last_id, event)
+                    if last_id and dedupe in seen_ids:
+                        continue
+                    if last_id:
+                        seen_ids.add(dedupe)
+                    events.append({"event": event, "data": data})
+                    if event == "permission_ask" and isinstance(data, dict):
+                        rid = data.get("request_id")
+                        if rid:
+                            try:
+                                post_json(f"{base}/api/sessions/{sid}/approvals/{rid}",
+                                          {"decision": "allow", "scope": "once"})
+                            except Exception:  # noqa: BLE001 - 放行失败就等审批超时，不中断评测
+                                pass
+                    if event == "question_ask" and isinstance(data, dict):
+                        # 规格确认卡/澄清问题：按每题第一个选项作答，模拟最保守的用户选择
+                        rid = data.get("request_id")
+                        if rid:
+                            answers = []
+                            for q in data.get("questions") or []:
+                                opts = q.get("options") or []
+                                label = opts[0].get("label") if opts and isinstance(opts[0], dict) else None
+                                answers.append({"selected": [label]} if label else {"other": "按默认执行"})
+                            owner = data.get("session_id") or sid
+                            try:
+                                post_json(f"{base}/api/sessions/{owner}/questions/{rid}", {"answers": answers})
+                            except Exception:  # noqa: BLE001 - 作答失败就等提问超时，不中断评测
+                                pass
+                    if event == "result":
+                        result = data
+                        break
+            finally:
+                stream.close()
+            if result is not None:
+                break
     finally:
-        stream.close()
         sender.join(timeout=5)
     return events, result or {}, time.time() - started, ack
 
@@ -464,7 +489,8 @@ def run_one(base, model, task, repo, timeout, repeat):
             "retries": stats.get("retries", 0),
             "status_delta": stats.get("status_delta", ""),
             "models_used": [sw.get("to") for sw in switches if sw.get("to")],
-            "last_reason": (switches[-1].get("reason") or "") if switches else "",
+            "model_used": result.get("model_used") or "",
+            "last_reason": result.get("model_reason") or ((switches[-1].get("reason") or "") if switches else ""),
         })
         tag = "PASS" if not fails else "FAIL"
         print(f"[{tag}] {model} / {task['id']} (r{i + 1}) tools={len(tools)} "
@@ -678,6 +704,32 @@ def validate_models(base, models):
         sys.exit(2)
 
 
+def write_model_profile(base, rows):
+    """把本轮「阶段 × 实际模型」通过率合并进后端 home 的 model-profile.json，
+    供运行时能力路由（ModelProfile）按实测重排候选。"""
+    home = backend_home(base)
+    if not home:
+        return None
+    path = Path(home) / "model-profile.json"
+    data = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) or {}
+        except json.JSONDecodeError:
+            data = {}
+    for r in rows:
+        actual = r.get("model_used") or (r.get("models_used") or [""])[-1] or r.get("model")
+        if not actual or actual == "auto":
+            continue
+        phase = r["kind"]
+        cell = data.setdefault(phase, {}).setdefault(actual, {"pass": 0, "n": 0})
+        cell["pass"] = int(cell.get("pass", 0)) + (1 if r["pass"] else 0)
+        cell["n"] = int(cell.get("n", 0)) + 1
+        cell["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://localhost:8104")
@@ -722,6 +774,10 @@ def main():
     label = "smoke" if args.smoke else args.suite
     md = markdown(rows, models, label)
     (OUT_DIR / "latest.md").write_text(md, encoding="utf-8")
+    if not args.smoke:
+        profile = write_model_profile(base, rows)
+        if profile:
+            print(f"能力画像：{profile}")
     print("\n" + summarize(rows, models))
     print(f"\n明细：{out}\n报告：{OUT_DIR / 'latest.md'}")
     sys.exit(0 if all(r["pass"] for r in rows) else 1)

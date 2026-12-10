@@ -29,11 +29,21 @@ public class ModelRouter {
     private final ModelCatalog catalog;
     private final CostAccountant cost;
     private final AppProps props;
+    private final ModelHealth health;
+    private final ModelProfile profile;
 
-    public ModelRouter(ModelCatalog catalog, CostAccountant cost, AppProps props) {
+    public ModelRouter(ModelCatalog catalog, CostAccountant cost, AppProps props,
+                       ModelHealth health, ModelProfile profile) {
         this.catalog = catalog;
         this.cost = cost;
         this.props = props;
+        this.health = health;
+        this.profile = profile;
+    }
+
+    /** 健康度窗口只读访问（诊断/测试用）。 */
+    public ModelHealth health() {
+        return health;
     }
 
     /** 候选：窗口达标、已配 Key、有单价。成本字段用于排序。 */
@@ -99,11 +109,22 @@ public class ModelRouter {
 
     /** 按当前占用 token 过滤候选并按成本升序（实测优先）；excluded 为本轮流式失败的模型。 */
     public List<Candidate> candidates(AgentSession s, int occupancyTokens, Set<String> excluded) {
+        List<Candidate> all = collect(s, occupancyTokens, excluded, false);
+        List<Candidate> healthy = collect(s, occupancyTokens, excluded, true);
+        // 全部处于失败冷却时不能把候选清空：退回未过滤集合，让调用方正常换模重试
+        return healthy.isEmpty() ? all : healthy;
+    }
+
+    private List<Candidate> collect(AgentSession s, int occupancyTokens, Set<String> excluded,
+                                    boolean onlyHealthy) {
         int minWindow = (int) Math.ceil(occupancyTokens * WINDOW_MARGIN);
         List<Candidate> out = new ArrayList<>();
         for (Map<String, Object> m : catalog.describe()) {
             String name = String.valueOf(m.get("name"));
             if (excluded != null && excluded.contains(name)) {
+                continue;
+            }
+            if (onlyHealthy && !health.healthy(name)) {
                 continue;
             }
             if (!Boolean.TRUE.equals(m.get("key_configured")) || !(m.get("input_price") instanceof Number in)) {
@@ -131,20 +152,37 @@ public class ModelRouter {
     }
 
     /**
-     * 规划/探索的能力优先路由：显式强模型在候选内则用它，否则取窗口够用的最贵候选。
-     * 不参与 cost 降档——这两类调用 token 量小，却是决定后续全部动作质量的地方。
+     * 规划/探索的能力优先路由：能力档里实测通过率更高的优先（画像样本 ≥3），
+     * 其次用显式强模型；不参与 cost 降档——这两类调用的质量决定后续全部动作。
      */
     public Decision routeStrong(AgentSession s, int occupancyTokens, Set<String> excluded) {
-        return routeCapability(s, occupancyTokens, excluded, "规划/探索");
+        return routeCapability(s, occupancyTokens, excluded, "规划/探索", "plan");
     }
 
     /** 只读定位同样能力优先：便宜模型会用 Bash 代替检索、编造引用，省下的钱不够返工。 */
     public Decision routeReadOnly(AgentSession s, int occupancyTokens, Set<String> excluded) {
-        return routeCapability(s, occupancyTokens, excluded, "只读定位");
+        return routeCapability(s, occupancyTokens, excluded, "只读定位", "locate");
+    }
+
+    /** 问答/汇报类纯文本请求：不追求强模型，窗口够用的最便宜候选即可。 */
+    public Decision routeLight(AgentSession s, int occupancyTokens, Set<String> excluded) {
+        List<Candidate> pool = candidates(s, occupancyTokens, excluded);
+        if (pool.isEmpty()) {
+            return new Decision(null, "无可用候选，沿用默认强模型", List.of());
+        }
+        Candidate cheap = pool.get(0);
+        List<String> fallbacks = new ArrayList<>();
+        for (Candidate c : pool) {
+            if (!c.name().equals(cheap.name()) && fallbacks.size() < 3) {
+                fallbacks.add(c.name());
+            }
+        }
+        return new Decision(cheap.name(),
+                "问答/汇报请求 → 成本优先 " + cheap.name() + costBasis(cheap) + windowNote(cheap), fallbacks);
     }
 
     private Decision routeCapability(AgentSession s, int occupancyTokens, Set<String> excluded,
-                                     String phase) {
+                                     String phase, String phaseKey) {
         List<Candidate> pool = candidates(s, occupancyTokens, excluded);
         if (pool.isEmpty()) {
             return new Decision(null, "无可用候选（缺 Key/单价，或窗口容不下当前占用），沿用默认强模型",
@@ -158,8 +196,22 @@ public class ModelRouter {
                 break;
             }
         }
+        double chosenRate = chosen == null ? -1 : profile.rate(phaseKey, chosen.name());
+        Candidate best = null;
+        double bestRate = -1;
+        for (Candidate c : pool) {
+            double r = profile.rate(phaseKey, c.name());
+            if (r > bestRate) {
+                bestRate = r;
+                best = c;
+            }
+        }
         String reason;
-        if (chosen != null) {
+        if (best != null && bestRate >= 0.6 && bestRate > chosenRate + 0.05) {
+            chosen = best;
+            reason = phase + "请求 → 实测通过率最优 " + chosen.name() + "（"
+                    + Math.round(bestRate * 1000d) / 10d + "%）" + costBasis(chosen) + windowNote(chosen);
+        } else if (chosen != null) {
             reason = phase + "请求 → 强模型 " + chosen.name() + costBasis(chosen) + windowNote(chosen);
         } else {
             chosen = pool.get(pool.size() - 1);

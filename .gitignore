@@ -8,6 +8,7 @@ pricing.json
 # 运行产物
 workspace/
 logs/
+reports/
 target/
 *.log
 .build/
@@ -16,6 +17,11 @@ native/CodeAgentApp/CodeAgent.app/
 # 会话轨迹与记忆（用户数据，不入仓库；实际在 ~/.codeagent，工作区内的已由 workspace/ 覆盖）
 sessions/
 .codeagent/memory/
+.codeagent/requirements/
+.codeagent/specs/
+.codeagent/distilled/
+.codeagent/knowledge/
+.codeagent/wiki.md
 
 # 系统与编辑器
 .DS_Store

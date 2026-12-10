@@ -85,6 +85,8 @@ public class BuiltinCommands {
         out.add(Command.control("compact", "立即压缩上下文", "[聚焦指示]", false, false, this::compact));
         out.add(Command.control("model", "查看或切换模型（下一轮生效）", "[模型名]", true, false, this::model));
         out.add(Command.control("mode", "查看或切换权限模式（升权需审批）", "[ASK|AUTO|READ_ONLY|PLAN]", false, false, this::mode));
+        out.add(Command.control("root", "工作区多根：查看 / 添加 / 移除附加根目录（工具与检索同样生效）",
+                "[add|remove <path>]", false, false, this::rootCmd));
         out.add(Command.control("memory", "显示记忆索引全文与路径（只读）", "[user|project]", true, false, this::memoryCmd));
         out.add(Command.control("skills", "列出技能与加载状态", "", true, false, this::skillsCmd));
         out.add(Command.control("mcp", "MCP server 状态与重连", "[reconnect <server>]", true, false, this::mcpCmd));
@@ -301,8 +303,54 @@ public class BuiltinCommands {
                 Map.of("from", before.name(), "to", target.name()));
     }
 
-    private Command.Result memoryCmd(AgentSession s, String args, boolean confirmed) {
-        String scope = args == null || args.isBlank() ? "both" : args.trim();
+    /** 多根工作区：只做查看/增删，路径必须真实存在；工具权限链再按目录裁决。 */
+    private Command.Result rootCmd(AgentSession s, String args, boolean confirmed) {
+        String a = args == null ? "" : args.trim();
+        if (a.isEmpty()) {
+            StringBuilder sb = new StringBuilder("主工作区：").append(s.workspace).append("\n附加根：\n");
+            if (s.additionalDirectories.isEmpty()) {
+                sb.append("- （无）\n");
+            } else {
+                for (Path p : s.additionalDirectories) {
+                    sb.append("- ").append(p).append('\n');
+                }
+            }
+            sb.append("用法：/root add <路径> | /root remove <路径>");
+            List<String> roots = s.additionalDirectories.stream().map(Path::toString).toList();
+            return Command.Result.ok(sb.toString(), Map.of("workspace", s.workspace.toString(), "roots", roots));
+        }
+        String[] parts = a.split("\\s+", 2);
+        String action = parts[0].toLowerCase(java.util.Locale.ROOT);
+        String raw = parts.length > 1 ? parts[1].trim() : "";
+        if (raw.isEmpty()) {
+            return Command.Result.fail("缺少路径。用法：/root add <路径> | /root remove <路径>");
+        }
+        Path p = Path.of(raw);
+        if (!p.isAbsolute()) {
+            p = s.workspace.resolve(p);
+        }
+        p = p.toAbsolutePath().normalize();
+        if ("add".equals(action)) {
+            if (!Files.isDirectory(p)) {
+                return Command.Result.fail("目录不存在：" + p);
+            }
+            if (p.equals(s.workspace.toAbsolutePath().normalize()) || s.additionalDirectories.contains(p)) {
+                return Command.Result.ok("已在根列表：" + p, Map.of());
+            }
+            s.additionalDirectories.add(p);
+            return Command.Result.ok("已添加附加根：" + p + "（Glob/Grep/ReadFile/检索均可访问）", Map.of());
+        }
+        if ("remove".equals(action)) {
+            Path target = p;
+            boolean removed = s.additionalDirectories.removeIf(x -> x.equals(target));
+            return removed
+                    ? Command.Result.ok("已移除附加根：" + p, Map.of())
+                    : Command.Result.fail("不在附加根列表：" + p);
+        }
+        return Command.Result.fail("未知操作：" + action + "。用法：/root add|remove <路径>");
+    }
+
+    private Command.Result memoryCmd(AgentSession s, String args, boolean confirmed) {        String scope = args == null || args.isBlank() ? "both" : args.trim();
         StringBuilder sb = new StringBuilder();
         if (!"project".equals(scope)) {
             sb.append("== 用户级 ").append(memory.userDir()).append(" ==\n")

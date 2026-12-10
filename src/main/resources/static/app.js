@@ -2207,7 +2207,7 @@ function connect() {
     'message', 'budget', 'compacting', 'compressed', 'workspace_lock', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
     'question_ask', 'question_result',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
-    'failure_hint', 'spec_card', 'verify_run', 'verify_nudge',
+    'failure_hint', 'spec_card', 'verify_run', 'verify_nudge', 'pollution', 'citation_warning',
     'todos', 'tasks', 'plan_approved', 'checkpoint_reverted', 'worktree'];
   names.forEach((n) => es.addEventListener(n, (ev) => {
     // 只记"f<轨迹序号>"型 id：跨后端重启稳定；实时帧的环形序号交给 EventSource 自己重连用，
@@ -2635,6 +2635,32 @@ function handle(name, p) {
         ['累计金额', Number(p.cost_total || 0).toFixed(4) + (p.currency ? ' ' + p.currency : '')],
         ['活跃', Math.round((p.active_ms || 0) / 1000) + 's']
       ]));
+      /* 失败归因：本轮用过哪些模型、为什么选它、空答复重试与验收覆盖，都摆在结果卡上 */
+      if (Array.isArray(p.models_used) && p.models_used.length) {
+        ev.body.appendChild(eventMetrics([
+          ['模型', p.models_used.join(' → ')],
+          ['选模理由', p.model_reason || '—'],
+          ['空答复重试', fmtEventNumber(p.empty_retries || 0)]
+        ]));
+      }
+      if (p.verify && Number(p.verify.with_acceptance || 0) > 0) {
+        const unverified = Array.isArray(p.verify.unverified) ? p.verify.unverified.length : 0;
+        ev.body.appendChild(eventMetrics([
+          ['验收通过', fmtEventNumber(p.verify.passed || 0) + ' / ' + fmtEventNumber(p.verify.with_acceptance)],
+          ['未验证项', String(unverified)]
+        ]));
+      }
+      if (p.citations && Number(p.citations.total || 0) > 0
+          && Array.isArray(p.citations.missing) && p.citations.missing.length) {
+        const cc = el('div', 'result-note',
+          '引用未核实（' + p.citations.verified + '/' + p.citations.total + ' 通过）：'
+          + p.citations.missing.slice(0, 5).join('、'));
+        ev.body.appendChild(cc);
+      }
+      if (p.pollution) {
+        const pc = el('div', 'result-note', '只读轮检测到工作区变化：' + p.pollution);
+        ev.body.appendChild(pc);
+      }
       const changed = collectTurnChanges();
       if (changed.files.length) ev.body.appendChild(resultChangesBlock(changed.files));
       if (p.stop_reason === 'blocked') {

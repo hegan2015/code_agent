@@ -92,6 +92,8 @@ public class AgentLoop {
     private final WorkspaceWriteGate writeGate;
     private final org.springframework.beans.factory.ObjectProvider<com.codeagent.question.QuestionHost> questionHost;
     private final com.codeagent.distill.DistillStore distill;
+    private final com.codeagent.llm.ModelHealth health;
+    private final com.codeagent.index.FileIndex fileIndex;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
 
     public AgentLoop(AppProps props, ToolRegistry registry, ToolExecutor executor, ContextManager context,
@@ -100,7 +102,9 @@ public class AgentLoop {
                      com.codeagent.llm.ModelRouter router,
                      SessionEventBus bus, WorkspaceWriteGate writeGate,
                      org.springframework.beans.factory.ObjectProvider<com.codeagent.question.QuestionHost> questionHost,
-                     com.codeagent.distill.DistillStore distill) {
+                     com.codeagent.distill.DistillStore distill,
+                     com.codeagent.llm.ModelHealth health,
+                     com.codeagent.index.FileIndex fileIndex) {
         this.props = props;
         this.registry = registry;
         this.executor = executor;
@@ -117,6 +121,8 @@ public class AgentLoop {
         this.writeGate = writeGate;
         this.questionHost = questionHost;
         this.distill = distill;
+        this.health = health;
+        this.fileIndex = fileIndex;
     }
 
     public record Turn(StopReason reason, String finalText, int rounds) {
@@ -211,6 +217,14 @@ public class AgentLoop {
         String turnKind = classifyTurn(userText);
         IntentClassifier.Intent intent = IntentClassifier.classify(userText);
         s.extra.put("turn_intent", intent.name());
+        // 会话内模型稳定：本轮首次选模后固定，非质量原因（修复/规划）不在轮中抖动
+        s.extra.remove("turn_pinned_model");
+        s.extra.remove("turn_pin_reason");
+        int emptyRetries = 0;
+        java.util.LinkedHashSet<String> modelsUsed = new java.util.LinkedHashSet<>();
+        boolean readOnlyTurn = s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
+                || s.mode == com.codeagent.permission.PermissionMode.PLAN;
+        String pollutionBefore = null;
         s.reportOnlyTurn = intent == IntentClassifier.Intent.REPORT
                 || intent == IntentClassifier.Intent.ANALYZE;
         s.turnToolBudget = switch (intent) {
@@ -222,6 +236,7 @@ public class AgentLoop {
             default -> -1;
         };
         s.blockedReason = null;
+        List<String> constraintsBefore = List.copyOf(s.pinnedConstraints);
         captureConstraints(s, userText);
         int toolCallsThisTurn = 0;
         int lastProgressRev = ledgerRevAtStart;
@@ -255,6 +270,10 @@ public class AgentLoop {
             s.turnFiles = List.of();
             s.enterRunning();
             bus.emit(s.id, "phase", Map.of("state", SessionState.RUNNING.name()));
+            // 只读/规划轮的运行时污染基线：结束后与现场对比，不依赖评测脚本事后发现
+            if (readOnlyTurn) {
+                pollutionBefore = gitStatusSnapshot(s.root());
+            }
 
             ChatMessage user = ChatMessage.user(userText);
             s.history.add(user);
@@ -307,6 +326,7 @@ public class AgentLoop {
                 /* 窗口过滤要拿当前占用做分母，所以先算一次预算再定模型 */
                 int occupancy = context.budget(s, system, schemas, skillMeta, mem).total();
                 ChatModel model = models.get(resolveModel(s, out, occupancy));
+                modelsUsed.add(model.name());
                 ChatModel aux = compactionModel(s, model, occupancy);
 
                 ContextManager.CompressResult cr = context.compressIfNeeded(s, ctx, aux, system, schemas, skillMeta, mem);
@@ -320,6 +340,14 @@ public class AgentLoop {
                     cp.put("summary", cr.summary());
                     cp.put("warnings", cr.warnings());
                     cp.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem)));
+                    /* 压缩保真：需求原文存在轨迹之外的独立文件，压缩后仍能取回才算没丢 */
+                    String req = com.codeagent.tool.builtin.Requirements.since(s.workspace, s.id, s.turnStartRound);
+                    String probe = userText.length() > 40 ? userText.substring(0, 40) : userText;
+                    boolean intact = probe.isBlank() || req.contains(probe);
+                    cp.put("requirements_intact", intact);
+                    if (!intact) {
+                        log.warn("compress lost requirement session={} round={}", s.id, turnRounds);
+                    }
                     bus.emit(s.id, "compressed", cp);
                 }
                 if (cr.rejected()) {
@@ -403,6 +431,7 @@ public class AgentLoop {
                     }
                     resp = model.call(wire, schemas, new AgentEventListenerSink(out, messageId));
                 } catch (ModelException e) {
+                    health.record(model.name(), false);
                     if (e.code().recoverable()) {
                         log.warn("model fail session={} round={} model={} code={} msg={}",
                                 s.id, turnRounds, s.lastModelUsed == null ? s.modelName : s.lastModelUsed,
@@ -429,6 +458,7 @@ public class AgentLoop {
                     continue;
                 }
                 CostAccountant.Recorded rec = cost.record(s, model.name(), resp.usage, "turn");
+                health.record(model.name(), true);
                 context.calibrate(s, resp.usage.promptTokens);
                 if (rec.warning() != null && s.extra.putIfAbsent("pricing_warned", true) == null) {
                     error(out, ErrorCode.E_PRICING_MISSING, rec.warning());
@@ -443,6 +473,14 @@ public class AgentLoop {
                 }
 
                 if (!assistant.hasToolCalls()) {
+                    // 空答复不是正常收尾：模型偶发返回空正文，重试同一轮而不是把空结果交给用户
+                    if (resp.text.isBlank() && turnRounds < maxRounds && emptyRetries < 2) {
+                        emptyRetries++;
+                        log.warn("empty reply session={} round={} attempt={}", s.id, turnRounds, emptyRetries);
+                        s.history.add(ChatMessage.user(SystemPrompts.EMPTY_RETRY));
+                        bus.emit(s.id, "empty_retry", Map.of("round", turnRounds, "attempt", emptyRetries));
+                        continue;
+                    }
                     if (!s.toolsWithdrawn) {
                         // 汇报/提交轮是收尾，不因历史遗留项被拖回施工
                         boolean ledgerGateApplies = !s.reportOnlyTurn && !"commit".equals(turnKind);
@@ -500,6 +538,12 @@ public class AgentLoop {
                     recordTurnFile(r, turnFiles);
                 }
                 s.turnFiles = List.copyOf(turnFiles.values());
+                /* 索引增量：本轮有文件变更就作废文件索引缓存，下一轮 Glob/文件浏览立刻看到新文件 */
+                boolean anyChange = results.stream().anyMatch(r -> r.ok
+                        && (r.change != null || (r.changes != null && !r.changes.isEmpty())));
+                if (anyChange) {
+                    fileIndex.invalidate(s.workspace);
+                }
                 for (int i = 0; i < assistant.toolCalls.size(); i++) {
                     ToolCall call = assistant.toolCalls.get(i);
                     ToolResult r = results.get(i);
@@ -786,6 +830,11 @@ public class AgentLoop {
                         + "⛔ 已暂停施工：" + why + "。处理后回复「继续」即可接着做。";
             }
             rp.put("final_text", finalText);
+            Map<String, Object> citations = citationSummary(s, finalText);
+            rp.put("citations", citations);
+            if (!((List<?>) citations.get("missing")).isEmpty()) {
+                bus.emit(s.id, "citation_warning", Map.of("missing", citations.get("missing")));
+            }
             rp.put("turn_kind", turnKind);
             rp.put("intent", intent.name());
             rp.put("tool_calls", toolCallsThisTurn);
@@ -806,6 +855,48 @@ public class AgentLoop {
             ledgerPayload.put("report", ledgerReport);
             rp.put("ledger", ledgerPayload);
             rp.put("changed_files", new ArrayList<>(turnFiles.values()));
+            rp.put("models_used", new ArrayList<>(modelsUsed));
+            if (s.lastModelUsed != null) {
+                rp.put("model_used", s.lastModelUsed);
+            }
+            Object autoReason = s.extra.get("auto_reason");
+            if (autoReason != null) {
+                rp.put("model_reason", autoReason);
+            }
+            rp.put("empty_retries", emptyRetries);
+            Map<String, Object> verify = verifySummary(s, finalLedger);
+            rp.put("verify", verify);
+            String stage = deriveStage(reason, verify);
+            rp.put("stage", stage);
+            bus.emit(s.id, "stage", Map.of("stage", stage, "round", turnRounds));
+            /* 自动记忆萃取：本轮用户新说的约束在成功轮后落项目记忆，下次会话直接继承 */
+            if (s.depth == 0 && reason.status() == ResultStatus.success) {
+                List<String> fresh = new ArrayList<>(s.pinnedConstraints);
+                fresh.removeAll(constraintsBefore);
+                if (!fresh.isEmpty()) {
+                    try {
+                        String body = "- " + String.join("\n- ", fresh);
+                        String title = "约束-" + Integer.toHexString(body.hashCode());
+                        String path = memory.remember(s, "project", "约束", title, body);
+                        rp.put("memory_written", path);
+                    } catch (Exception e) {
+                        log.debug("auto memory fail session={} msg={}", s.id, e.getMessage());
+                    }
+                }
+            }
+            /* 只读/规划轮的运行时污染检测：宿主当场发现并广播，不再只靠评测脚本事后 diff */
+            if (pollutionBefore != null) {
+                String pollutionAfter = gitStatusSnapshot(s.root());
+                if (!pollutionBefore.equals(pollutionAfter)) {
+                    String delta = statusDelta(pollutionBefore, pollutionAfter);
+                    log.warn("read-only pollution session={} delta={}", s.id, delta);
+                    Map<String, Object> pv = new LinkedHashMap<>();
+                    pv.put("delta", delta);
+                    pv.put("round", turnRounds);
+                    bus.emit(s.id, "pollution", pv);
+                    rp.put("pollution", delta);
+                }
+            }
             try {
                 int learned = distill.observe(s, toolLog);
                 if (learned > 0) {
@@ -833,6 +924,187 @@ public class AgentLoop {
             }
         }
         return new Turn(reason, finalText, turnRounds);
+    }
+
+    /** 轻量阶段机：execute → verify（有未验证验收）→ verified（全部通过）→ done（无验收的成功轮）。 */
+    private static String deriveStage(StopReason reason, Map<String, Object> verify) {
+        int withAcceptance = verify.get("with_acceptance") instanceof Number n ? n.intValue() : 0;
+        int passed = verify.get("passed") instanceof Number n ? n.intValue() : 0;
+        if (withAcceptance > 0 && passed < withAcceptance) {
+            return "verify";
+        }
+        if (reason.status() == ResultStatus.success) {
+            return withAcceptance > 0 ? "verified" : "done";
+        }
+        return "execute";
+    }
+
+    private static final java.util.regex.Pattern CITATION_PATTERN = java.util.regex.Pattern.compile(
+            "([A-Za-z0-9_./\\-]+\\.(?:java|kt|py|js|ts|tsx|jsx|go|rs|c|cc|cpp|h|md|json|ya?ml|xml|sh|properties|html|css))"
+                    + "(?::(\\d{1,6})|#L(\\d{1,6}))?(?![A-Za-z0-9_])");
+
+    /**
+     * 引用真实性校验：最终答复里提到的文件（及其行号）必须真实存在。
+     * 缺失项进结果 citations.missing 并广播 citation_warning，宿主不擅自改写答复。
+     */
+    private Map<String, Object> citationSummary(AgentSession s, String text) {
+        int total = 0;
+        int verified = 0;
+        List<String> missing = new ArrayList<>();
+        Map<java.nio.file.Path, Integer> lineCounts = new HashMap<>();
+        if (text != null && !text.isBlank()) {
+            Set<String> seen = new HashSet<>();
+            java.util.regex.Matcher m = CITATION_PATTERN.matcher(text);
+            while (m.find() && total < 20) {
+                if (m.start() > 0 && text.charAt(m.start() - 1) == ':') {
+                    continue;
+                }
+                String rel = m.group(1).replaceFirst("^\\./", "");
+                int line = m.group(2) != null ? Integer.parseInt(m.group(2))
+                        : m.group(3) != null ? Integer.parseInt(m.group(3)) : 0;
+                String key = line > 0 ? rel + ":" + line : rel;
+                if (!seen.add(key)) {
+                    continue;
+                }
+                total++;
+                if (citationExists(s, rel, line, lineCounts)) {
+                    verified++;
+                } else {
+                    missing.add(key);
+                }
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("total", total);
+        out.put("verified", verified);
+        out.put("missing", missing);
+        return out;
+    }
+
+    private boolean citationExists(AgentSession s, String rel, int line, Map<java.nio.file.Path, Integer> lineCounts) {
+        java.nio.file.Path direct = s.root().resolve(rel).normalize();
+        if (direct.startsWith(s.root()) && citationLineOk(direct, line, lineCounts)) {
+            return true;
+        }
+        for (java.nio.file.Path r : s.additionalDirectories) {
+            java.nio.file.Path p = r.resolve(rel).normalize();
+            if (p.startsWith(r) && citationLineOk(p, line, lineCounts)) {
+                return true;
+            }
+        }
+        if (!rel.contains("/")) {
+            /* 裸文件名：走文件索引按名核对，命中即视为存在（行号只对直路径校验） */
+            for (Map<String, Object> hit : fileIndex.search(s.root(), rel, 3)) {
+                String hp = String.valueOf(hit.get("path"));
+                if (Boolean.FALSE.equals(hit.get("dir")) && hp.endsWith("/" + rel)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean citationLineOk(java.nio.file.Path p, int line, Map<java.nio.file.Path, Integer> counts) {
+        if (!java.nio.file.Files.isRegularFile(p)) {
+            return false;
+        }
+        if (line <= 0) {
+            return true;
+        }
+        int n = counts.computeIfAbsent(p, k -> {
+            try {
+                if (java.nio.file.Files.size(k) > 2_000_000) {
+                    return Integer.MAX_VALUE;
+                }
+                try (var lines = java.nio.file.Files.lines(k)) {
+                    return (int) Math.min(Integer.MAX_VALUE, lines.count());
+                }
+            } catch (Exception e) {
+                return 0;
+            }
+        });
+        return line <= n;
+    }
+
+    /** 验收摘要：声明了 acceptance 的台账项各有多少有通过证据，未验证项直接进结果。 */    private static Map<String, Object> verifySummary(AgentSession s, com.codeagent.tool.builtin.TaskLedger.Ledger led) {
+        int withAcceptance = 0;
+        int passed = 0;
+        List<Map<String, Object>> unverified = new ArrayList<>();
+        for (Map<String, Object> t : led.tasks()) {
+            String acceptance = String.valueOf(t.getOrDefault("acceptance", "")).trim();
+            if (acceptance.isBlank()) {
+                continue;
+            }
+            withAcceptance++;
+            String id = String.valueOf(t.get("id"));
+            if (com.codeagent.tool.builtin.Evidence.passed(s.workspace, s.id, id, acceptance)) {
+                passed++;
+            } else {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("id", id);
+                row.put("content", t.get("content"));
+                row.put("acceptance", acceptance);
+                row.put("status", t.get("status"));
+                unverified.add(row);
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("with_acceptance", withAcceptance);
+        out.put("passed", passed);
+        out.put("unverified", unverified);
+        return out;
+    }
+
+    /** 只读轮的污染基线：git 仓库取 porcelain，非仓库返回 null（不检查）。 */
+    private static String gitStatusSnapshot(java.nio.file.Path root) {
+        if (root == null) {
+            return null;
+        }
+        try {
+            ProcessBuilder pb = new ProcessBuilder("git", "status", "--porcelain", "--untracked-files=all");
+            pb.directory(root.toFile());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            if (!p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                p.destroyForcibly();
+                return null;
+            }
+            if (p.exitValue() != 0) {
+                return null;
+            }
+            String out = new String(p.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            StringBuilder sb = new StringBuilder();
+            for (String line : out.split("\\R")) {
+                // 宿主自身产物（会话蒸馏/规格文件）不算任务污染
+                if (line.length() > 3 && line.substring(3).startsWith(".codeagent/")) {
+                    continue;
+                }
+                if (!line.isBlank()) {
+                    sb.append(line).append('\n');
+                }
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static String statusDelta(String before, String after) {
+        Set<String> b = new java.util.LinkedHashSet<>(List.of(before.split("\\R")));
+        Set<String> a = new java.util.LinkedHashSet<>(List.of(after.split("\\R")));
+        List<String> parts = new ArrayList<>();
+        for (String x : a) {
+            if (!x.isBlank() && !b.contains(x)) {
+                parts.add("+" + x);
+            }
+        }
+        for (String x : b) {
+            if (!x.isBlank() && !a.contains(x)) {
+                parts.add("-" + x);
+            }
+        }
+        String joined = String.join(" / ", parts);
+        return joined.length() > 300 ? joined.substring(0, 300) : joined;
     }
 
     /** 台账开口清单；全部收敛返回 null（完成闸门与最终报告共用台账这一个判据）。 */
@@ -1006,13 +1278,61 @@ public class AgentLoop {
         String scopePick = pick(o.answers(), 0, "最小必要改动");
         String verifyPick = pick(o.answers(), 1, "未指定（完成后如实标注是否验证）");
         String verifyCmd = extractVerifyCommand(verifyPick);
+        if (verifyCmd != null) {
+            s.extra.put("default_acceptance", verifyCmd);
+        }
         String seeded = verifyCmd == null ? "" : seedLedgerAcceptance(s, verifyCmd);
         s.history.add(ChatMessage.user("[规格确认] 用户已确认本轮编辑规格：\n- 范围：" + scopePick
                 + "\n- 验收：" + verifyPick
                 + (seeded.isBlank() ? "" : "\n- 宿主：" + seeded)
                 + "\n按此执行；验收命令写进台账 acceptance，无法验证的要如实标注「未验证」。"));
-        bus.emit(s.id, "spec_card", Map.of("scope", scopePick, "verify", verifyPick, "round", 0));
+        // 规格落盘成可审阅产物：确认卡不再只是对话里的一段文字
+        String specFile = writeSpecArtifact(s, scopePick, verifyPick, verifyCmd);
+        Map<String, Object> specPayload = new LinkedHashMap<>();
+        specPayload.put("scope", scopePick);
+        specPayload.put("verify", verifyPick);
+        specPayload.put("round", 0);
+        if (specFile != null) {
+            specPayload.put("spec_file", specFile);
+            s.extra.put("spec_file", specFile);
+        }
+        bus.emit(s.id, "spec_card", specPayload);
         return null;
+    }
+
+    /** 把已确认的规格写成 .codeagent/specs/<session>-r<round>.md，作为可审阅、可回放的交付凭据。 */
+    private static String writeSpecArtifact(AgentSession s, String scope, String verify, String command) {
+        try {
+            java.nio.file.Path dir = s.workspace.resolve(".codeagent").resolve("specs");
+            java.nio.file.Files.createDirectories(dir);
+            java.nio.file.Path file = dir.resolve(s.id + "-r" + s.rounds.get() + ".md");
+            com.codeagent.tool.builtin.TaskLedger.Ledger led =
+                    com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id);
+            StringBuilder sb = new StringBuilder();
+            sb.append("# 本轮编辑规格\n\n");
+            sb.append("- 会话：").append(s.id).append('\n');
+            sb.append("- 范围：").append(scope).append('\n');
+            sb.append("- 验收：").append(verify).append('\n');
+            if (command != null) {
+                sb.append("- 验收命令：`").append(command).append("`\n");
+            }
+            sb.append("- 生成时间：").append(java.time.Instant.now()).append('\n');
+            sb.append("\n## 台账\n\n");
+            for (Map<String, Object> t : led.tasks()) {
+                sb.append("- [").append(t.get("status")).append("] ")
+                        .append(t.get("id")).append(' ').append(t.get("content"));
+                String acceptance = String.valueOf(t.getOrDefault("acceptance", "")).trim();
+                if (!acceptance.isBlank()) {
+                    sb.append("（验收：").append(acceptance).append("）");
+                }
+                sb.append('\n');
+            }
+            java.nio.file.Files.writeString(file, sb.toString());
+            return file.toString();
+        } catch (Exception e) {
+            log.warn("spec artifact fail session={} msg={}", s.id, e.getMessage());
+            return null;
+        }
     }
 
     /** 规格卡选项文字里提取验收命令（括号前部分）；识别不出可执行命令返回 null。 */
@@ -1595,11 +1915,38 @@ public class AgentLoop {
         boolean thinking = thinkingPhase(s);
         boolean repair = verifyFailed(s);
         boolean readOnly = s.mode == com.codeagent.permission.PermissionMode.READ_ONLY;
+        String intentName = String.valueOf(s.extra.getOrDefault("turn_intent", ""));
+        boolean locate = "LOCATE".equals(intentName);
+        boolean light = "QUESTION".equals(intentName) || "REPORT".equals(intentName);
+        Set<String> excluded = excludedModels(s);
+        /* 会话内模型稳定：本轮首次选定的模型在后续轮直接复用，不再按成本重排抖动；
+           规划/修复属于质量关键阶段，允许跳过固定重新取能力档。 */
+        String pinned = s.extra.get("turn_pinned_model") instanceof String p ? p : null;
+        if (!thinking && !repair && pinned != null && !excluded.contains(pinned)
+                && windowFits(pinned, occupancy)) {
+            String pinReason = s.extra.get("turn_pin_reason") instanceof String r
+                    ? r : "本轮固定模型（会话内稳定）";
+            if (!pinned.equals(s.lastModelUsed)) {
+                Map<String, Object> ev = new LinkedHashMap<>();
+                ev.put("from", s.lastModelUsed);
+                ev.put("to", pinned);
+                ev.put("reason", "本轮固定模型（会话内稳定）：" + pinReason);
+                out.onEvent("model_switch", ev);
+            }
+            s.lastModelUsed = pinned;
+            s.extra.put("auto_reason", pinReason + "（本轮已固定，不再重排）");
+            return pinned;
+        }
         com.codeagent.llm.ModelRouter.Decision d = thinking
-                ? router.routeStrong(s, occupancy, excludedModels(s))
-                : repair ? router.routeRepair(s, occupancy, excludedModels(s))
-                : readOnly ? router.routeReadOnly(s, occupancy, excludedModels(s))
-                : router.route(s, occupancy, excludedModels(s));
+                ? router.routeStrong(s, occupancy, excluded)
+                : repair ? router.routeRepair(s, occupancy, excluded)
+                : (readOnly || locate) ? router.routeReadOnly(s, occupancy, excluded)
+                : light ? router.routeLight(s, occupancy, excluded)
+                : router.route(s, occupancy, excluded);
+        if (!thinking && !repair && d.model() != null) {
+            s.extra.put("turn_pinned_model", d.model());
+            s.extra.put("turn_pin_reason", d.reason());
+        }
         s.extra.put("auto_occupancy", occupancy);
         String name = d.model() == null ? models.strongDefault() : d.model();
         s.extra.put("auto_reason", d.reason());
@@ -1631,6 +1978,16 @@ public class AgentLoop {
     private static boolean thinkingPhase(AgentSession s) {
         return s.mode == com.codeagent.permission.PermissionMode.PLAN
                 || "explore".equals(s.subagentType) || "plan".equals(s.subagentType);
+    }
+
+    /** 固定模型复用前的窗口校验：占用上涨后仍放得下才算可复用。 */
+    private boolean windowFits(String name, int occupancy) {
+        try {
+            int window = models.get(name).contextWindow();
+            return window <= 0 || occupancy * 1.2d <= window;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /** 本轮验证未通过 → 修复阶段固定用能力档模型，避免在降档后反复修坏。 */
