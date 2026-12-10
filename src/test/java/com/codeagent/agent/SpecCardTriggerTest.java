@@ -2,7 +2,9 @@ package com.codeagent.agent;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SpecCardTriggerTest {
@@ -33,5 +35,15 @@ class SpecCardTriggerTest {
         assertFalse(AgentLoop.needsSpecConfirmation(
                 "改 A.java B.java C.java，完成后跑 mvn test 验收", IntentClassifier.Intent.EDIT));
         assertFalse(AgentLoop.needsSpecConfirmation(null, IntentClassifier.Intent.EDIT));
+    }
+
+    @Test
+    void extractsVerifyCommandFromSpecCardLabel() {
+        assertEquals("./mvnw test", AgentLoop.extractVerifyCommand("./mvnw test（全量测试）"));
+        assertEquals("npm test", AgentLoop.extractVerifyCommand("npm test (全量)"));
+        assertEquals("go test ./...", AgentLoop.extractVerifyCommand("go test ./..."));
+        assertNull(AgentLoop.extractVerifyCommand("先不验收，改完再说"));
+        assertNull(AgentLoop.extractVerifyCommand(""));
+        assertNull(AgentLoop.extractVerifyCommand(null));
     }
 }

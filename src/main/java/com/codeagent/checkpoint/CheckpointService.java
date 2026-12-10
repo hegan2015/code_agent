@@ -41,7 +41,11 @@ public class CheckpointService {
 
     /** 返回快照所属的全局轮次；无需或无法快照时返回 null。 */
     public Integer capture(ToolContext ctx, Map<String, Object> args, int round) {
-        String raw = firstPath(args);
+        return capturePath(ctx, firstPath(args), round);
+    }
+
+    /** 多文件工具（如 RenameSymbol）逐文件快照用。 */
+    public Integer capturePath(ToolContext ctx, String raw, int round) {
         if (raw == null || ctx == null) {
             return null;
         }

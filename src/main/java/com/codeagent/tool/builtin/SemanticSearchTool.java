@@ -1,5 +1,6 @@
 package com.codeagent.tool.builtin;
 
+import com.codeagent.index.Fusion;
 import com.codeagent.index.IndexFiles;
 import com.codeagent.index.LocalTfidfEmbedder;
 import com.codeagent.index.SymbolIndex;
@@ -23,9 +24,10 @@ import java.util.Map;
 @Component
 public class SemanticSearchTool implements Tool {
 
-    private static final double VECTOR_WEIGHT = 0.5;
-    private static final double LEXICAL_WEIGHT = 0.35;
-    private static final double SYMBOL_WEIGHT = 0.15;
+    /** 三路召回的信道权重（RRF 融合时作用在名次上，不要求分数同量纲）。 */
+    private static final double VECTOR_WEIGHT = 1.0;
+    private static final double LEXICAL_WEIGHT = 0.8;
+    private static final double SYMBOL_WEIGHT = 0.5;
     private static final int SNIPPET_CAP = 160;
 
     private final VectorIndex index;
@@ -37,10 +39,6 @@ public class SemanticSearchTool implements Tool {
     }
 
     private record Merged(String path, int line, String snippet, double vector, double lexical, double symbol) {
-
-        double score() {
-            return VECTOR_WEIGHT * vector + LEXICAL_WEIGHT * lexical + SYMBOL_WEIGHT * symbol + pathBonus(path);
-        }
 
         String source() {
             int channels = (vector > 0 ? 1 : 0) + (lexical > 0 ? 1 : 0) + (symbol > 0 ? 1 : 0);
@@ -162,13 +160,14 @@ public class SemanticSearchTool implements Tool {
                         prev.lexical(), sym.symbol()));
             }
         }
+        Map<String, Double> fused = fuse(vectorHits, lexical, symbolHits);
         List<Merged> ranked = new ArrayList<>(merged.values());
-        ranked.sort((a, b) -> Double.compare(b.score(), a.score()));
+        ranked.sort((a, b) -> Double.compare(fusedScore(b, fused), fusedScore(a, fused)));
         StringBuilder head = new StringBuilder("[SemanticSearch] embedder=").append(embedder)
                 .append(" | 向量命中 ").append(vectorHits.size())
                 .append(" · 字面命中 ").append(lexical.size())
                 .append(" · 符号命中 ").append(symbolHits.size())
-                .append(" · 合并 ").append(ranked.size());
+                .append(" · 合并 ").append(ranked.size()).append("（RRF 融合）");
         for (String n : notes) {
             head.append('\n').append("[说明] ").append(n);
         }
@@ -181,7 +180,7 @@ public class SemanticSearchTool implements Tool {
             Merged m = ranked.get(i);
             body.append('\n').append(i + 1).append(". ").append(m.path()).append(':').append(m.line())
                     .append(" [").append(m.source()).append("] score=")
-                    .append(String.format(Locale.ROOT, "%.2f", m.score()))
+                    .append(String.format(Locale.ROOT, "%.2f", fusedScore(m, fused)))
                     .append(" | ").append(m.snippet());
         }
         if (ranked.size() > shown) {
@@ -190,6 +189,31 @@ public class SemanticSearchTool implements Tool {
             return new ToolResult(true, body.toString()).truncated();
         }
         return ToolResult.ok(body.toString());
+    }
+
+    /** 三路名次融合：向量按相似度、字面与符号按各自得分降序，RRF 后归一，再叠加路径偏好。 */
+    private static Map<String, Double> fuse(List<VectorIndex.Hit> vectorHits, Map<String, Merged> lexical,
+                                            Map<String, Merged> symbolHits) {
+        List<VectorIndex.Hit> vs = new ArrayList<>(vectorHits);
+        vs.sort((a, b) -> Double.compare(b.score(), a.score()));
+        LinkedHashSet<String> vectorPaths = new LinkedHashSet<>();
+        for (VectorIndex.Hit h : vs) {
+            vectorPaths.add(h.path());
+        }
+        return Fusion.normalize(Fusion.rrf(List.of(
+                new Fusion.Channel("vector", VECTOR_WEIGHT, new ArrayList<>(vectorPaths)),
+                new Fusion.Channel("lexical", LEXICAL_WEIGHT, byScoreDesc(lexical, Merged::lexical)),
+                new Fusion.Channel("symbol", SYMBOL_WEIGHT, byScoreDesc(symbolHits, Merged::symbol)))));
+    }
+
+    private static List<String> byScoreDesc(Map<String, Merged> in, java.util.function.ToDoubleFunction<Merged> f) {
+        List<Merged> list = new ArrayList<>(in.values());
+        list.sort((a, b) -> Double.compare(f.applyAsDouble(b), f.applyAsDouble(a)));
+        return list.stream().map(Merged::path).toList();
+    }
+
+    private static double fusedScore(Merged m, Map<String, Double> fused) {
+        return fused.getOrDefault(m.path(), 0.0) + Merged.pathBonus(m.path());
     }
 
     /** 查询改写：分词后用空格拼接做第二次向量检索，缓解自然语言长句与代码词形差异；单 token 不重复检索。 */

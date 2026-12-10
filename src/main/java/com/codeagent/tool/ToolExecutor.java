@@ -169,6 +169,9 @@ public class ToolExecutor {
             }
             tr.put("change", result.change);
         }
+        if (result.changes != null && !result.changes.isEmpty()) {
+            tr.put("changes", result.changes);
+        }
         if (result.images != null && !result.images.isEmpty()) {
             tr.put("images", result.images);
         }

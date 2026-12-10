@@ -9,6 +9,7 @@ import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -37,11 +38,13 @@ public class SymbolSearchTool implements Tool {
                 "按符号名检索定义（class/interface/method/function…）与引用（调用/使用点），返回 path:line。"
                         + "已知类名或方法名时优先用它；问「谁实现了某接口」用 mode=impl；"
                         + "问「改这里会影响谁」用 mode=impact（直接引用 + 一跳调用者，带置信度）；"
+                        + "问「这个函数依赖什么/被谁调用」用 mode=context（调用者 + 被调用 + import 一跳）；"
                         + "按意图找实现用 SemanticSearch，精确正则是 Grep。",
                 Schemas.props(
                         "query", Schemas.prop("string", "符号名或名字片段，如 ModelRouter、routeStrong"),
-                        "mode", Schemas.prop("string", "defs / refs / both / impl / impact，默认 both；"
-                                + "impl=找某接口/父类的实现类；impact=影响面（引用与一跳调用者）"),
+                        "mode", Schemas.prop("string", "defs / refs / both / impl / impact / context，默认 both；"
+                                + "impl=找某接口/父类的实现类；impact=影响面（引用与一跳调用者）；"
+                                + "context=上下文（调用者 + 定义体内被调用符号 + 定义文件 import）"),
                         "max_results", Schemas.prop("integer", "定义与引用各自条数 1~50，默认 12")),
                 List.of("query"));
     }
@@ -63,8 +66,8 @@ public class SymbolSearchTool implements Tool {
             return ToolResult.fail("缺少参数 query（符号名）。示例：{\"query\":\"ModelRouter\",\"mode\":\"both\"}");
         }
         String mode = args.get("mode") instanceof String s ? s.strip().toLowerCase(Locale.ROOT) : "both";
-        if (!List.of("defs", "refs", "both", "impl", "impact").contains(mode)) {
-            return ToolResult.fail("mode 取值非法：" + mode + "。只能是 defs / refs / both / impl / impact。");
+        if (!List.of("defs", "refs", "both", "impl", "impact", "context").contains(mode)) {
+            return ToolResult.fail("mode 取值非法：" + mode + "。只能是 defs / refs / both / impl / impact / context。");
         }
         int k = Math.max(1, Math.min(50, ReadFileTool.intArg(args, "max_results", 12)));
         Path ws = ctx.workspaceRoot;
@@ -76,6 +79,9 @@ public class SymbolSearchTool implements Tool {
         }
         if ("impact".equals(mode)) {
             return impact(ws, query, k);
+        }
+        if ("context".equals(mode)) {
+            return context(ws, query, k);
         }
         List<SymbolIndex.Symbol> defs = "refs".equals(mode) ? List.of() : symbols.find(ws, query, k);
         List<SymbolIndex.Ref> refs = "defs".equals(mode) ? List.of() : symbols.references(ws, query, k);
@@ -111,7 +117,8 @@ public class SymbolSearchTool implements Tool {
     }
 
     /** 接口→实现检索：列出 implements 该接口/父类的类型声明。 */
-    private ToolResult impl(Path ws, String query, int k) {        List<SymbolIndex.Relation> impls = symbols.implementations(ws, query, k);
+    private ToolResult impl(Path ws, String query, int k) {
+        List<SymbolIndex.Relation> impls = symbols.implementations(ws, query, k);
         StringBuilder head = new StringBuilder("[SymbolSearch] query=").append(query.strip())
                 .append(" mode=impl | 实现 ").append(impls.size());
         if (impls.isEmpty()) {
@@ -127,6 +134,147 @@ public class SymbolSearchTool implements Tool {
                     .append(" implements ").append(r.target());
         }
         return ToolResult.ok(body.toString());
+    }
+
+    /**
+     * 上下文检索：定义 + 调用者 + 定义体内被调用的符号 + 定义文件 import。
+     * 一次给出「改这个函数会碰到谁、它依赖谁」，比单独 defs + refs 更省往返。
+     */
+    private ToolResult context(Path ws, String query, int k) {
+        String name = query.strip();
+        List<SymbolIndex.Symbol> defs = symbols.find(ws, name, 5);
+        if (defs.isEmpty()) {
+            return ToolResult.ok("[SymbolSearch] query=" + name + " mode=context | 定义 0"
+                    + "\n[无结果] 未找到定义；可改用 defs/refs 或 SemanticSearch。");
+        }
+        SymbolIndex.Symbol def = defs.get(0);
+        List<String> lines = readLines(ws.resolve(def.path()));
+        int start = Math.max(0, def.line() - 1);
+        int end = Math.min(regionEnd(ws, def, lines.size()), lines.size());
+        List<SymbolIndex.Symbol> callees = callees(ws, def, lines, start, end);
+        List<SymbolIndex.Ref> callers = new ArrayList<>();
+        for (SymbolIndex.Ref r : symbols.references(ws, name, k + 2)) {
+            if (r.path().equals(def.path()) && r.line() == def.line()) {
+                continue;
+            }
+            callers.add(r);
+            if (callers.size() >= k) {
+                break;
+            }
+        }
+        JavaCtx ctx = "java".equals(extOf(def.path())) ? JavaCtx.parse(ws.resolve(def.path())) : null;
+        int imports = ctx == null ? 0 : ctx.imports().size() + ctx.wildcardPkgs().size();
+        StringBuilder body = new StringBuilder("[SymbolSearch] query=").append(name)
+                .append(" mode=context | 定义 ").append(def.path()).append(':').append(def.line())
+                .append(" · 调用者 ").append(callers.size())
+                .append(" · 被调用 ").append(callees.size())
+                .append(" · import ").append(imports)
+                .append("\n[定义] ").append(def.path()).append(':').append(def.line())
+                .append(" [").append(def.kind()).append("] ").append(label(def));
+        if (!callers.isEmpty()) {
+            body.append("\n[调用者]");
+            for (int i = 0; i < callers.size(); i++) {
+                SymbolIndex.Ref r = callers.get(i);
+                body.append('\n').append(i + 1).append(". ").append(r.path()).append(':').append(r.line())
+                        .append(" | ").append(r.snippet());
+            }
+        } else {
+            body.append("\n[调用者] 无整词引用（可能是入口、反射或字符串调用）");
+        }
+        if (!callees.isEmpty()) {
+            body.append("\n[被调用]（定义体内出现的可解析符号）");
+            for (int i = 0; i < callees.size(); i++) {
+                SymbolIndex.Symbol s = callees.get(i);
+                body.append('\n').append(i + 1).append(". ").append(s.path()).append(':').append(s.line())
+                        .append(" [").append(s.kind()).append("] ").append(s.name());
+                if (!s.owner().isBlank() && !s.owner().equals(s.name())) {
+                    body.append("（").append(s.owner()).append("）");
+                }
+            }
+        }
+        if (ctx != null && imports > 0) {
+            body.append("\n[依赖 import]");
+            List<String> explicit = new ArrayList<>(ctx.imports());
+            explicit.sort(String::compareTo);
+            int n = 0;
+            for (String fq : explicit) {
+                if (++n > 20) {
+                    break;
+                }
+                body.append("\n- ").append(fq);
+            }
+            for (String p : ctx.wildcardPkgs()) {
+                if (++n > 20) {
+                    break;
+                }
+                body.append("\n- ").append(p).append(".*");
+            }
+        }
+        body.append("\n[口径] 调用者=整词字面引用（不含反射与字符串拼接）；被调用=定义行到下一条符号声明之间的 "
+                + "`name(` 候选按符号索引解析（最多 12 条）；import 用于判断上下文类型的来源包。");
+        return ToolResult.ok(body.toString());
+    }
+
+    private static final java.util.regex.Pattern CALL =
+            java.util.regex.Pattern.compile("([A-Za-z_$][\\w$]*)\\s*\\(");
+
+    private static final Set<String> CALL_KEYWORDS = Set.of(
+            "if", "for", "while", "switch", "catch", "return", "new", "synchronized",
+            "do", "else", "try", "throw", "assert", "yield", "case", "super", "this", "record");
+
+    private static List<String> readLines(Path file) {
+        try {
+            return Files.readAllLines(file);
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    /** 定义体的近似终点：同文件内下一条符号声明的上一行；没有则到文件末尾。 */
+    private int regionEnd(Path ws, SymbolIndex.Symbol def, int lineCount) {
+        List<SymbolIndex.Symbol> same = symbols.byPath(ws).get(def.path());
+        if (same == null) {
+            return lineCount;
+        }
+        int end = lineCount;
+        for (SymbolIndex.Symbol s : same) {
+            if (s.line() > def.line() && s.line() - 1 < end) {
+                end = s.line() - 1;
+            }
+        }
+        return end;
+    }
+
+    /** 定义体内出现的 `name(` 候选，按符号索引解析成定义位置；不去重同名重载。 */
+    private List<SymbolIndex.Symbol> callees(Path ws, SymbolIndex.Symbol def, List<String> lines, int start, int end) {
+        if (lines.isEmpty() || start >= lines.size()) {
+            return List.of();
+        }
+        int limit = end <= start ? Math.min(start + 1, lines.size()) : end;
+        String text = String.join("\n", lines.subList(start, limit));
+        Set<String> names = new LinkedHashSet<>();
+        java.util.regex.Matcher m = CALL.matcher(text);
+        while (m.find() && names.size() < 30) {
+            String n = m.group(1);
+            if (n.equals(def.name()) || CALL_KEYWORDS.contains(n)) {
+                continue;
+            }
+            names.add(n);
+        }
+        List<SymbolIndex.Symbol> out = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+        for (String n : names) {
+            for (SymbolIndex.Symbol s : symbols.find(ws, n, 1)) {
+                if (s.name().equals(n) && seen.add(s.path() + ":" + s.line())) {
+                    out.add(s);
+                    break;
+                }
+            }
+            if (out.size() >= 12) {
+                break;
+            }
+        }
+        return out;
     }
 
     /**

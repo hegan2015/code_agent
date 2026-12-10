@@ -13,6 +13,8 @@ public class ToolResult {
     public String text;
     public boolean truncated;
     public Map<String, Object> change;
+    /** 多文件工具（如 RenameSymbol）的逐文件改动清单；单个 change 字段仍保留首个文件。 */
+    public List<Map<String, Object>> changes;
     public List<Map<String, Object>> images;
 
     public ToolResult(boolean ok, String text) {
@@ -49,6 +51,18 @@ public class ToolResult {
         c.put("before_truncated", beforeTruncated);
         c.put("after_truncated", afterTruncated);
         this.change = c;
+        return this;
+    }
+
+    /** 多文件改动的轻量登记（只记路径与类型，不带全文，避免大 payload）。 */
+    public ToolResult touch(String path, String kind) {
+        if (changes == null) {
+            changes = new ArrayList<>();
+        }
+        Map<String, Object> c = new LinkedHashMap<>();
+        c.put("path", path);
+        c.put("kind", kind);
+        changes.add(c);
         return this;
     }
 

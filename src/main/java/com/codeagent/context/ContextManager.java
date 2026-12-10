@@ -17,9 +17,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,6 +52,12 @@ public class ContextManager {
 
     static final String ARG_STUB = "[已省略：写入正文不在上下文，需要时 ReadFile 重读]";
     static final String BASH_TRUNC_MARK = "[中间省略 ";
+
+    /** 证据锚点：压缩前从工具结果提取的 file:line，附内容前缀哈希，压缩后仍随宿主尾消息注入。 */
+    static final String ANCHOR_KEY = "evidence_anchors";
+    static final int ANCHOR_CAP = 20;
+    private static final java.util.regex.Pattern ANCHOR_LINE =
+            java.util.regex.Pattern.compile("(?m)((?:[\\w.\\-]+/)+[\\w.\\-]+\\.[A-Za-z]{1,8}):(\\d+)");
 
     private final AppProps props;
     private final SettingsStore settings;
@@ -181,6 +190,7 @@ public class ContextManager {
         bus.emit(s.id, "compacting", starting);
 
         boolean evicted = evict(s);
+        captureAnchors(s, ctx);
         BudgetBreakdown afterEvict = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
         if (!force && afterEvict.ratio() < cfg.summaryRatio()) {
             if (afterEvict.ratio() >= props.getCompactRejectRatio()) {
@@ -229,6 +239,13 @@ public class ContextManager {
         if (focus != null && !focus.isBlank()) {
             prompt += "\n本次压缩的聚焦指示（用户指定，优先保留相关内容）：" + focus;
         }
+        List<String> anchors = anchors(s);
+        if (!anchors.isEmpty()) {
+            render.append("\n[证据锚点（压缩时点采集，摘要中必须保留对应 file:line）]\n");
+            for (String a : anchors) {
+                render.append("- ").append(a).append('\n');
+            }
+        }
         String summary;
         try {
             ChatResponse resp = model.complete(prompt, render.toString(), 800);
@@ -267,7 +284,9 @@ public class ContextManager {
         String recent = com.codeagent.tool.builtin.Requirements.since(s.workspace, s.id, s.turnStartRound);
         String requirements = requirementsBlock(origin, recent);
         String assumptions = com.codeagent.tool.builtin.Assumptions.render(s.workspace, s.id);
-        if (tasks.isBlank() && steps.isBlank() && requirements.isBlank() && assumptions.isBlank()) {
+        List<String> anchorList = anchors(s);
+        if (tasks.isBlank() && steps.isBlank() && requirements.isBlank() && assumptions.isBlank()
+                && anchorList.isEmpty()) {
             return "";
         }
         StringBuilder sb = new StringBuilder("[宿主注入] 以下内容由宿主回填，不受上下文压缩影响。\n");
@@ -291,6 +310,13 @@ public class ContextManager {
         if (!assumptions.isBlank()) {
             sb.append(assumptions);
         }
+        if (!anchorList.isEmpty()) {
+            sb.append("[证据锚点] 压缩时点采集的 file:line（# 为当时文件内容前缀哈希，"
+                    + "与现状不符说明文件已被改过，引用前先重读）：\n");
+            for (String a : anchorList) {
+                sb.append("- ").append(a).append('\n');
+            }
+        }
         return sb.toString();
     }
 
@@ -308,8 +334,78 @@ public class ContextManager {
         return sb.toString().trim();
     }
 
-    /** 分级淘汰（§4.4）。用户消息与 assistant 结论永不淘汰；失败 Bash 输出不淘汰。 */
-    private boolean evict(AgentSession s) {
+    /**
+     * 压缩前采集证据锚点：从最近工具结果的 `path:line` 与读写工具参数里提取位置，
+     * 附文件当前内容的前缀哈希，压缩丢弃原文后仍能定位「证据在哪、是否已变化」。
+     */
+    private void captureAnchors(AgentSession s, ToolContext ctx) {
+        List<ChatMessage> snapshot;
+        synchronized (s.history) {
+            snapshot = new ArrayList<>(s.history);
+        }
+        Map<String, ToolCall> callById = new HashMap<>();
+        for (ChatMessage h : snapshot) {
+            if (!h.hasToolCalls()) {
+                continue;
+            }
+            for (ToolCall tc : h.toolCalls) {
+                if (tc.id != null) {
+                    callById.put(tc.id, tc);
+                }
+            }
+        }
+        LinkedHashSet<String> anchors = new LinkedHashSet<>();
+        for (int i = snapshot.size() - 1; i >= 0 && anchors.size() < ANCHOR_CAP; i--) {
+            ChatMessage m = snapshot.get(i);
+            if (!"tool".equals(m.role) || m.content == null) {
+                continue;
+            }
+            ToolCall tc = m.toolUseId == null ? null : callById.get(m.toolUseId);
+            if (tc == null) {
+                continue;
+            }
+            int hits = 0;
+            java.util.regex.Matcher mm = ANCHOR_LINE.matcher(m.content);
+            while (mm.find() && anchors.size() < ANCHOR_CAP && hits < 4) {
+                String key = mm.group(1) + ":" + mm.group(2);
+                if (anchors.add(key + " " + shortHash(ctx.workspaceRoot.resolve(mm.group(1))))) {
+                    hits++;
+                }
+            }
+            String name = tc.name == null ? "" : tc.name;
+            if (List.of("ReadFile", "EditFile", "WriteFile").contains(name) && tc.arguments != null
+                    && tc.arguments.get("path") instanceof String p && anchors.size() < ANCHOR_CAP) {
+                String line = tc.arguments.get("offset") instanceof Number n ? String.valueOf(n) : "1";
+                anchors.add(p + ":" + line + " " + shortHash(ctx.workspaceRoot.resolve(p)));
+            }
+        }
+        if (!anchors.isEmpty()) {
+            s.extra.put(ANCHOR_KEY, List.copyOf(anchors));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<String> anchors(AgentSession s) {
+        Object o = s.extra.get(ANCHOR_KEY);
+        return o instanceof List<?> list ? (List<String>) list : List.of();
+    }
+
+    /** 文件前 64KB 的 SHA-256 前 8 位：够区分内容版本，又不读整文件。 */
+    static String shortHash(Path file) {
+        try (var in = Files.newInputStream(file)) {
+            byte[] head = in.readNBytes(64 * 1024);
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(head);
+            StringBuilder sb = new StringBuilder("#");
+            for (int i = 0; i < 4; i++) {
+                sb.append(String.format("%02x", d[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "#?";
+        }
+    }
+
+    /** 分级淘汰（§4.4）。用户消息与 assistant 结论永不淘汰；失败 Bash 输出不淘汰。 */    private boolean evict(AgentSession s) {
         boolean changed = false;
         synchronized (s.history) {
             // 先建 tool_use_id → ToolCall 索引：原来每条 tool 消息都向前回溯，长历史每轮 O(n²)

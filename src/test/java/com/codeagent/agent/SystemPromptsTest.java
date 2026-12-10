@@ -10,14 +10,17 @@ class SystemPromptsTest {
 
     @Test
     void autoVerifyReceiptCarriesCommandAndOutcome() {
-        String ok = SystemPrompts.autoVerifyRan("./mvnw -q test", true, "BUILD SUCCESS");
+        String ok = SystemPrompts.autoVerifyRan("./mvnw -q test", true, "BUILD SUCCESS", null);
         assertTrue(ok.contains("./mvnw -q test"));
         assertTrue(ok.contains("通过"));
         assertTrue(ok.contains("BUILD SUCCESS"));
 
-        String fail = SystemPrompts.autoVerifyRan("npm test", false, "x".repeat(2000));
+        String fail = SystemPrompts.autoVerifyRan("npm test", false, "x".repeat(2000), null);
         assertTrue(fail.contains("失败"));
         assertTrue(fail.contains("已截断"));
+
+        String baselineFail = SystemPrompts.autoVerifyRan("npm test", false, "err", Boolean.FALSE);
+        assertTrue(baselineFail.contains("写前基线失败"));
     }
 
     @Test

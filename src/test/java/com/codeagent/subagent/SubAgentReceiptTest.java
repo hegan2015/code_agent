@@ -66,6 +66,37 @@ class SubAgentReceiptTest {
     }
 
     @Test
+    void validatesCitationsAgainstRealFilesAndLines() throws Exception {
+        Path f = temp.resolve("src/Cite.java");
+        Files.createDirectories(f.getParent());
+        Files.writeString(f, "line1\nline2\nline3\n");
+
+        Map<String, Object> good = new LinkedHashMap<>();
+        good.put("file", "src/Cite.java");
+        good.put("line", 2);
+        good.put("reason", "在这里看到入口");
+        Map<String, Object> check = SubAgentRunner.receiptCheck(temp, "task_1", 0, List.of(), List.of(good));
+        assertEquals(true, check.get("ok"), issues(check).toString());
+
+        Map<String, Object> ghost = new LinkedHashMap<>();
+        ghost.put("file", "src/Ghost.java");
+        ghost.put("line", 1);
+        Map<String, Object> bad = SubAgentRunner.receiptCheck(temp, "task_1", 0, List.of(), List.of(ghost));
+        assertFalse((Boolean) bad.get("ok"));
+        assertTrue(issues(bad).stream().anyMatch(s -> s.contains("引用文件不存在：src/Ghost.java")));
+
+        Map<String, Object> tooFar = new LinkedHashMap<>();
+        tooFar.put("file", "src/Cite.java");
+        tooFar.put("line", 99);
+        Map<String, Object> outOfRange = SubAgentRunner.receiptCheck(temp, "task_1", 0, List.of(), List.of(tooFar));
+        assertTrue(issues(outOfRange).stream().anyMatch(s -> s.contains("引用行号超出文件长度")));
+
+        Map<String, Object> none = SubAgentRunner.receiptCheck(temp, "task_1", 0, List.of(), List.of());
+        assertFalse((Boolean) none.get("ok"));
+        assertTrue(issues(none).stream().anyMatch(s -> s.contains("缺少有效 citations")));
+    }
+
+    @Test
     void flagsCompletedLedgerItemWithoutEvidence() throws Exception {
         Path ws = temp.resolve("ws");
         Files.createDirectories(ws);

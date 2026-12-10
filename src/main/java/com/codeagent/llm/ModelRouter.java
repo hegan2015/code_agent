@@ -173,4 +173,13 @@ public class ModelRouter {
         List<Candidate> pool = candidates(s, occupancyTokens, excluded);
         return pool.isEmpty() ? fallback : pool.get(0).name();
     }
+
+    /**
+     * 修复/收尾阶段：验证未通过后切回能力优先，不参与降档——便宜模型修 bug 更容易反复试探。
+     */
+    public Decision routeRepair(AgentSession s, int occupancyTokens, Set<String> excluded) {
+        Decision d = routeStrong(s, occupancyTokens, excluded);
+        String why = d.reason() == null ? "" : d.reason().replace("规划/探索请求 → ", "");
+        return new Decision(d.model(), "修复阶段（验证未通过）→ " + why, d.fallbacks());
+    }
 }

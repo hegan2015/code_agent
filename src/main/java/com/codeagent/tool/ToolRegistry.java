@@ -19,8 +19,8 @@ public class ToolRegistry {
 
     /** 子 Agent 类型的工具集，必须是父集的子集（详细设计 §10.2）。 */
     public static final Map<String, Set<String>> SUBAGENT_TOOLSETS = Map.of(
-            "explore", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch"),
-            "plan", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch", "TodoList"),
+            "explore", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch", "ModuleMap", "CodeIntel"),
+            "plan", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch", "ModuleMap", "CodeIntel", "TodoList"),
             "general-purpose", Set.of());
 
     /** 收窄永不摘掉的元工具，否则会话会把自己锁死。 */
@@ -29,7 +29,7 @@ public class ToolRegistry {
             "RecordAssumption", "VerifyItem", "AskUserQuestion");
 
     /** 只读/计划模式下不出现在 schema 里的写工具：省 token，且这些模式本就无法落盘。 */
-    private static final Set<String> WRITE_TOOLS = Set.of("WriteFile", "EditFile", "VerifyItem");
+    private static final Set<String> WRITE_TOOLS = Set.of("WriteFile", "EditFile", "RenameSymbol", "VerifyItem");
 
     private final org.springframework.beans.factory.ObjectProvider<ToolProvider> providerSource;
     private volatile List<ToolProvider> cached;
@@ -100,7 +100,10 @@ public class ToolRegistry {
                 out.keySet().removeIf(n -> !narrow.contains(n) && !META_TOOLS.contains(n));
             }
         }
-        return new ArrayList<>(out.values());
+        // 工具顺序确定化：按名字排序，保证同一会话每轮的 schema 前缀逐字节一致，利于提示缓存命中
+        List<Tool> ordered = new ArrayList<>(out.values());
+        ordered.sort(Comparator.comparing(Tool::name));
+        return ordered;
     }
 
     /** 技能/命令的 allowed-tools 只收窄不供给；多份声明取交集（保守）。 */

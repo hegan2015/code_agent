@@ -417,6 +417,16 @@ public class SubAgentRunner {
      */
     static Map<String, Object> receiptCheck(java.nio.file.Path workspace, String sessionId,
                                             long startMs, List<?> changedFiles) {
+        return receiptCheck(workspace, sessionId, startMs, changedFiles, null);
+    }
+
+    /**
+     * 回执核对（轻量版）：逐条验证 changed_files 真的动过、completed 台账项的 acceptance 真有通过证据，
+     * citations 的 file/line 真实存在（citations 传 null 表示该通道未提供，跳过引用核对）。
+     * 可写子任务（general-purpose）核对失败先在同一会话自动修复 1 次；仍失败才降为 failed，防止「说改了没改」。
+     */
+    static Map<String, Object> receiptCheck(java.nio.file.Path workspace, String sessionId,
+                                            long startMs, List<?> changedFiles, List<?> citations) {
         List<String> issues = new ArrayList<>();
         int checked = 0;
         java.nio.file.Path root = workspace.toAbsolutePath().normalize();
@@ -470,6 +480,48 @@ public class SubAgentRunner {
             String id = String.valueOf(t.get("id"));
             if (!com.codeagent.tool.builtin.Evidence.passed(workspace, sessionId, id, acceptance)) {
                 issues.add("台账项 " + id + " 标记完成但验收命令无通过证据：" + acceptance);
+            }
+        }
+        if (issues.size() > 6) {
+            issues = new ArrayList<>(issues.subList(0, 6));
+        }
+        if (citations != null) {
+            int valid = 0;
+            for (Object o : citations) {
+                if (!(o instanceof Map<?, ?> m)) {
+                    continue;
+                }
+                String file = m.get("file") == null ? "" : String.valueOf(m.get("file")).trim();
+                int line = m.get("line") instanceof Number n ? n.intValue() : 0;
+                if (file.isBlank()) {
+                    issues.add("引用缺少 file");
+                    continue;
+                }
+                java.nio.file.Path f = workspace.resolve(file).normalize();
+                if (!f.toAbsolutePath().normalize().startsWith(root)) {
+                    issues.add("引用路径越界：" + file);
+                    continue;
+                }
+                if (!java.nio.file.Files.exists(f)) {
+                    issues.add("引用文件不存在：" + file);
+                    continue;
+                }
+                if (line <= 0) {
+                    issues.add("引用缺行号：" + file);
+                    continue;
+                }
+                try (var lines = java.nio.file.Files.lines(f)) {
+                    if (lines.skip(Math.max(0, line - 1L)).findFirst().isEmpty()) {
+                        issues.add("引用行号超出文件长度：" + file + ":" + line);
+                        continue;
+                    }
+                } catch (Exception ignored) {
+                    // 读取失败不额外判定
+                }
+                valid++;
+            }
+            if (valid == 0) {
+                issues.add("回执缺少有效 citations（file+line）：结论必须给出可核对的证据锚点");
             }
         }
         if (issues.size() > 6) {
@@ -561,6 +613,7 @@ public class SubAgentRunner {
         List<Object> changed = new ArrayList<>();
         List<Object> evidence = new ArrayList<>();
         List<Object> touchPoints = new ArrayList<>();
+        List<Object> citations = new ArrayList<>();
         List<Object> open = new ArrayList<>();
         try {
             ChatModel model = models.get(effectiveModel(child));
@@ -581,6 +634,9 @@ public class SubAgentRunner {
             if (parsed.get("touch_points") instanceof List<?> l) {
                 touchPoints.addAll(l);
             }
+            if (parsed.get("citations") instanceof List<?> l) {
+                citations.addAll(l);
+            }
             if (parsed.get("open_questions") instanceof List<?> l) {
                 open.addAll(l);
             }
@@ -594,6 +650,7 @@ public class SubAgentRunner {
         out.put("changed_files", changed);
         out.put("evidence", evidence);
         out.put("touch_points", touchPoints);
+        out.put("citations", citations);
         out.put("open_questions", open);
         out.put("usage", usageOf(child));
         out.put("stop_reason", turn.reason().name());
@@ -604,7 +661,8 @@ public class SubAgentRunner {
     private void attachReceipt(Map<String, Object> summary, AgentSession child) {
         long startMs = child.extra.get("subagent_start_ms") instanceof Number n ? n.longValue() : 0L;
         List<?> changed = summary.get("changed_files") instanceof List<?> l ? l : List.of();
-        summary.put("receipt_check", receiptCheck(child.workspace, child.id, startMs, changed));
+        List<?> citations = summary.get("citations") instanceof List<?> l ? l : List.of();
+        summary.put("receipt_check", receiptCheck(child.workspace, child.id, startMs, changed, citations));
     }
 
     /** 收尾副作用只在全部尝试结束后做一次：worktree 结算、成本归集父层、token 单列。 */

@@ -56,6 +56,8 @@ public class AgentLoop {
     static final int NO_PROGRESS_WARN = 6;
     static final int NO_PROGRESS_BLOCK = 9;
     static final long TURN_ACTIVE_CAP_MS = 1_800_000L;
+    /** 每轮自动验证上限：首次 + 修复后最多重跑 2 次，防止「验证-失败-再验证」空转。 */
+    static final int AUTO_VERIFY_MAX_RUNS = 3;
 
     private static final java.util.regex.Pattern ACCEPTANCE_CMD = java.util.regex.Pattern.compile(
             "(?i)(?:\\bmvnw?\\b|\\bgradlew?\\b|\\bnpm\\b|\\bpnpm\\b|\\byarn\\b|\\bpytest\\b"
@@ -80,6 +82,7 @@ public class AgentLoop {
     private final SessionEventBus bus;
     private final WorkspaceWriteGate writeGate;
     private final org.springframework.beans.factory.ObjectProvider<com.codeagent.question.QuestionHost> questionHost;
+    private final com.codeagent.distill.DistillStore distill;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
 
     public AgentLoop(AppProps props, ToolRegistry registry, ToolExecutor executor, ContextManager context,
@@ -87,7 +90,8 @@ public class AgentLoop {
                      SkillsLoader skills, MemoryService memory, com.codeagent.llm.ModelCatalog models,
                      com.codeagent.llm.ModelRouter router,
                      SessionEventBus bus, WorkspaceWriteGate writeGate,
-                     org.springframework.beans.factory.ObjectProvider<com.codeagent.question.QuestionHost> questionHost) {
+                     org.springframework.beans.factory.ObjectProvider<com.codeagent.question.QuestionHost> questionHost,
+                     com.codeagent.distill.DistillStore distill) {
         this.props = props;
         this.registry = registry;
         this.executor = executor;
@@ -103,6 +107,7 @@ public class AgentLoop {
         this.bus = bus;
         this.writeGate = writeGate;
         this.questionHost = questionHost;
+        this.distill = distill;
     }
 
     public record Turn(StopReason reason, String finalText, int rounds) {
@@ -181,6 +186,7 @@ public class AgentLoop {
         List<Map<String, Object>> turnFailed = new ArrayList<>();
         // 本轮变更文件以服务端口径固化：客户端重启/续传/回放都拿同一份，不靠事件积累重建
         LinkedHashMap<String, Map<String, Object>> turnFiles = new LinkedHashMap<>();
+        List<com.codeagent.distill.DistillStore.Observed> toolLog = new ArrayList<>();
         int maxRounds = s.extra.get("max_rounds") instanceof Number n ? n.intValue() : props.getMaxRounds();
         int roundWarnAt = maxRounds >= 3 ? maxRounds * 7 / 10 : -1;
         log.info("turn start session={} model={} max_rounds={} rounds={} history={}",
@@ -220,6 +226,8 @@ public class AgentLoop {
         int permissionDeniedStreak = 0;
         boolean dirtySinceVerify = false;
         boolean verifyNudged = false;
+        int autoVerifyRuns = 0;
+        String lastAutoVerifySig = null;
         Set<String> droppedSeen = new HashSet<>();
         int replanNudges = 0;
         long turnStartActiveMs = s.activeMillis();
@@ -229,6 +237,7 @@ public class AgentLoop {
             s.consecutiveFailures = 0;
             s.extra.remove("auto_excluded");
             s.extra.remove("plan_nudged");
+            s.extra.remove("verify_failed_turn");
             s.turnStartRound = s.rounds.get();
             s.turnFiles = List.of();
             s.enterRunning();
@@ -352,10 +361,20 @@ public class AgentLoop {
                         s.extra.put("plan_nudged", true);
                         bus.emit(s.id, "plan_nudge", Map.of("round", turnRounds));
                     }
+                    if (turnRounds == 1) {
+                        String distilled = distill.hints(s.workspace, userText);
+                        if (!distilled.isEmpty()) {
+                            wire.add(ChatMessage.user(distilled));
+                            bus.emit(s.id, "distill_hint", Map.of("round", turnRounds));
+                        }
+                    }
                     if (shouldNudgeExplore(s, ctx, userText, turnRounds, turnKind)) {
-                        wire.add(ChatMessage.user(SystemPrompts.EXPLORE_NUDGE));
+                        boolean broad = BROAD_CHANGE.matcher(userText).find();
+                        wire.add(ChatMessage.user(broad
+                                ? SystemPrompts.EXPLORE_PARALLEL_NUDGE : SystemPrompts.EXPLORE_NUDGE));
                         s.extra.put("explore_nudged", true);
-                        bus.emit(s.id, "explore_nudge", Map.of("round", turnRounds));
+                        bus.emit(s.id, "explore_nudge", Map.of("round", turnRounds,
+                                "mode", broad ? "parallel" : "single"));
                     }
                     if (!locateHinted && turnRounds == 1 && !s.toolsWithdrawn
                             && intent == IntentClassifier.Intent.LOCATE) {
@@ -439,6 +458,8 @@ public class AgentLoop {
                     tc.put("args", call.arguments);
                     bus.emit(s.id, "tool_call", tc);
                 }
+                // 写前基线：AUTO 轮首次改某文件前先跑映射回归集，记录「本来就坏」的测试
+                baselineIfNeeded(s, ctx, out, turnRounds, assistant.toolCalls);
                 // 工具执行段才占用工作区写锁：模型调用/压缩/审批等待期间其他同工作区会话可并行推进
                 if (WorkspaceWriteGate.needsGate(s)) {
                     if (!writeGate.acquire(s, bus)) {
@@ -473,6 +494,8 @@ public class AgentLoop {
                     item.put("tool", call.name);
                     item.put("brief", r.text.length() > 120 ? r.text.substring(0, 120) + "…" : r.text);
                     (r.ok ? turnDone : turnFailed).add(item);
+                    toolLog.add(new com.codeagent.distill.DistillStore.Observed(
+                            call.name, call.arguments, r.ok, r.text));
                 }
                 if (anyOk) {
                     s.consecutiveFailures = 0;
@@ -495,7 +518,8 @@ public class AgentLoop {
                 boolean fileProgress = false;
                 boolean verifyProgress = false;
                 for (int i = 0; i < assistant.toolCalls.size(); i++) {
-                    if (results.get(i).ok && results.get(i).change != null) {
+                    ToolResult tr = results.get(i);
+                    if (tr.ok && (tr.change != null || (tr.changes != null && !tr.changes.isEmpty()))) {
                         fileProgress = true;
                     }
                     if (results.get(i).ok && "VerifyItem".equals(assistant.toolCalls.get(i).name)) {
@@ -583,6 +607,7 @@ public class AgentLoop {
                 }
                 if (verifiedNow) {
                     dirtySinceVerify = false;
+                    s.extra.remove("verify_failed_turn");
                 }
                 if (workTurn && !s.toolsWithdrawn) {
                     String warnTool = null;
@@ -633,17 +658,31 @@ public class AgentLoop {
                     drainSteering(s, out);
                     continue;
                 }
-                if (workTurn && !s.toolsWithdrawn && dirtySinceVerify && !verifyNudged) {
-                    verifyNudged = true;
+                if (workTurn && !s.toolsWithdrawn && dirtySinceVerify) {
                     String command = com.codeagent.index.TestMap.verifyCommand(s.workspace, changedPaths(s.turnFiles));
-                    Boolean passed = autoVerifyEnabled() && s.mode == com.codeagent.permission.PermissionMode.AUTO
-                            && command != null && !command.isBlank()
-                            ? autoVerify(s, ctx, out, turnRounds, command) : null;
-                    if (passed == null) {
-                        s.history.add(ChatMessage.user(SystemPrompts.verifyHint(command)));
-                        bus.emit(s.id, "verify_nudge", Map.of("round", turnRounds));
-                    } else {
-                        dirtySinceVerify = !passed;
+                    boolean auto = autoVerifyEnabled() && s.mode == com.codeagent.permission.PermissionMode.AUTO
+                            && command != null && !command.isBlank();
+                    String sig = command + "|" + verifySignature(s.workspace, s.turnFiles);
+                    // 首轮必发提示；自动验证失败后，仅当文件自上次失败又被改过才重跑（上限 3 次）
+                    boolean due = !verifyNudged || (auto && autoVerifyRuns < AUTO_VERIFY_MAX_RUNS
+                            && !sig.equals(lastAutoVerifySig));
+                    if (due) {
+                        verifyNudged = true;
+                        Boolean passed = auto ? autoVerify(s, ctx, out, turnRounds, command) : null;
+                        if (passed == null) {
+                            if (!auto) {
+                                s.history.add(ChatMessage.user(SystemPrompts.verifyHint(command)));
+                                bus.emit(s.id, "verify_nudge", Map.of("round", turnRounds));
+                            }
+                        } else {
+                            autoVerifyRuns++;
+                            lastAutoVerifySig = sig;
+                            dirtySinceVerify = !passed;
+                            if (!passed) {
+                                bus.emit(s.id, "verify_retry", Map.of("round", turnRounds,
+                                        "attempt", autoVerifyRuns, "max", AUTO_VERIFY_MAX_RUNS));
+                            }
+                        }
                     }
                 }
                 if (workTurn && ledgerProgress && replanNudges < 2) {
@@ -741,6 +780,14 @@ public class AgentLoop {
             ledgerPayload.put("report", ledgerReport);
             rp.put("ledger", ledgerPayload);
             rp.put("changed_files", new ArrayList<>(turnFiles.values()));
+            try {
+                int learned = distill.observe(s, toolLog);
+                if (learned > 0) {
+                    rp.put("distill_learned", learned);
+                }
+            } catch (RuntimeException e) {
+                log.warn("distill observe fail session={} msg={}", s.id, e.getMessage());
+            }
             if (reason.status() == ResultStatus.partial) {
                 rp.put("completed", turnDone);
                 Map<String, Object> remaining = new LinkedHashMap<>();
@@ -907,11 +954,49 @@ public class AgentLoop {
         }
         String scopePick = pick(o.answers(), 0, "最小必要改动");
         String verifyPick = pick(o.answers(), 1, "未指定（完成后如实标注是否验证）");
+        String verifyCmd = extractVerifyCommand(verifyPick);
+        String seeded = verifyCmd == null ? "" : seedLedgerAcceptance(s, verifyCmd);
         s.history.add(ChatMessage.user("[规格确认] 用户已确认本轮编辑规格：\n- 范围：" + scopePick
                 + "\n- 验收：" + verifyPick
+                + (seeded.isBlank() ? "" : "\n- 宿主：" + seeded)
                 + "\n按此执行；验收命令写进台账 acceptance，无法验证的要如实标注「未验证」。"));
         bus.emit(s.id, "spec_card", Map.of("scope", scopePick, "verify", verifyPick, "round", 0));
         return null;
+    }
+
+    /** 规格卡选项文字里提取验收命令（括号前部分）；识别不出可执行命令返回 null。 */
+    static String extractVerifyCommand(String label) {
+        if (label == null || label.isBlank()) {
+            return null;
+        }
+        String cmd = label.split("[（(]", 2)[0].strip();
+        return cmd.isEmpty() || !ACCEPTANCE_CMD.matcher(cmd).find() ? null : cmd;
+    }
+
+    /** 验收契约闭环：规格卡确认的验收命令写进台账；台账为空时补一条占位任务，避免验收只停在口头。 */
+    private String seedLedgerAcceptance(AgentSession s, String command) {
+        try {
+            com.codeagent.tool.builtin.TaskLedger.Ledger led =
+                    com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id);
+            boolean active = led.tasks().stream().anyMatch(t -> {
+                String st = String.valueOf(t.get("status"));
+                return !"dropped".equals(st) && !"completed".equals(st);
+            });
+            if (active) {
+                return "";
+            }
+            ToolContext ctx = new ToolContext(s, s.workspace, s.additionalDirectories);
+            Map<String, Object> op = new LinkedHashMap<>();
+            op.put("op", "add");
+            op.put("content", "完成本轮改动并按验收命令验证");
+            op.put("acceptance", command);
+            com.codeagent.tool.builtin.TaskLedger.apply(ctx, List.of(op));
+            return "已按确认的验收命令建立台账项（acceptance=" + command
+                    + "），完成后须先用 VerifyItem 跑通才能标 completed。";
+        } catch (Exception e) {
+            log.warn("seed ledger acceptance fail session={} msg={}", s.id, e.getMessage());
+            return "";
+        }
     }
 
     private static Map<String, Object> specQuestion(String question, String header, List<String[]> options) {
@@ -1100,7 +1185,22 @@ public class AgentLoop {
         return out;
     }
 
-    private static void recordTurnFile(ToolResult r, LinkedHashMap<String, Map<String, Object>> files) {        if (r == null || r.change == null) {
+    private static void recordTurnFile(ToolResult r, LinkedHashMap<String, Map<String, Object>> files) {
+        if (r == null) {
+            return;
+        }
+        if (r.changes != null) {
+            for (Map<String, Object> c : r.changes) {
+                Object p = c.get("path");
+                if (!(p instanceof String path) || path.isBlank()) {
+                    continue;
+                }
+                Map<String, Object> f = files.computeIfAbsent(path, k -> new LinkedHashMap<>());
+                f.put("path", path);
+                f.put("kind", c.get("kind") instanceof String k ? k : "modified");
+            }
+        }
+        if (r.change == null) {
             return;
         }
         Object p = r.change.get("path");
@@ -1110,6 +1210,22 @@ public class AgentLoop {
         Map<String, Object> f = files.computeIfAbsent(path, k -> new LinkedHashMap<>());
         f.put("path", path);
         f.put("kind", r.change.get("kind") instanceof String k ? k : "modified");
+    }
+
+    /** 本轮改动文件集合的指纹：路径 + mtime，用于判断「上次验证失败后是否又改过」。 */
+    static String verifySignature(java.nio.file.Path ws, List<Map<String, Object>> files) {
+        StringBuilder sb = new StringBuilder();
+        for (Map<String, Object> f : files) {
+            String p = String.valueOf(f.get("path"));
+            long t = 0;
+            try {
+                t = java.nio.file.Files.getLastModifiedTime(ws.resolve(p)).toMillis();
+            } catch (Exception ignored) {
+                // 文件被删除等情况按 0 处理
+            }
+            sb.append(p).append('@').append(t).append(';');
+        }
+        return sb.toString();
     }
 
     /** CA_AUTO_VERIFY=0/false/off 可关闭 AUTO 模式下的自动验收，退回文字提示。 */
@@ -1123,31 +1239,10 @@ public class AgentLoop {
      * 返回是否通过；null 表示拿不到写锁未能运行，调用方退回文字提示。
      */
     private Boolean autoVerify(AgentSession s, ToolContext ctx, AgentEventListener out, int round, String command) {
-        ToolCall call = new ToolCall("verify_" + shortId(), "Bash", new LinkedHashMap<>(
-                Map.of("command", command, "timeout_ms", 180_000)));
-        Map<String, Object> tc = new LinkedHashMap<>();
-        tc.put("round", round);
-        tc.put("tool_use_id", call.id);
-        tc.put("name", call.name);
-        tc.put("args", call.arguments);
-        tc.put("auto", true);
-        bus.emit(s.id, "tool_call", tc);
-
-        boolean gateHeld = false;
-        if (WorkspaceWriteGate.needsGate(s)) {
-            if (!writeGate.acquire(s, bus)) {
-                return null;
-            }
-            gateHeld = true;
-        }
         long start = System.currentTimeMillis();
-        ToolResult r;
-        try {
-            r = executor.execute(s, ctx, call, round, out);
-        } finally {
-            if (gateHeld) {
-                writeGate.release(s);
-            }
+        ToolResult r = runAutoBash(s, ctx, out, round, "verify_", command);
+        if (r == null) {
+            return null;
         }
         long ms = System.currentTimeMillis() - start;
         log.info("auto verify session={} round={} ok={} duration_ms={} command={}",
@@ -1158,8 +1253,115 @@ public class AgentLoop {
         payload.put("ok", r.ok);
         payload.put("duration_ms", ms);
         bus.emit(s.id, "verify_run", payload);
-        s.history.add(ChatMessage.user(SystemPrompts.autoVerifyRan(command, r.ok, r.text)));
+        if (r.ok) {
+            s.extra.remove("verify_failed_turn");
+        } else {
+            s.extra.put("verify_failed_turn", Boolean.TRUE);
+        }
+        recordAutoEvidence(s, command, r.ok, r.text);
+        Boolean baseline = baselines(s).get(command);
+        s.history.add(ChatMessage.user(SystemPrompts.autoVerifyRan(command, r.ok, r.text, baseline)));
         return r.ok;
+    }
+
+    /** 宿主自动验证结果直接记为台账证据：模型之后标 completed 时 requireEvidence 能通过，不必重复跑命令。 */
+    private void recordAutoEvidence(AgentSession s, String command, boolean ok, String output) {
+        try {
+            ToolContext ctx = new ToolContext(s, s.workspace, s.additionalDirectories);
+            for (Map<String, Object> t : com.codeagent.tool.builtin.TaskLedger.load(s.workspace, s.id).tasks()) {
+                if ("dropped".equals(String.valueOf(t.get("status")))) {
+                    continue;
+                }
+                if (!command.strip().equals(String.valueOf(t.get("acceptance")).strip())) {
+                    continue;
+                }
+                com.codeagent.tool.builtin.Evidence.record(ctx, String.valueOf(t.get("id")), command, ok, output);
+            }
+        } catch (Exception e) {
+            log.warn("auto evidence record fail session={} msg={}", s.id, e.getMessage());
+        }
+    }
+
+    /** 宿主代跑 Bash（验证/基线共用）：处理写锁、事件与 permission 链；拿不到写锁返回 null。 */
+    private ToolResult runAutoBash(AgentSession s, ToolContext ctx, AgentEventListener out, int round,
+                                   String prefix, String command) {
+        ToolCall call = new ToolCall(prefix + shortId(), "Bash", new LinkedHashMap<>(
+                Map.of("command", command, "timeout_ms", 180_000)));
+        Map<String, Object> tc = new LinkedHashMap<>();
+        tc.put("round", round);
+        tc.put("tool_use_id", call.id);
+        tc.put("name", call.name);
+        tc.put("args", call.arguments);
+        tc.put("auto", true);
+        bus.emit(s.id, "tool_call", tc);
+        boolean gateHeld = false;
+        if (WorkspaceWriteGate.needsGate(s)) {
+            if (!writeGate.acquire(s, bus)) {
+                return null;
+            }
+            gateHeld = true;
+        }
+        try {
+            return executor.execute(s, ctx, call, round, out);
+        } finally {
+            if (gateHeld) {
+                writeGate.release(s);
+            }
+        }
+    }
+
+    /**
+     * 写前基线：AUTO 轮首次修改某文件前，先跑一次映射到该文件的回归测试，记录改动前的通过状态。
+     * 后续 autoVerify 失败时用于区分「本次改坏」与「本来就坏」；CA_BASELINE_TESTS=0 可关闭。
+     */
+    private void baselineIfNeeded(AgentSession s, ToolContext ctx, AgentEventListener out, int round,
+                                  List<ToolCall> calls) {
+        if (!autoVerifyEnabled() || s.mode != com.codeagent.permission.PermissionMode.AUTO || s.toolsWithdrawn) {
+            return;
+        }
+        String flag = System.getenv("CA_BASELINE_TESTS");
+        if (flag != null && ("0".equals(flag) || "false".equalsIgnoreCase(flag) || "off".equalsIgnoreCase(flag))) {
+            return;
+        }
+        Map<String, Object> done = baselineDone(s);
+        Set<String> commands = new HashSet<>();
+        for (ToolCall c : calls) {
+            if (!"WriteFile".equals(c.name) && !"EditFile".equals(c.name)) {
+                continue;
+            }
+            if (!(c.arguments.get("path") instanceof String p) || p.isBlank() || done.putIfAbsent(p, Boolean.TRUE) != null) {
+                continue;
+            }
+            if (com.codeagent.index.TestMap.testsFor(s.workspace, p).isEmpty()) {
+                continue;
+            }
+            String command = com.codeagent.index.TestMap.verifyCommand(s.workspace, List.of(p));
+            if (command == null || command.isBlank() || !commands.add(command)) {
+                continue;
+            }
+            ToolResult r = runAutoBash(s, ctx, out, round, "baseline_", command);
+            if (r == null) {
+                return;
+            }
+            baselines(s).put(command, r.ok);
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("round", round);
+            payload.put("command", command);
+            payload.put("ok", r.ok);
+            bus.emit(s.id, "baseline_verify", payload);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> baselineDone(AgentSession s) {
+        return (Map<String, Object>) s.extra.computeIfAbsent("baseline_done",
+                k -> new java.util.concurrent.ConcurrentHashMap<String, Object>());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Boolean> baselines(AgentSession s) {
+        return (Map<String, Boolean>) s.extra.computeIfAbsent("baseline_verify",
+                k -> new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
     }
 
     /** 只读且路径无交集的调用并行；任何写工具串行。结果按原序回填。 */
@@ -1340,9 +1542,11 @@ public class AgentLoop {
             return s.modelName;
         }
         boolean thinking = thinkingPhase(s);
-        boolean preferCheap = !thinking && preferCheap(s) && !longTask(s);
+        boolean repair = verifyFailed(s);
+        boolean preferCheap = !thinking && !repair && preferCheap(s) && !longTask(s);
         com.codeagent.llm.ModelRouter.Decision d = thinking
                 ? router.routeStrong(s, occupancy, excludedModels(s))
+                : repair ? router.routeRepair(s, occupancy, excludedModels(s))
                 : router.route(s, occupancy, preferCheap, excludedModels(s));
         s.extra.put("auto_occupancy", occupancy);
         String name = d.model() == null ? models.strongDefault() : d.model();
@@ -1387,6 +1591,11 @@ public class AgentLoop {
     private static boolean thinkingPhase(AgentSession s) {
         return s.mode == com.codeagent.permission.PermissionMode.PLAN
                 || "explore".equals(s.subagentType) || "plan".equals(s.subagentType);
+    }
+
+    /** 本轮验证未通过 → 修复阶段固定用能力档模型，避免在降档后反复修坏。 */
+    private static boolean verifyFailed(AgentSession s) {
+        return Boolean.TRUE.equals(s.extra.get("verify_failed_turn"));
     }
 
     @SuppressWarnings("unchecked")

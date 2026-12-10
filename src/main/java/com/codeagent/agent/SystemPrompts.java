@@ -135,8 +135,12 @@ public final class SystemPrompts {
             sb.append("""
                     \n[计划模式]
                     当前权限模式是 PLAN：只能用只读工具调研，写文件与命令会被权限链拒绝。
-                    本轮只输出一份可执行计划，包含：目标、分步动作、涉及文件（给路径）、风险与验证方式。
-                    不可逆步骤（删除/迁移/强推/对外可见）必须写明回滚方式。
+                    本轮只输出一份可执行计划，正文必须含三件套，缺一不可：
+                    1. 验收标准：每个步骤给出可复现的判据（测试命令/编译/具体断言）；
+                       禁止「检查是否正常」「确保无误」这类无判据的空话。
+                    2. 影响文件：逐个列出将读/改的文件路径（已知行号写成 path:line），并标注 新增/修改/删除。
+                    3. 风险与回滚：不可逆步骤（删除/迁移/强推/对外可见）必须写明风险与回滚方式；
+                       确实没有则用一句「无不可逆步骤」收束，不要省略这一段。
                     计划写成正文即可，末尾用一行「批准后我将按此计划一次性执行」收束——不要逐项追问、
                     也不要在正文手写 A/B 选项列表。确实需要用户拍板的方向性取舍，用 AskUserQuestion
                     出选择卡（一次问完）；其余按默认方案写进计划。
@@ -179,7 +183,10 @@ public final class SystemPrompts {
 
     public static final String PLAN_NUDGE = """
             [宿主指令] 这是多步任务，但会话任务台账还是空的。先用 TaskUpdate 的 add 一次性建立计划：
-            把用户要求的每一项都拆成独立任务（不得合并、省略或改写），每项尽量给 acceptance（可复现的验收命令）。
+            把用户要求的每一项都拆成独立任务（不得合并、省略或改写）。每个任务三件套：
+            1. acceptance：可复现的验收命令或具体判据（缺省时宿主会按测试映射补默认命令，但别依赖它）；
+            2. description：写清影响文件（路径，已知行号写成 path:line）与改动类型；
+            3. 有不可逆或高风险步骤的，标题加【风险】前缀并在 description 写回滚方式。
             不要询问用户是否同意计划，直接建立台账并开始执行第一项。""";
 
     public static final String EXPLORE_NUDGE = """
@@ -187,8 +194,16 @@ public final class SystemPrompts {
             分别查清入口、调用链与既有约定，要求返回 file:line；拿到地图后再建台账并开始改。
             确属单文件小改可直接 Read/Grep，不必派子 agent。""";
 
+    /** 改动面广（多处调用/全仓统一）时的强化探索指令：同一轮并行两个子 Agent，各查一个切面。 */
+    public static final String EXPLORE_PARALLEL_NUDGE = """
+            [宿主指令] 这次改动面广（涉及多处调用或全仓统一），单路探索容易漏。请在**同一轮**一次派出 2 个
+            Agent(explore)：一个查入口与完整调用链，一个查既有约定、同类改法与测试覆盖；两个 prompt 都必须
+            自包含（目标、已知线索、期望产出），并要求返回 file:line 与 touch_points。两轮以上串行探索通常
+            只会更慢。拿到两份结论后用证据对齐目标/验收/不做，再建台账动手。""";
+
     public static final String LOCATE_HINT = """
             [宿主指令] 本轮是定位/问答任务：先用 SymbolSearch（mode=both）查定义与引用，必要时用 SemanticSearch；
+            多个互不相关的关键词可以在同一轮并行发起 Grep/SymbolSearch，不要一个个串行问。
             找到「定义所在文件 + 至少一个调用/引用点」即可收口并给 file:line，不要为求全继续扩展搜索。
             不要修改文件，也不要跑命令。""";
 
@@ -219,10 +234,19 @@ public final class SystemPrompts {
     }
 
     /** AUTO 模式宿主代跑验证后的回执：成功则要求写入结论，失败则要求先修再验证。 */
-    public static String autoVerifyRan(String command, boolean ok, String output) {
+    public static String autoVerifyRan(String command, boolean ok, String output, Boolean baselineOk) {
         String body = output == null ? "" : output.strip();
         if (body.length() > 1500) {
             body = body.substring(0, 1500) + "\n…（已截断，完整输出见工具卡）";
+        }
+        String note;
+        if (ok) {
+            note = "验证已通过，把命令与结果写入结论；不要重复执行同一命令。";
+        } else if (Boolean.FALSE.equals(baselineOk)) {
+            note = "注意：该命令在本次改动前就已失败（写前基线失败），失败可能不是本次改动引入；"
+                    + "先对照基线差异，确认是修既有问题还是如实报告，不要盲目改代码。";
+        } else {
+            note = "先按报错定位并修复，修完重新验证；修复前不要宣布完成。";
         }
         return """
                 [宿主指令] 宿主已自动执行推荐的验证命令（%s）：`%s`
@@ -230,9 +254,7 @@ public final class SystemPrompts {
                 ```
                 %s
                 ```
-                %s""".formatted(ok ? "通过" : "失败", command, body, ok
-                ? "验证已通过，把命令与结果写入结论；不要重复执行同一命令。"
-                : "先按报错定位并修复，修完重新验证；修复前不要宣布完成。");
+                %s""".formatted(ok ? "通过" : "失败", command, body, note);
     }
 
     /** 子代理回执核对失败后，在同一会话/工作区的修复指令。 */
@@ -312,8 +334,11 @@ public final class SystemPrompts {
         return """
                 [宿主指令] 任务结束，只输出一个 JSON 对象，不要别的话，字段：
                 {"conclusion":"结论正文","changed_files":[{"path":"相对路径","change":"added|modified|deleted","lines":"+N/-M"}],
+                 "citations":[{"file":"相对路径","line":123,"reason":"这条结论依据什么"}],
                  "touch_points":[{"path":"相对路径","symbol":"类/方法名","change":"拟改动内容"}],
                  "evidence":["file:line"],"open_questions":["需要父层拍板的事项"]}
+                citations 是结论的证据锚点：每条结论至少给 1 条真实的 file+line+reason，父层会逐条核对文件与行号是否存在；
+                编造的引用会被回执核对判失败。
                 touch_points 是给执行阶段的改动点清单；定位/探索类任务必须给，没有就空数组。
                 conclusion 与全文合计不得超过 %d 字符；超了自行压缩，不要指望父层截断。
                 只写真实发生的事：没改的文件不列，没验证的结论标注未验证。""".formatted(limit);

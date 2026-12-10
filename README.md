@@ -4,7 +4,7 @@
 
 产品默认模型为 **`deepseek-flash`**（真实 OpenAI 兼容模型，需要 Key 与外网）；`local-stub` 是隐藏的**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 的离线演示和自动化验收。
 
-> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、本轮步骤、项目规则、浏览器工具、会话级工作树隔离、任务台账、客户端秒开与续传、方案选型提问卡 12 项增量能力均已实现（F01-F25）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，智能性增强批次（结构化诊断、影响面、测试映射、检索基准、规格确认卡、子 Agent 回执核对）后全量单测 168/168 全绿；结构感知分块、类型感知影响面、AUTO 自动验收、子 Agent 回执失败自动修复、提示型事件时间线渲染、评测失败归因/抖动分析批次后全量单测 173/173 全绿，另作隔离实例 API E2E 与真实 Chrome 复验。
+> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、本轮步骤、项目规则、浏览器工具、会话级工作树隔离、任务台账、客户端秒开与续传、方案选型提问卡 12 项增量能力均已实现（F01-F25）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，智能性增强批次（结构化诊断、影响面、测试映射、检索基准、规格确认卡、子 Agent 回执核对）后全量单测 168/168 全绿；结构感知分块、类型感知影响面、AUTO 自动验收、子 Agent 回执失败自动修复、提示型事件时间线渲染、评测失败归因/抖动分析批次后全量单测 173/173 全绿，另作隔离实例 API E2E 与真实 Chrome 复验；**智能增强 18 项（F26-F28）四批完成后全量单测 198/198 全绿**，含 RRF 检索融合、符号上下文、模块地图、压缩证据锚点、AUTO 验收修复环、写前基线、验收契约闭环、子 Agent 引用直证、并行探索、修复路由、模型重试、PLAN 三件套、评测断言扩展、LSP CodeIntel、RenameSymbol、会话蒸馏。
 
 ---
 
@@ -70,7 +70,7 @@ open http://127.0.0.1:8104
 
 ---
 
-## 4 已实现的 24 项能力
+## 4 已实现的 28 项能力
 
 | # | 能力 | 落地位置 |
 |---|---|---|
@@ -99,6 +99,9 @@ open http://127.0.0.1:8104
 | 23 | 任务台账（跨轮稳定、只增不删、rev/原子写/损坏隔离、TaskUpdate + 宿主双注入 + 概览双区） | `tool/builtin/TaskLedger`、`tool/builtin/TaskUpdateTool`、`context/ContextManager`、`web/ApiController`、`static/app.js` |
 | 24 | 客户端秒开与续传（Web IndexedDB / 原生本地快照先上屏，`f<seq>` 轨迹序号续传防闪屏，刷屏期输入稳定 + 输入法守卫） | `static/app.js`、`web/SseHub`、`web/ApiController`、`native/CodeAgentApp`（`TimelineCache`、`ComposerEditor`） |
 | 25 | 方案选型提问卡（AskUserQuestion：对话内单选/多选卡，作答唤醒阻塞轮次，Web + 原生） | `question/`、`tool/builtin/AskUserQuestionTool`、`web/ApiController`、`static/app.js`、`native/CodeAgentApp` |
+| 26 | 检索融合与上下文增强（RRF 三路融合 / SymbolSearch context / ModuleMap / 压缩证据锚点 / schema 稳定排序） | `index/Fusion`、`index/ModuleIndex`、`tool/builtin/SemanticSearchTool`、`tool/builtin/SymbolSearchTool`、`tool/builtin/ModuleMapTool`、`context/ContextManager`、`tool/ToolRegistry` |
+| 27 | 执行闭环增强（AUTO 验收修复环 / 写前基线 / 验收契约闭环 / 引用直证 / 并行探索 / repair 路由 / 模型重试 / PLAN 三件套 / 评测断言） | `agent/AgentLoop`、`agent/SystemPrompts`、`subagent/SubAgentRunner`、`llm/ModelRouter`、`llm/OpenAiCompatChatModel`、`scripts/ab_bench.py` |
+| 28 | 代码智能与会话蒸馏（LSP CodeIntel / RenameSymbol 安全重构 / DistillStore 修复经验沉淀） | `lsp/`、`tool/builtin/CodeIntelTool`、`tool/builtin/RenameSymbolTool`、`distill/DistillStore`、`checkpoint/CheckpointService` |
 
 ### 不变量（改代码前先读）
 
@@ -188,7 +191,7 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 - **所有验收 home 与 workspace 均固定在 `target/verify-*`，不读写用户 `~/.codeagent` 或产品 `workspace/`**（会话隔离批次的 E2E 例外用 `/tmp/codeagent-verify-iso`：`target/` 位于本仓库内，会被 `git-init` 的「外层仓库」保护正确拒绝）。
 - 需要审批的分支走真实裁决接口，不靠干等超时。
 
-**A/B 评测基线**：`scripts/ab_bench.py` 用同一批真实任务分别跑不同模型（24 项只读定位 + 4 项 fixture 改代码），对比通过率/工具数/轮次/token/成本/耗时，报告落 `target/ab-bench/latest.md`；`--smoke` 用 local-stub 先验链路。用法见 [操作手册 §3.6](docs/操作手册.md)。
+**A/B 评测基线**：`scripts/ab_bench.py` 用同一批真实任务分别跑不同模型（24 项只读定位 + 4 项 fixture 改代码），对比通过率/工具数/轮次/token/成本/耗时，报告落 `target/ab-bench/latest.md`；断言已扩展到**编辑 pass@1、引用直证（`file:line` 逐个校验文件/行号）、成本-轮次曲线、Bash 纪律单列**与每轮平均成本；`--smoke` 用 local-stub 先验链路。用法见 [操作手册 §3.6](docs/操作手册.md)，代码智能配置见 [操作手册 §3.7](docs/操作手册.md)。
 
 最近一次核心实测（2026-12-01）：**104 项，PASS 101 / FAIL 0 / SKIP 3**。SubAgent 验收已覆盖「无独立用户会话/轨迹、父会话实时进展、监控任务归集、审批与取消传播」；另用真实 Chrome 在 1440px 与 480px 视口验证 Qoder 式执行时间线、分组折叠、步骤展开/收起、侧栏隐藏与无横向溢出。SKIP 必须写明原因且不计入通过，目前 3 项分别涉及本机无法安全构造磁盘将满、`team_terminated` 会话级 `stop_reason`、以及需要真实模型语义的记忆纠正。
 
@@ -201,6 +204,8 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 会话级工作树隔离批次（F22）单测 **61/61 全绿**（含 `SessionWorktreeTest` 8 项：非仓库/脏工作区拒绝、隔离+合并、`.env` 拦截、冲突 abort、丢弃需 force、干净归档即清理/脏归档保留、`git-init` 后可用）；隔离实例 API E2E 实测：工作树写入对主工作区不可见、合并生成提交后主工作区干净、`.env` 返回 `{"ok":false,"sensitive":[".env"]}`、无 force 丢弃返回 `dirty:true` 且 force 后目录移除、DELETE 后 reload 恢复 `isolated:true` 与原分支；真实 Chrome 复验隔离建会话、工作树菜单贴右展开、480px 视口无横向溢出（`bodyWidth=480`）、控制台 0 错误，截图覆盖桌面菜单态与 480px 窄屏态。
 
 任务台账批次（F23）全量单测 **74/74 全绿**（新增 `TaskLedgerTest` 10 项、`TaskUpdateToolTest` 3 项，改写 `ContextTokenSavingTest` 尾注入断言）；隔离实例（8129，home/workspace 全在 `target/verify-tasks`）实测：`TaskUpdate` 落盘 4 条 `rev=1`、另以手工夹具构造混合状态 `rev=2` 供界面验收（非工具调用）、快照返回 `tasks/tasks_rev/todos`、首次 `TodoList` 播种 3 条 `source=seed` 且步骤独立落盘；真实 Chrome 断言底部结果栏「任务 1/3 + 步骤 1/3」、概览弹层「任务台账 / 本轮执行步骤 / 变更文件」顺序、放弃项划线 + 悬停原因；480px 与 1280px 两档 `documentElement.scrollWidth == innerWidth`，弹层宽 460/680、结果栏高 66/44，控制台 0 报错。文档契约见[详细设计 §14.7](docs/详细设计.md)。
+
+智能增强 18 项批次（F26-F28）**全量单测 198/198 全绿**，新增/扩展用例：`FusionTest` 4、`ModuleIndexTest` 2、`SymbolIndexTest` 12（含 `mode=context`）、`ContextTokenSavingTest` 7（含压缩证据锚点）、`SystemPromptsTest` 2（含基线提示）、`SpecCardTriggerTest` 4（含验收命令提取）、`SubAgentReceiptTest` 4（含 citations 校验）、`LspManagerTest` 3（假 LSP 服务实测定义/引用/诊断/重命名与缺失配置报错）、`RenameSymbolToolTest` 5（dry-run/整词应用/上限/scope/团队 owns）、`DistillStoreTest` 3（沉淀去重/相关度注入/不配对不落盘）。另以隔离端口 8123 + 临时 home 启动验证 Spring 装配（新 Bean `DistillStore`/`LspManager`/`RenameSymbolTool`/`CodeIntelTool`），健康检查通过后即关停，未触碰产品 8104 与用户数据。评测脚本新增断言已以合成数据自测通过（引用失实归因、pass@1、成本/轮次曲线、Bash ⚠）。
 
 ---
 

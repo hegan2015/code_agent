@@ -117,6 +117,31 @@ class ContextTokenSavingTest {
     }
 
     @Test
+    void compressionKeepsEvidenceAnchors() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws4"));
+        Files.createDirectories(ws.resolve("src"));
+        Files.writeString(ws.resolve("src/A.java"), "class A {}\n");
+        AgentSession s = new AgentSession("s4", ws, "local-stub");
+        ChatMessage call = ChatMessage.assistant("");
+        call.toolCalls.add(new ToolCall("tu_a", "ReadFile", new LinkedHashMap<>(Map.of("path", "src/A.java"))));
+        s.history.add(call);
+        s.history.add(ChatMessage.tool("tu_a", "1\tclass A {}\n"));
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        java.lang.reflect.Method cap = ContextManager.class.getDeclaredMethod(
+                "captureAnchors", AgentSession.class, ToolContext.class);
+        cap.setAccessible(true);
+        cap.invoke(cm, s, new ToolContext(s, ws, s.additionalDirectories));
+
+        var anchors = ContextManager.anchors(s);
+        assertTrue(anchors.stream().anyMatch(a -> a.startsWith("src/A.java:1 #")), anchors.toString());
+        String tail = ContextManager.hostTail(s);
+        assertTrue(tail.contains("[证据锚点]"));
+        assertTrue(tail.contains("src/A.java:1"));
+        assertTrue(ContextManager.shortHash(ws.resolve("src/A.java")).startsWith("#"));
+    }
+
+    @Test
     void hostTailInjectedOnlyWhenNeeded() {
         assertTrue(ContextManager.shouldInjectHostTail(true, false, false), "本轮首轮必须注入");
         assertFalse(ContextManager.shouldInjectHostTail(false, false, false), "内容未变且非首轮不重复注入");

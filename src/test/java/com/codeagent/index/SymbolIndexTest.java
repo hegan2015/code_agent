@@ -231,6 +231,46 @@ class SymbolIndexTest {
     }
 
     @Test
+    void toolContextModeShowsCallersCalleesAndImports() throws Exception {
+        write("src/demo/Store.java", """
+                package demo;
+
+                import java.util.List;
+                import java.util.Map;
+
+                public class Store {
+                    List<String> load(String k) {
+                        return read(k);
+                    }
+
+                    List<String> read(String k) {
+                        return List.of();
+                    }
+                }
+                """);
+        write("src/demo/Use.java", """
+                package demo;
+
+                class Use {
+                    void go(Store s) {
+                        s.load("k");
+                    }
+                }
+                """);
+        SymbolSearchTool tool = new SymbolSearchTool(index);
+        ToolResult r = tool.execute(new ToolContext(null, temp, List.of()),
+                Map.of("query", "load", "mode", "context", "max_results", 5));
+        assertTrue(r.ok, r.text);
+        assertTrue(r.text.contains("mode=context"));
+        assertTrue(r.text.contains("[调用者]"));
+        assertTrue(r.text.contains("Use.java:5"));
+        assertTrue(r.text.contains("[被调用]"));
+        assertTrue(r.text.contains("read"));
+        assertTrue(r.text.contains("[依赖 import]"));
+        assertTrue(r.text.contains("java.util.List"));
+    }
+
+    @Test
     void toolImpactWeighsTypeVisibilityAndDocs() throws Exception {
         write("src/a/api/Router.java", """
                 package a.api;

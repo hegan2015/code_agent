@@ -32,6 +32,8 @@ public class OpenAiCompatChatModel implements ChatModel {
     private final int window;
     private final boolean vision;
     private final String cacheStyle;
+    /** 429/5xx/408/网络抖动的有界重试次数；CA_LLM_RETRIES=0 关闭。 */
+    private static final int MAX_RETRIES = envInt("CA_LLM_RETRIES", 2);
     private volatile Map<String, Object> lastDiagnostics;
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(15)).build();
@@ -79,13 +81,31 @@ public class OpenAiCompatChatModel implements ChatModel {
         Map<String, Object> body = baseBody(messages, toolSchemas);
         body.put("stream", true);
         body.put("stream_options", Map.of("include_usage", true));
-        HttpResponse<Stream<String>> resp;
-        try {
-            resp = http.send(request(body), HttpResponse.BodyHandlers.ofLines());
-        } catch (Exception e) {
-            log.warn("llm transport fail model={} duration_ms={} msg={}",
-                    name, (System.nanoTime() - start) / 1_000_000L, e.getMessage());
-            throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "模型请求失败：" + e.getMessage());
+        HttpResponse<Stream<String>> resp = null;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                resp = http.send(request(body), HttpResponse.BodyHandlers.ofLines());
+            } catch (Exception e) {
+                if (attempt <= MAX_RETRIES) {
+                    long wait = backoffMs(attempt);
+                    log.warn("llm transport retry model={} attempt={} wait_ms={} msg={}",
+                            name, attempt, wait, e.getMessage());
+                    sleepQuietly(wait);
+                    continue;
+                }
+                log.warn("llm transport fail model={} attempts={} duration_ms={} msg={}",
+                        name, attempt, (System.nanoTime() - start) / 1_000_000L, e.getMessage());
+                throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "模型请求失败：" + e.getMessage());
+            }
+            if (retryable(resp.statusCode()) && attempt <= MAX_RETRIES) {
+                long wait = Math.max(backoffMs(attempt), retryAfterMs(resp));
+                log.warn("llm http retry model={} status={} attempt={} wait_ms={}",
+                        name, resp.statusCode(), attempt, wait);
+                resp.body().close();
+                sleepQuietly(wait);
+                continue;
+            }
+            break;
         }
         if (resp.statusCode() == 401 || resp.statusCode() == 403) {
             throw new ModelException(ErrorCode.E_MODEL_AUTH,
@@ -204,12 +224,26 @@ public class OpenAiCompatChatModel implements ChatModel {
         List<ChatMessage> msgs = List.of(ChatMessage.system(systemPrompt), ChatMessage.user(bodyText));
         Map<String, Object> body = baseBody(msgs, null);
         body.put("max_tokens", maxTokens);
-        HttpResponse<String> resp;
-        try {
-            resp = http.send(request(body), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            log.warn("llm summarize fail model={} msg={}", name, e.getMessage());
-            throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "摘要请求失败：" + e.getMessage());
+        HttpResponse<String> resp = null;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                resp = http.send(request(body), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                if (attempt <= MAX_RETRIES) {
+                    sleepQuietly(backoffMs(attempt));
+                    continue;
+                }
+                log.warn("llm summarize fail model={} attempts={} msg={}", name, attempt, e.getMessage());
+                throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "摘要请求失败：" + e.getMessage());
+            }
+            if (retryable(resp.statusCode()) && attempt <= MAX_RETRIES) {
+                long wait = Math.max(backoffMs(attempt), retryAfterMs(resp));
+                log.warn("llm summarize retry model={} status={} attempt={} wait_ms={}",
+                        name, resp.statusCode(), attempt, wait);
+                sleepQuietly(wait);
+                continue;
+            }
+            break;
         }
         if (resp.statusCode() >= 400) {
             log.warn("llm summarize http fail model={} status={} body={}", name, resp.statusCode(), cap(resp.body()));
@@ -336,5 +370,50 @@ public class OpenAiCompatChatModel implements ChatModel {
 
     private String cap(String s) {
         return s == null ? "" : s.length() <= 800 ? s : s.substring(0, 800) + "…";
+    }
+
+    /** 429/408/5xx 与网络抖动可重试；鉴权与确定性 4xx 不重试。 */
+    private static boolean retryable(int status) {
+        return status == 408 || status == 429 || status >= 500;
+    }
+
+    /** 指数退避 + 抖动，单次上限 8 秒。 */
+    private static long backoffMs(int attempt) {
+        long base = Math.min(8000L, 500L << Math.max(0, attempt - 1));
+        return base + java.util.concurrent.ThreadLocalRandom.current().nextLong(250);
+    }
+
+    /** 服务端 Retry-After（秒）优先于本地退避；解析失败返回 0。 */
+    private static long retryAfterMs(HttpResponse<?> resp) {
+        try {
+            var h = resp.headers().firstValue("Retry-After");
+            if (h.isEmpty()) {
+                return 0;
+            }
+            long sec = Long.parseLong(h.get().trim());
+            return Math.min(30_000L, Math.max(0L, sec * 1000L));
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private static void sleepQuietly(long ms) {
+        if (ms <= 0) {
+            return;
+        }
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static int envInt(String key, int def) {
+        try {
+            String v = System.getenv(key);
+            return v == null || v.isBlank() ? def : Math.max(0, Math.min(5, Integer.parseInt(v.trim())));
+        } catch (Exception e) {
+            return def;
+        }
     }
 }

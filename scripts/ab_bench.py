@@ -13,6 +13,7 @@
 """
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -261,6 +262,52 @@ def tool_names(events):
     return [e["data"].get("name") for e in events if e["event"] == "tool_call" and isinstance(e["data"], dict)]
 
 
+# ------------------------------------------------------------------ 引用直证
+CITE_RE = re.compile(
+    r"((?:[\w.\-]+/)*[\w.\-]+\.(?:java|kt|py|tsx?|jsx?|go|rs|c|h|cpp|md|json|ya?ml|xml|sql)):(\d+)")
+_basename_cache = {}
+
+
+def _resolve_cite(root, rel):
+    """路径按仓库相对解析；只给基名时全库唯一匹配才认可。"""
+    rel = rel[2:] if rel.startswith("./") else rel
+    p = root / rel
+    if p.is_file():
+        return p
+    if "/" in rel:
+        return None
+    if root not in _basename_cache:
+        _basename_cache[root] = {}
+    index = _basename_cache[root]
+    if not index:
+        for h in root.rglob("*"):
+            if h.is_file() and not ({"target", ".git", "node_modules", "out", "build"} & set(h.parts)):
+                index.setdefault(h.name, []).append(h)
+    hits = index.get(rel, [])
+    return hits[0] if len(hits) == 1 else None
+
+
+def citation_check(final_text, root):
+    """校验答复里的 file:line 引用能落到真实文件与行号；返回 (引用总数, 问题列表)。"""
+    root = Path(root)
+    cites = CITE_RE.findall(final_text or "")
+    issues, bad = [], 0
+    for rel, line in cites:
+        p = _resolve_cite(root, rel)
+        if p is None:
+            issues.append(f"引用文件不存在：{rel}:{line}")
+            bad += 1
+            continue
+        try:
+            n = sum(1 for _ in p.open(encoding="utf-8", errors="replace"))
+        except OSError:
+            n = 0
+        if int(line) < 1 or int(line) > max(n, 1):
+            issues.append(f"引用行号越界：{rel}:{line}（共 {n} 行）")
+            bad += 1
+    return len(cites), issues[:4]
+
+
 def git_status(repo):
     cp = subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True)
     return cp.stdout if cp.returncode == 0 else None
@@ -291,7 +338,10 @@ def run_locate(base, model, task, repo, timeout):
     after_status = git_status(repo)
     if before_status is not None and after_status is not None and before_status != after_status:
         fails.append("仓库工作区在只读任务后被改动")
-    return fails, events, result, secs, repo
+    cites, cite_issues = citation_check(result.get("final_text"), repo)
+    fails += cite_issues
+    stats = {"cites": cites, "cite_bad": len(cite_issues)}
+    return fails, events, result, secs, repo, stats
 
 
 def run_edit(base, model, task, timeout):
@@ -316,7 +366,10 @@ def run_edit(base, model, task, timeout):
             if cp.returncode != 0:
                 tail = (cp.stderr or cp.stdout or "").strip().splitlines()[-3:]
                 fails.append(f"验证命令失败：{' '.join(argvs)} | {' / '.join(tail)[:300]}")
-        return fails, events, result, secs, ws
+        cites, cite_issues = citation_check(result.get("final_text"), ws)
+        fails += cite_issues
+        stats = {"cites": cites, "cite_bad": len(cite_issues)}
+        return fails, events, result, secs, ws, stats
     finally:
         shutil.rmtree(ws, ignore_errors=True)
 
@@ -326,9 +379,9 @@ def run_one(base, model, task, repo, timeout, repeat):
     rows = []
     for i in range(repeat):
         if kind == "locate":
-            fails, events, result, secs, ws = run_locate(base, model, task, repo, timeout)
+            fails, events, result, secs, ws, stats = run_locate(base, model, task, repo, timeout)
         else:
-            fails, events, result, secs, ws = run_edit(base, model, task, timeout)
+            fails, events, result, secs, ws, stats = run_edit(base, model, task, timeout)
         tools = tool_names(events)
         rows.append({
             "task": task["id"],
@@ -340,6 +393,9 @@ def run_one(base, model, task, repo, timeout, repeat):
             "fail_kind": fail_kind(fails),
             "tools": len(tools),
             "write_tools": sum(1 for t in tools if t in ("WriteFile", "EditFile")),
+            "bash_tools": sum(1 for t in tools if t == "Bash"),
+            "cites": stats.get("cites", 0),
+            "cite_bad": stats.get("cite_bad", 0),
             "rounds": result.get("turn_rounds"),
             "prompt_tokens": result.get("prompt_tokens", 0),
             "completion_tokens": result.get("completion_tokens", 0),
@@ -363,6 +419,8 @@ FAIL_KINDS = [
     ("只读任务出现写/执行工具", "只读违规"),
     ("仓库工作区在只读任务后被改动", "只读污染"),
     ("验证命令失败", "改后验证失败"),
+    ("引用文件不存在", "引用失实"),
+    ("引用行号越界", "引用失实"),
     ("未出现 ", "缺证据/未命中"),
     ("stop=", "提前中止"),
 ]
@@ -377,14 +435,27 @@ def fail_kind(fails):
     return "其他"
 
 
+def _ratio(rs, pred=lambda r: r["pass"]):
+    if not rs:
+        return "-"
+    return f"{sum(1 for r in rs if pred(r))}/{len(rs)}"
+
+
 def summarize(rows, models):
     lines = ["| 指标 | " + " | ".join(models) + " |", "|---" * (len(models) + 1) + "|"]
-    metrics = [("通过率", lambda rs: f"{sum(r['pass'] for r in rs)}/{len(rs)}"),
+    metrics = [("通过率", lambda rs: _ratio(rs)),
+               ("编辑 pass@1", lambda rs: _ratio([r for r in rs if r["kind"] == "edit" and r["repeat"] == 1])),
+               ("定位通过率", lambda rs: _ratio([r for r in rs if r["kind"] == "locate"])),
+               ("引用直证", lambda rs: "-" if not any(r["cites"] for r in rs) else
+                f"{sum(r['cites'] - r['cite_bad'] for r in rs)}/{sum(r['cites'] for r in rs)}"),
                ("平均工具数", lambda rs: f"{sum(r['tools'] for r in rs) / len(rs):.1f}"),
+               ("平均 Bash 数", lambda rs: f"{sum(r['bash_tools'] for r in rs) / len(rs):.1f}"),
                ("平均轮次", lambda rs: f"{sum((r['rounds'] or 0) for r in rs) / len(rs):.1f}"),
                ("平均输入 token", lambda rs: f"{sum(r['prompt_tokens'] for r in rs) / len(rs):,.0f}"),
                ("平均输出 token", lambda rs: f"{sum(r['completion_tokens'] for r in rs) / len(rs):,.0f}"),
                ("平均成本", lambda rs: f"{sum(r['cost'] for r in rs) / len(rs):.4f}"),
+               ("每轮平均成本", lambda rs: "-" if not sum(r["rounds"] or 0 for r in rs) else
+                f"{sum(r['cost'] for r in rs) / sum(r['rounds'] or 0 for r in rs):.4f}"),
                ("平均耗时(s)", lambda rs: f"{sum(r['secs'] for r in rs) / len(rs):.1f}")]
     for name, fn in metrics:
         cells = []
@@ -396,7 +467,7 @@ def summarize(rows, models):
 
 
 def attribution_table(rows, models):
-    kinds = ["缺证据/未命中", "改后验证失败", "工具预算", "只读违规", "只读污染",
+    kinds = ["缺证据/未命中", "改后验证失败", "引用失实", "工具预算", "只读违规", "只读污染",
              "提前中止", "无结果", "其他"]
     lines = ["| 失败归因 | " + " | ".join(models) + " |", "|---" * (len(models) + 1) + "|"]
     for kind in kinds:
@@ -433,6 +504,53 @@ def stability_table(rows, models):
     return "\n".join(lines) if repeated else ""
 
 
+def curve_section(rows, models):
+    """成本/轮次曲线：按任务输出 轮次→累计成本，便于看「多跑几轮值不值」。"""
+    lines = ["## 成本/轮次曲线", ""]
+    any_data = False
+    for m in models:
+        rs = [r for r in rows if r["model"] == m and (r["rounds"] or 0) > 0]
+        if not rs:
+            continue
+        by_task = {}
+        for r in rs:
+            by_task.setdefault(r["task"], []).append(r)
+        points = sorted(
+            ((t, sum(x["rounds"] for x in xs) / len(xs), sum(x["cost"] for x in xs) / len(xs))
+             for t, xs in by_task.items()), key=lambda p: p[1])
+        seg = " → ".join(f"{t} {round(rd)}轮·${c:.4f}" for t, rd, c in points[:12])
+        lines.append(f"- **{m}**：{seg}")
+        any_data = True
+    return lines if any_data else []
+
+
+BASH_WARN = 4
+
+
+def bash_section(rows, models):
+    """Bash 纪律单列：列出用了 Bash 的任务；编辑任务超过 4 次标 ⚠（应优先用内置验证）。"""
+    tasks = []
+    for r in rows:
+        if r["bash_tools"] > 0 and r["task"] not in tasks:
+            tasks.append(r["task"])
+    if not tasks:
+        return []
+    lines = ["## Bash 纪律", "", "| 任务 | " + " | ".join(models) + " |",
+             "|---" * (len(models) + 1) + "|"]
+    for t in tasks:
+        cells = []
+        for m in models:
+            rs = [r for r in rows if r["task"] == t and r["model"] == m]
+            if not rs:
+                cells.append("-")
+                continue
+            avg = sum(r["bash_tools"] for r in rs) / len(rs)
+            flag = " ⚠" if rs[0]["kind"] == "edit" and avg > BASH_WARN else ""
+            cells.append(f"{avg:.0f}次{flag}")
+        lines.append(f"| {t} | " + " | ".join(cells) + " |")
+    return lines
+
+
 def markdown(rows, models, suite_label):
     out = [f"# A/B 评测（{suite_label}）", "",
            f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}　模型：{', '.join(models)}", "",
@@ -464,6 +582,12 @@ def markdown(rows, models, suite_label):
     stab = stability_table(rows, models)
     if stab:
         out += ["", "## 稳定性（重复运行）", "", stab]
+    curve = curve_section(rows, models)
+    if curve:
+        out += [""] + curve
+    bash = bash_section(rows, models)
+    if bash:
+        out += [""] + bash
     return "\n".join(out) + "\n"
 
 

@@ -18,7 +18,7 @@ import java.util.Set;
 /** 可索引文件筛选：文本扩展名白名单 + 跳过构建目录 + 大小上限 + 二进制探测，向量与字面召回共用。 */
 public final class IndexFiles {
 
-    public static final Set<String> SKIP_DIRS = Set.of(".git", "node_modules", "target", "build", "dist");
+    public static final Set<String> SKIP_DIRS = Set.of(".git", ".codeagent", "node_modules", "target", "build", "dist");
     public static final long MAX_FILE_BYTES = 200 * 1024L;
     public static final int MAX_FILES = 4000;
 

@@ -1,0 +1,109 @@
+package com.codeagent.lsp;
+
+import com.codeagent.config.AppProps;
+import com.codeagent.config.SettingsStore;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class LspManagerTest {
+
+    @TempDir
+    Path tmp;
+
+    private SettingsStore store(Path home, String serversJson) throws Exception {
+        Files.writeString(home.resolve("settings.json"),
+                "{\"lsp\":{\"servers\":" + serversJson + "}}");
+        AppProps props = new AppProps();
+        props.setHome(home.toString());
+        return new SettingsStore(props);
+    }
+
+    private String classpath() {
+        String cp = System.getProperty("surefire.test.class.path");
+        return cp == null || cp.isBlank() ? System.getProperty("java.class.path") : cp;
+    }
+
+    private String serverJson() throws Exception {
+        return "[{\"name\":\"fake\",\"command\":[\"java\",\"-cp\","
+                + com.codeagent.util.Json.write(classpath())
+                + ",\"com.codeagent.lsp.FakeLspServer\"],\"extensions\":[\"java\"]}]";
+    }
+
+    @Test
+    void servesDefinitionReferencesDiagnosticsAndRename() throws Exception {
+        Path ws = Files.createDirectory(tmp.resolve("ws"));
+        Path file = ws.resolve("A.java");
+        Files.writeString(file, "class A {\n  void f() {}\n  void g() { f(); }\n}\n");
+        SettingsStore settings = store(tmp, serverJson());
+        LspManager mgr = new LspManager(settings);
+        try {
+            LspClient client = mgr.clientFor(ws, file);
+            assertEquals("fake", client.name());
+            client.open(file);
+
+            Map<String, Object> def = client.request("textDocument/definition",
+                    Map.of("textDocument", Map.of("uri", file.toUri().toString()),
+                            "position", Map.of("line", 2, "character", 10)), 8_000);
+            assertTrue(def.get("result") instanceof List<?> defs && !defs.isEmpty());
+
+            Map<String, Object> refs = client.request("textDocument/references",
+                    Map.of("textDocument", Map.of("uri", file.toUri().toString()),
+                            "position", Map.of("line", 2, "character", 10),
+                            "context", Map.of("includeDeclaration", true)), 8_000);
+            assertTrue(refs.get("result") instanceof List<?> rs && rs.size() == 2);
+
+            List<Map<String, Object>> diags = client.awaitDiagnostics(file, 5_000);
+            assertNotNull(diags);
+            assertEquals("fake error", diags.get(0).get("message"));
+
+            Map<String, Object> rename = client.request("textDocument/rename",
+                    Map.of("textDocument", Map.of("uri", file.toUri().toString()),
+                            "position", Map.of("line", 2, "character", 10),
+                            "newName", "h"), 8_000);
+            assertTrue(rename.get("result") instanceof Map<?, ?> m && m.containsKey("changes"));
+        } finally {
+            mgr.close();
+        }
+    }
+
+    @Test
+    void missingConfigGivesActionableError() throws Exception {
+        Path ws = Files.createDirectory(tmp.resolve("ws2"));
+        Path file = ws.resolve("A.java");
+        Files.writeString(file, "class A {}\n");
+        SettingsStore settings = store(tmp, "[]");
+        LspManager mgr = new LspManager(settings);
+        try {
+            Exception e = assertThrows(Exception.class, () -> mgr.clientFor(ws, file));
+            assertTrue(e.getMessage().contains("未配置 LSP 服务"));
+        } finally {
+            mgr.close();
+        }
+    }
+
+    @Test
+    void extensionMismatchListsConfiguredServers() throws Exception {
+        Path ws = Files.createDirectory(tmp.resolve("ws3"));
+        Path file = ws.resolve("a.py");
+        Files.writeString(file, "print(1)\n");
+        SettingsStore settings = store(tmp, serverJson());
+        LspManager mgr = new LspManager(settings);
+        try {
+            Exception e = assertThrows(Exception.class, () -> mgr.clientFor(ws, file));
+            assertTrue(e.getMessage().contains("没有匹配该文件扩展名"));
+            assertTrue(e.getMessage().contains("fake"));
+        } finally {
+            mgr.close();
+        }
+    }
+}
