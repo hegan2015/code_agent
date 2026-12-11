@@ -86,11 +86,38 @@ final class PasteTextView: NSTextView {
     var onPasteImage: ((String, String) -> Void)?
 
     override func paste(_ sender: Any?) {
-        if let handler = onPasteImage, let img = Self.pastedImage() {
+        // 剪贴板同时带纯文本时让系统粘文本（Excel/网页整段复制常附带位图），只有
+        // 纯图片剪贴板才转附件区，避免把文字复制误判成插图。
+        if !Self.hasPlainTextOnPasteboard(), let handler = onPasteImage,
+           let img = Self.pastedImage() {
             handler(img.name, "data:\(img.mime);base64," + img.data.base64EncodedString())
             return
         }
         super.paste(sender)
+    }
+
+    /// 纯图片剪贴板时 NSTextView 读不出任何文本类型，会把「粘贴」菜单项/⌘V 校验为
+    /// 禁用，paste(_:) 根本不触发；这里自行放行，事件才能走到上面的覆写。
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSText.paste(_:)), !Self.hasPlainTextOnPasteboard(),
+           Self.hasPasteboardImage() {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    private static func hasPlainTextOnPasteboard() -> Bool {
+        NSPasteboard.general.availableType(from: [.string]) != nil
+    }
+
+    private static func hasPasteboardImage() -> Bool {
+        let pb = NSPasteboard.general
+        if pb.availableType(from: [.tiff, .png]) != nil { return true }
+        let opts: [NSPasteboard.ReadingOptionKey: Any] =
+            [.urlReadingContentsConformToTypes: ["public.image"]]
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL],
+           !urls.isEmpty { return true }
+        return NSImage(pasteboard: pb) != nil
     }
 
     /// 与 attachImages 同口径：5MB 上限、按扩展名定 mime；位图统一转 PNG。
