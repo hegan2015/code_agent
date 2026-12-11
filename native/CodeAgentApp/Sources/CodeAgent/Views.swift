@@ -348,6 +348,7 @@ struct RootView: View {
         .background(DS.bg)
         .sheet(isPresented: state.binding(\.ui.showNew)) { NewSessionSheet(state: state) }
         .sheet(isPresented: state.binding(\.ui.showSettings)) { SettingsSheet(state: state) }
+        .sheet(isPresented: state.binding(\.ui.viewerOpen)) { ImageViewerSheet(state: state) }
         .frame(minWidth: 1040, minHeight: 660)
         .preferredColorScheme(.dark)
         .alert("出错了", isPresented: Binding(get: { state.failure != nil },
@@ -2980,6 +2981,70 @@ struct AskCardView: View {
     }
 }
 
+/// 附图放大面板：应用内查看，不跳系统浏览器；× / Esc 关闭
+private struct ImageViewerSheet: View {
+    let state: AppState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(state.ui.viewerName.isEmpty ? "附图" : state.ui.viewerName)
+                    .font(DS.mono(11, .semibold))
+                    .foregroundStyle(DS.dim)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button { state.ui.viewerOpen = false } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 17))
+                        .foregroundStyle(DS.dim)
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(.cancelAction)
+                .help("关闭（Esc）")
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            ZStack {
+                Color.black
+                content
+            }
+            .frame(minWidth: 480, minHeight: 320)
+        }
+        .frame(minWidth: 560, idealWidth: 960, minHeight: 400, idealHeight: 680)
+        .background(DS.bg)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if state.ui.viewerPath.hasPrefix("data:") {
+            if let img = decodePayload {
+                Image(nsImage: img).resizable().scaledToFit()
+            } else {
+                Text("图片解不开").font(.system(size: 12)).foregroundStyle(DS.dim)
+            }
+        } else if let url = URL(string: state.ui.viewerPath, relativeTo: state.backend.base) {
+            AsyncImage(url: url) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFit()
+                } else if phase.error != nil {
+                    Text("原图加载失败").font(.system(size: 12)).foregroundStyle(DS.dim)
+                } else {
+                    ProgressView().controlSize(.regular)
+                }
+            }
+        } else {
+            Text("图片地址无效").font(.system(size: 12)).foregroundStyle(DS.dim)
+        }
+    }
+
+    private var decodePayload: NSImage? {
+        let raw = state.ui.viewerPath
+        guard let comma = raw.firstIndex(of: ","),
+              let data = Data(base64Encoded: String(raw[raw.index(after: comma)...]),
+                              options: .ignoreUnknownCharacters) else { return nil }
+        return NSImage(data: data)
+    }
+}
+
 struct TimelineRow: View {
     let state: AppState
     let item: TimelineItem
@@ -3127,19 +3192,24 @@ struct TimelineRow: View {
                             .background(DS.bg2)
                     }
                 }
-                .onTapGesture { NSWorkspace.shared.open(url) }
             } else {
                 Color.clear
             }
         }
         .frame(width: 140, height: 96)
+        .contentShape(RoundedRectangle(cornerRadius: DS.rSM, style: .continuous))
+        .onTapGesture {
+            state.ui.viewerPath = path
+            state.ui.viewerName = name
+            state.ui.viewerOpen = true
+        }
         .clipShape(RoundedRectangle(cornerRadius: DS.rSM, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: DS.rSM, style: .continuous)
             .stroke(DS.line2, lineWidth: 1))
-        .help("点开查看原图：" + name)
+        .help("点击放大：" + name)
     }
 
-    private static func decodeDataURL(_ raw: String) -> NSImage? {
+    static func decodeDataURL(_ raw: String) -> NSImage? {
         guard let comma = raw.firstIndex(of: ",") else { return nil }
         guard let data = Data(base64Encoded: String(raw[raw.index(after: comma)...]),
                               options: .ignoreUnknownCharacters) else { return nil }

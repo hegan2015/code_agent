@@ -276,6 +276,10 @@ struct UIState {
     // 每次成功打开预览 +1，目录树据此跟到该文件（自检样本直接赋值 previewPath 不触发）
     var previewOpenSeq = 0
     var pendingImages: [PendingImage] = []
+    // 附图放大面板：path 可为附件 URL 或旧轨迹的 dataURL；端内查看，不跳系统浏览器
+    var viewerPath = ""
+    var viewerName = ""
+    var viewerOpen = false
     var planText = ""
     var fileQuery = ""
     var fileResults: [J] = []

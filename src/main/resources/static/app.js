@@ -1127,9 +1127,8 @@ function attachUserImages(body, images) {
     const name = typeof img === 'string' ? '附图' : (img.name || '附图');
     const link = el('a', 'user-image');
     link.href = url;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    link.title = '新窗口打开原图：' + name;
+    link.title = '点击放大：' + name;
+    link.addEventListener('click', (e) => { e.preventDefault(); openImageViewer(url, name); });
     const im = el('img');
     im.src = url;
     im.alt = name;
@@ -1138,6 +1137,52 @@ function attachUserImages(body, images) {
     strip.appendChild(link);
   });
   if (strip.childElementCount) body.appendChild(strip);
+}
+
+/* 图片灯箱：放大在页内查看，不新开浏览器窗口；Esc / 空白处 / × 关闭 */
+function openImageViewer(url, name) {
+  let ov = $('imgViewer');
+  if (!ov) {
+    ov = el('div', 'img-viewer hidden');
+    ov.id = 'imgViewer';
+    ov.setAttribute('role', 'dialog');
+    ov.setAttribute('aria-modal', 'true');
+    const x = el('button', 'img-viewer-close', '×');
+    x.id = 'imgViewerClose';
+    x.type = 'button';
+    x.title = '关闭（Esc）';
+    const im = el('img', 'img-viewer-img');
+    im.id = 'imgViewerImg';
+    im.alt = '原图';
+    const cap = el('div', 'img-viewer-cap');
+    cap.id = 'imgViewerCap';
+    ov.append(x, im, cap);
+    document.body.appendChild(ov);
+    ov.addEventListener('click', (e) => {
+      if (e.target === ov || e.target === x) closeImageViewer();
+    });
+    /* 捕获阶段拦 Esc：会话的「Esc 中断」在冒泡阶段，灯箱打开时只关灯箱 */
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      const v = $('imgViewer');
+      if (!v || v.classList.contains('hidden')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeImageViewer();
+    }, true);
+  }
+  const im = $('imgViewerImg');
+  im.src = url;
+  im.alt = name || '原图';
+  $('imgViewerCap').textContent = (name || '原图') + ' · 点击空白处或 Esc 关闭';
+  ov.classList.remove('hidden');
+}
+function closeImageViewer() {
+  const ov = $('imgViewer');
+  if (!ov) return;
+  ov.classList.add('hidden');
+  const im = $('imgViewerImg');
+  if (im) im.removeAttribute('src');
 }
 
 /* 子代理回执正文是结构化 JSON：时间线只留标题行与终态，细节以子任务卡为准 */
