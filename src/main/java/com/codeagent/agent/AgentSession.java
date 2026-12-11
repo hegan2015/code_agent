@@ -110,6 +110,8 @@ public class AgentSession {
     public volatile double charToTokenRatio = 0.3;
     public volatile int lastPromptTokens = 0;
     public volatile int lastTotalChars = 0;
+    /** 最近一次预算计算时的历史图片数：校准文本系数时从 usage 里扣掉图片折算 token。 */
+    public volatile int lastImageCount = 0;
 
     public volatile String parentId;
     public volatile AgentSession ownerSession;

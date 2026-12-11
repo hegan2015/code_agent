@@ -209,9 +209,11 @@ public class BuiltinCommands {
         ChatModel model = models.get(ModelCatalog.AUTO.equals(s.modelName)
                 ? router.auxModel(s, occupancy, models.strongDefault(), Set.of())
                 : s.modelName);
-        ContextManager.CompressResult r = context.compressNow(s, ctx, model, system, schemas,
+        /* 阈值分母用会话模型的窗口；auto 时 model 只是摘要候选，窗口可能更小 */
+        int window = context.windowFor(safeModel(lookupModel(s)));
+        ContextManager.CompressResult r = context.compressNow(s, ctx, model, window, system, schemas,
                 skills.l1(s), memory.inject(s), args);
-        BudgetBreakdown b = context.budget(s, system, schemas, skills.l1(s), memory.inject(s));
+        BudgetBreakdown b = context.budget(s, system, schemas, skills.l1(s), memory.inject(s), window);
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("before_tokens", r.before());
         data.put("after_tokens", r.after());
@@ -265,8 +267,10 @@ public class BuiltinCommands {
         if (newRatio >= 0.85) {
             String cur = ModelCatalog.AUTO.equals(s.modelName) || s.modelName == null
                     ? models.strongDefault() : s.modelName;
-            ContextManager.CompressResult r = context.compressNow(s, ctx, models.get(cur),
-                    SystemPrompts.main(s, ctx, "", ""), registry.schemas(ctx), "", "", null);
+            ChatModel curModel = safeModel(cur);
+            ContextManager.CompressResult r = context.compressNow(s, ctx, curModel == null ? target : curModel,
+                    context.windowFor(curModel), SystemPrompts.main(s, ctx, "", ""), registry.schemas(ctx),
+                    "", "", null);
             double after = target.contextWindow() <= 0 ? 0 : (double) r.after() / target.contextWindow();
             if (after >= 0.85) {
                 return Command.Result.fail("切到 " + name + "（窗口 " + target.contextWindow()
@@ -470,11 +474,22 @@ public class BuiltinCommands {
         return ModelCatalog.AUTO.equals(s.modelName) ? models.strongDefault() : s.modelName;
     }
 
+    /** 按名取模型，取不到返回 null（窗口退回全局兜底），调用方自行判空。 */
+    private ChatModel safeModel(String name) {
+        try {
+            return models.get(name);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private Command.Result costCmd(AgentSession s, String args, boolean confirmed) {
         ToolContext ctx = sessions.context(s);
         String system = SystemPrompts.main(s, ctx, skills.l1(s), memory.inject(s));
-        BudgetBreakdown b = context.budget(s, system, registry.schemas(ctx), skills.l1(s), memory.inject(s));
+        ChatModel windowModel = safeModel(lookupModel(s)); // 取不到时 budget 退回全局兜底，不阻断 /cost
+        BudgetBreakdown b = context.budget(s, system, registry.schemas(ctx), skills.l1(s), memory.inject(s),
+                windowModel);
         Map<String, Object> m = new LinkedHashMap<>(cost.summary(s));
         m.put("rounds", s.rounds.get() + " / " + props.getMaxRounds());
         m.put("estimated_tokens", b.total());

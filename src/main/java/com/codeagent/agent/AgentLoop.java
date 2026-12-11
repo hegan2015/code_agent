@@ -186,7 +186,7 @@ public class AgentLoop {
         m.put("queued", s.queue.size());
         m.put("queued_messages", s.queuedMessages());
         m.put("tools_withdrawn", s.toolsWithdrawn);
-        m.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem)));
+        m.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem, windowModel(s))));
         m.put("cost", cost.summary(s));
         m.put("active_ms", s.activeMillis());
         m.put("elapsed_ms", s.elapsedMillis());
@@ -419,20 +419,22 @@ public class AgentLoop {
         ChatModel aux = modelSelector.compactionModel(s, model, occupancy);
 
         distillIncremental(t);
+        /* 阈值分母用会话模型的窗口；aux 只是摘要执行者，窗口可能更小（auto 路由），不能当目标窗口 */
         ContextManager.CompressResult cr =
-                context.compressIfNeeded(s, t.ctx, aux, system, schemas, skillMeta, mem);
-        announceCompaction(t, system, schemas, skillMeta, mem, cr);
+                context.compressIfNeeded(s, t.ctx, aux, context.windowFor(model), system, schemas, skillMeta, mem);
+        announceCompaction(t, system, schemas, skillMeta, mem, cr, model);
         if (cr.rejected()) {
+            int window = context.windowFor(model);
             log.error("compact rejected session={} after={} window={} round={}",
-                    s.id, cr.after(), model.contextWindow(), t.turnRounds);
+                    s.id, cr.after(), window, t.turnRounds);
             error(t.out, ErrorCode.E_CTX_BUDGET_EXCEEDED,
-                    "压缩后仍占窗口 " + pct(cr.after(), model) + "，拒绝开新轮。请用 /clear 或把契约落盘后新开会话。");
+                    "压缩后仍占窗口 " + pct(cr.after(), window) + "，拒绝开新轮。请用 /clear 或把契约落盘后新开会话。");
             t.reason = StopReason.budget_exceeded;
             return null;
         }
 
         system = SystemPrompts.main(s, t.ctx, skillMeta, mem);
-        BudgetBreakdown b = context.budget(s, system, schemas, skillMeta, mem);
+        BudgetBreakdown b = context.budget(s, system, schemas, skillMeta, mem, model);
         log.debug("round session={} round={}/{} tools={} ctx_tokens={}",
                 s.id, t.turnRounds + 1, t.maxRounds, schemas.size(), b.total());
         emitBudgetEvent(t, b);
@@ -458,7 +460,8 @@ public class AgentLoop {
 
     /** 有实际节省、产生摘要或带告警才发压缩卡；零节省的淘汰不进时间线，避免每轮刷屏。 */
     private void announceCompaction(TurnState t, String system, List<Map<String, Object>> schemas,
-                                    String skillMeta, String mem, ContextManager.CompressResult cr) {
+                                    String skillMeta, String mem, ContextManager.CompressResult cr,
+                                    ChatModel model) {
         if (!shouldAnnounceCompaction(cr)) {
             return;
         }
@@ -471,7 +474,7 @@ public class AgentLoop {
         cp.put("after_tokens", cr.after());
         cp.put("summary", cr.summary());
         cp.put("warnings", cr.warnings());
-        cp.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem)));
+        cp.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem, model)));
         /* 压缩保真：需求原文存在轨迹之外的独立文件，压缩后仍能取回才算没丢 */
         String req = Requirements.since(s.workspace, s.id, s.turnStartRound);
         String probe = t.userText.length() > 40 ? t.userText.substring(0, 40) : t.userText;
@@ -2050,9 +2053,18 @@ public class AgentLoop {
         return cr.summary() != null || cr.after() < cr.before();
     }
 
-    private String pct(int tokens, ChatModel model) {
-        int w = model.contextWindow();
-        return w <= 0 ? "未知" : String.format("%.1f%%", tokens * 100.0 / w);
+    private String pct(int tokens, int window) {
+        return window <= 0 ? "未知" : String.format("%.1f%%", tokens * 100.0 / window);
+    }
+
+    /** 快照/展示用：按会话当前实际模型取窗口，auto 或配置缺失时退回全局兜底。 */
+    private ChatModel windowModel(AgentSession s) {
+        String name = s.lastModelUsed != null ? s.lastModelUsed : s.modelName;
+        try {
+            return models.get(name);
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /** 整元提醒节点：跨过新的整数元返回该整数，否则 -1。 */

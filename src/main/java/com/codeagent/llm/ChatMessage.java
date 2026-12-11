@@ -53,14 +53,20 @@ public class ChatMessage {
 
     /** 全口径字符数：含 tool_calls 的 arguments 与图片 dataURL（红线 4）。 */
     public int chars() {
+        int n = textChars();
+        for (String img : images) {
+            n += img == null ? 0 : img.length();
+        }
+        return n;
+    }
+
+    /** 文本口径字符数（不含图片 dataURL）：图片按模型视觉上限折算固定 token，不按 base64 长度。 */
+    public int textChars() {
         int n = content == null ? 0 : content.length();
         if (toolCalls != null) {
             for (ToolCall tc : toolCalls) {
                 n += tc.name.length() + String.valueOf(tc.arguments).length();
             }
-        }
-        for (String img : images) {
-            n += img == null ? 0 : img.length();
         }
         return n;
     }

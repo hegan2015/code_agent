@@ -25,6 +25,7 @@ codeagent:
   # 规划/探索用强模型（能力优先）；留空则取已配 Key 的最高单价模型，未配多档时等同 model
   strong-model: ${CODEAGENT_STRONG_MODEL:}
   max-rounds: 1000
+  # 仅当模型窗口未知时兜底；压缩/拒绝阈值与占用百分比都以当前模型 context_window 为准
   context-window: 128000
   keep-recent: 6
   compact-evict-ratio: 0.70

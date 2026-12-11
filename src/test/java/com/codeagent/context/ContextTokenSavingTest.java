@@ -11,6 +11,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -174,5 +175,76 @@ class ContextTokenSavingTest {
         String onlyLedger = ContextManager.hostTail(s);
         assertTrue(onlyLedger.contains("任务乙"), "步骤清空后仍注入台账");
         assertFalse(onlyLedger.contains("[本轮执行步骤]"), "无步骤时不得出现空步骤段");
+    }
+
+    @Test
+    void imageCountedAsFixedTokensNotBase64Chars() {
+        Path ws = temp.resolve("ws-img");
+        AgentSession s = new AgentSession("s_img", ws, "local-stub");
+        s.history.add(ChatMessage.user("看看这张图", List.of("data:image/png;base64," + "A".repeat(875_000))));
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        BudgetBreakdown b = cm.budget(s, "", java.util.List.of(), "", "");
+
+        assertTrue(b.messages() >= ContextManager.IMAGE_TOKEN_ESTIMATE
+                        && b.messages() < ContextManager.IMAGE_TOKEN_ESTIMATE + 100,
+                "一张图按视觉上限折算固定 token，不得按 87.5 万 base64 字符放大：" + b.messages());
+        assertTrue(b.total() < 5_000, "图片不得再把窗口占满：" + b.total());
+        assertEquals(1, s.lastImageCount);
+    }
+
+    @Test
+    void budgetRatioFollowsGivenWindowNotGlobalFallback() {
+        Path ws = temp.resolve("ws-win");
+        AgentSession s = new AgentSession("s_win", ws, "local-stub");
+        s.charToTokenRatio = 1.0;
+        s.history.add(ChatMessage.user("x".repeat(60_000)));
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        BudgetBreakdown small = cm.budget(s, "", java.util.List.of(), "", "", 128_000);
+        BudgetBreakdown large = cm.budget(s, "", java.util.List.of(), "", "", 1_000_000);
+
+        assertTrue(small.ratio() > 0.4, "128k 窗口下 6 万字符应接近半窗：" + small.ratio());
+        assertTrue(large.ratio() < 0.1, "1M 窗口下同一历史只占几个百分点：" + large.ratio());
+        assertEquals(1_000_000, large.window());
+    }
+
+    @Test
+    void evictDropsOnlyOlderImagesAndKeepsLatest() throws Exception {
+        Path ws = temp.resolve("ws-evict-img");
+        AgentSession s = new AgentSession("s_evict_img", ws, "local-stub");
+        s.history.add(ChatMessage.user("图一", java.util.List.of("data:image/png;base64,AAA")));
+        s.history.add(ChatMessage.user("图二", java.util.List.of("data:image/png;base64,BBB")));
+        s.history.add(ChatMessage.user("图三（最新）", java.util.List.of("data:image/png;base64,CCC")));
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ev.setAccessible(true);
+
+        assertEquals(Boolean.TRUE, ev.invoke(cm, s));
+        assertTrue(s.history.get(0).images.isEmpty());
+        assertTrue(s.history.get(0).content.contains("图片已省略 1 张"));
+        assertTrue(s.history.get(1).images.isEmpty());
+        assertFalse(s.history.get(2).images.isEmpty(), "最新一条用户消息的图片必须保留");
+        assertEquals(1, s.history.get(2).images.size());
+        assertEquals(Boolean.FALSE, ev.invoke(cm, s), "重复淘汰必须幂等");
+    }
+
+    @Test
+    void calibrationSubtractsImageTokensFromTextRatio() {
+        Path ws = temp.resolve("ws-cal");
+        AgentSession s = new AgentSession("s_cal", ws, "local-stub");
+        s.charToTokenRatio = 0.2;
+        s.history.add(ChatMessage.user("x".repeat(1_000),
+                java.util.List.of("data:image/png;base64," + "A".repeat(400_000))));
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        cm.budget(s, "", java.util.List.of(), "", "");
+        assertEquals(1_000 + ContextManager.hostTail(s).length(), s.lastTotalChars,
+                "校准分母只统计文本字符，不把 base64 算进去");
+
+        // 实测 1524 tokens = 500 文本 + 1024 图片：扣除图片后 observed=0.5，EMA 后应为 0.29
+        cm.calibrate(s, 500 + ContextManager.IMAGE_TOKEN_ESTIMATE);
+        assertEquals(0.3 * 0.5 + 0.7 * 0.2, s.charToTokenRatio, 1e-9);
     }
 }

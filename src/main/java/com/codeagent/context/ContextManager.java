@@ -56,6 +56,9 @@ public class ContextManager {
     /** 证据锚点：压缩前从工具结果提取的 file:line，附内容前缀哈希，压缩后仍随宿主尾消息注入。 */
     static final String ANCHOR_KEY = "evidence_anchors";
     static final int ANCHOR_CAP = 20;
+
+    /** 每张图的预算折算：DeepSeek 官方视觉上限 1024 token/图（先缩放再计），各视觉模型同量级。 */
+    public static final int IMAGE_TOKEN_ESTIMATE = 1024;
     private static final java.util.regex.Pattern ANCHOR_LINE =
             java.util.regex.Pattern.compile("(?m)((?:[\\w.\\-]+/)+[\\w.\\-]+\\.[A-Za-z]{1,8}):(\\d+)");
 
@@ -95,13 +98,32 @@ public class ContextManager {
 
     public BudgetBreakdown budget(AgentSession s, String systemPrompt, List<Map<String, Object>> toolSchemas,
                                   String skillMeta, String memory) {
+        return budget(s, systemPrompt, toolSchemas, skillMeta, memory, props.getContextWindow());
+    }
+
+    /** 压缩/预算判定以当前模型真实窗口为准，取不到时才退回全局兜底值。 */
+    public int windowFor(ChatModel model) {
+        int w = model == null ? 0 : model.contextWindow();
+        return w > 0 ? w : props.getContextWindow();
+    }
+
+    public BudgetBreakdown budget(AgentSession s, String systemPrompt, List<Map<String, Object>> toolSchemas,
+                                  String skillMeta, String memory, ChatModel model) {
+        return budget(s, systemPrompt, toolSchemas, skillMeta, memory, windowFor(model));
+    }
+
+    public BudgetBreakdown budget(AgentSession s, String systemPrompt, List<Map<String, Object>> toolSchemas,
+                                  String skillMeta, String memory, int window) {
         int sysChars = len(systemPrompt);
         int toolChars = toolChars(s, toolSchemas);
         int skillChars = len(skillMeta);
         int memChars = len(memory);
         int msgChars;
+        int imageCount;
         synchronized (s.history) {
-            msgChars = s.history.stream().mapToInt(ChatMessage::chars).sum();
+            // 图片 dataURL 按字符计会把一张截图放大成几十万 token；文本走字符估算，图片按视觉上限单独折算。
+            msgChars = s.history.stream().mapToInt(ChatMessage::textChars).sum();
+            imageCount = s.history.stream().mapToInt(m -> m.images.size()).sum();
         }
         // 尾注入台账与步骤只进请求不进历史，但必须计入预算，与真实线上报文一致
         msgChars += len(hostTail(s));
@@ -111,21 +133,22 @@ public class ContextManager {
         int tools = (int) (toolChars * ratio);
         int skills = (int) (skillChars * ratio);
         int mem = (int) (memChars * ratio);
-        int msgs = (int) (msgChars * ratio);
+        int msgs = (int) (msgChars * ratio) + IMAGE_TOKEN_ESTIMATE * imageCount;
         int total = sys + tools + skills + mem + msgs;
-        int window = props.getContextWindow();
         s.lastTotalChars = totalChars;
+        s.lastImageCount = imageCount;
         return new BudgetBreakdown(sys, tools, skills, mem, msgs, total, window,
                 window <= 0 ? 0 : (double) total / window,
                 s.lastPromptTokens > 0 ? "EMA 校准（实测 usage / 全口径字符）" : "保守初值（未校准）");
     }
 
-    /** 用真实 usage 校准系数，分母必须是全口径字符数。 */
+    /** 用真实 usage 校准系数，分母必须是全口径字符数；图片 token 单独扣除，避免 base64 污染文本系数。 */
     public void calibrate(AgentSession s, int promptTokens) {
         if (promptTokens <= 0 || s.lastTotalChars <= 0) {
             return;
         }
-        double observed = (double) promptTokens / s.lastTotalChars;
+        int textTokens = Math.max(0, promptTokens - IMAGE_TOKEN_ESTIMATE * s.lastImageCount);
+        double observed = (double) textTokens / s.lastTotalChars;
         s.charToTokenRatio = 0.3 * observed + 0.7 * s.charToTokenRatio;
         s.lastPromptTokens = promptTokens;
     }
@@ -134,27 +157,28 @@ public class ContextManager {
                                  String summary, List<String> warnings) {
     }
 
-    public CompressResult compressIfNeeded(AgentSession s, ToolContext ctx, ChatModel model,
+    /** window 为会话模型的窗口（阈值分母）；model 仅用于生成摘要与记账，两者可能不同（auto 路由）。 */
+    public CompressResult compressIfNeeded(AgentSession s, ToolContext ctx, ChatModel model, int window,
                                            String systemPrompt, List<Map<String, Object>> toolSchemas,
                                            String skillMeta, String memory) {
-        return compress(s, ctx, model, systemPrompt, toolSchemas, skillMeta, memory, false, null);
+        return compress(s, ctx, model, window, systemPrompt, toolSchemas, skillMeta, memory, false, null);
     }
 
     /** /compact：跳过阈值判断立即压缩，可带聚焦指示。 */
-    public CompressResult compressNow(AgentSession s, ToolContext ctx, ChatModel model,
+    public CompressResult compressNow(AgentSession s, ToolContext ctx, ChatModel model, int window,
                                       String systemPrompt, List<Map<String, Object>> toolSchemas,
                                       String skillMeta, String memory, String focus) {
-        return compress(s, ctx, model, systemPrompt, toolSchemas, skillMeta, memory, true, focus);
+        return compress(s, ctx, model, window, systemPrompt, toolSchemas, skillMeta, memory, true, focus);
     }
 
-    private CompressResult compress(AgentSession s, ToolContext ctx, ChatModel model,
+    private CompressResult compress(AgentSession s, ToolContext ctx, ChatModel model, int window,
                                     String systemPrompt, List<Map<String, Object>> toolSchemas,
                                     String skillMeta, String memory, boolean force, String focus) {
         CompactSettings cfg = CompactSettings.resolve(settings, s.workspace,
                 props.getCompactEvictRatio(), props.getCompactSummaryRatio());
         bus.markMerged(s.id, false);
         List<String> warnings = new ArrayList<>();
-        BudgetBreakdown b = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
+        BudgetBreakdown b = budget(s, systemPrompt, toolSchemas, skillMeta, memory, window);
         int before = b.total();
         // enabled=false 只关自动压缩；force（手动 /compact）是用户显式命令，优先于开关
         if (!force && !cfg.enabled()) {
@@ -191,7 +215,7 @@ public class ContextManager {
 
         boolean evicted = evict(s);
         captureAnchors(s, ctx);
-        BudgetBreakdown afterEvict = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
+        BudgetBreakdown afterEvict = budget(s, systemPrompt, toolSchemas, skillMeta, memory, window);
         if (!force && afterEvict.ratio() < cfg.summaryRatio()) {
             if (afterEvict.ratio() >= props.getCompactRejectRatio()) {
                 return new CompressResult(true, evicted, "evict", before, afterEvict.total(), null, warnings);
@@ -264,7 +288,7 @@ public class ContextManager {
         }
         // 摘要后旧正文全部不在历史里：读状态随之失效，后续重读必须返回全文
         s.readState.clear();
-        BudgetBreakdown after = budget(s, systemPrompt, toolSchemas, skillMeta, memory);
+        BudgetBreakdown after = budget(s, systemPrompt, toolSchemas, skillMeta, memory, window);
         bus.markMerged(s.id, mergedPrevious);
         return new CompressResult(after.ratio() >= props.getCompactRejectRatio(), true, "summary",
                 before, after.total(), summary, warnings);
@@ -405,9 +429,32 @@ public class ContextManager {
         }
     }
 
-    /** 分级淘汰（§4.4）。用户消息与 assistant 结论永不淘汰；失败 Bash 输出不淘汰。 */    private boolean evict(AgentSession s) {
+    /**
+     * 分级淘汰（§4.4）。用户文本与 assistant 结论永不淘汰；失败 Bash 输出不淘汰。
+     * 例外：历史图片载荷只保最近一条用户消息，旧图降为占位文本（图片每轮都会随请求重发，
+     * 且压缩后仍留在 keep-recent 里会永久占窗）。
+     */
+    private boolean evict(AgentSession s) {
         boolean changed = false;
         synchronized (s.history) {
+            int lastUserImage = -1;
+            for (int i = 0; i < s.history.size(); i++) {
+                ChatMessage m = s.history.get(i);
+                if ("user".equals(m.role) && !m.images.isEmpty()) {
+                    lastUserImage = i;
+                }
+            }
+            for (int i = 0; i < s.history.size(); i++) {
+                ChatMessage m = s.history.get(i);
+                if (i == lastUserImage || !"user".equals(m.role) || m.images.isEmpty()) {
+                    continue;
+                }
+                int dropped = m.images.size();
+                m.images.clear();
+                String mark = "[图片已省略 " + dropped + " 张：历史图片不随上下文重发，需要重看请重新粘贴]";
+                m.content = (m.content == null || m.content.isBlank()) ? mark : m.content + "\n" + mark;
+                changed = true;
+            }
             // 先建 tool_use_id → ToolCall 索引：原来每条 tool 消息都向前回溯，长历史每轮 O(n²)
             Map<String, ToolCall> callById = new HashMap<>();
             for (ChatMessage h : s.history) {
