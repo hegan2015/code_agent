@@ -4,11 +4,11 @@
 
 产品默认模型为 **`deepseek-flash`**（真实 OpenAI 兼容模型，需要 Key 与外网）；`local-stub` 是隐藏的**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 的离线演示和自动化验收。
 
-> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、本轮步骤、项目规则、浏览器工具、会话级工作树隔离、任务台账、客户端秒开与续传、方案选型提问卡 12 项增量能力均已实现（F01-F25）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，智能性增强批次（结构化诊断、影响面、测试映射、检索基准、规格确认卡、子 Agent 回执核对）后全量单测 168/168 全绿；结构感知分块、类型感知影响面、AUTO 自动验收、子 Agent 回执失败自动修复、提示型事件时间线渲染、评测失败归因/抖动分析批次后全量单测 173/173 全绿，另作隔离实例 API E2E 与真实 Chrome 复验；**智能增强 18 项（F26-F28）四批完成后全量单测 198/198 全绿**，含 RRF 检索融合、符号上下文、模块地图、压缩证据锚点、AUTO 验收修复环、写前基线、验收契约闭环、子 Agent 引用直证、并行探索、修复路由、模型重试、PLAN 三件套、评测断言扩展、LSP CodeIntel、RenameSymbol、会话蒸馏；**确认打扰优化批次（ANALYZE 意图、规格卡收紧、提问卡限流、90s 首选项超时、计划卡抑制、`result.confirm` 打扰度指标）后全量单测 201/201 全绿，并按新规放宽 AUTO 生成目录清理与 `./mvnw` 构建包装器审批。**
+> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、本轮步骤、项目规则、浏览器工具、会话级工作树隔离、任务台账、客户端秒开与续传、方案选型提问卡 12 项增量能力均已实现（F01-F25）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，智能性增强批次（结构化诊断、影响面、测试映射、检索基准、规格确认卡、子 Agent 回执核对）后全量单测 168/168 全绿；结构感知分块、类型感知影响面、AUTO 自动验收、子 Agent 回执失败自动修复、提示型事件时间线渲染、评测失败归因/抖动分析批次后全量单测 173/173 全绿，另作隔离实例 API E2E 与真实 Chrome 复验；**智能增强 18 项（F26-F28）四批完成后全量单测 198/198 全绿**，含 RRF 检索融合、符号上下文、模块地图、压缩证据锚点、AUTO 验收修复环、写前基线、验收契约闭环、子 Agent 引用直证、并行探索、修复路由、模型重试、PLAN 三件套、评测断言扩展、LSP CodeIntel、RenameSymbol、会话蒸馏；**确认打扰优化批次（ANALYZE 意图、规格卡收紧、提问卡限流、90s 首选项超时、计划卡抑制、`result.confirm` 打扰度指标）后全量单测 201/201 全绿，并按新规放宽 AUTO 生成目录清理与 `./mvnw` 构建包装器审批。** 最新批次：**对齐 Qoder 六项智能化优化**（记忆两段式注入、chunk 级 RRF、ripgrep 快路径、验收证据复用、按意图裁剪工具表、团队最短交付路径）与**原生客户端图片粘贴**已交付；**P2 三项**（多模态图片全链路接通、LSP didChange 增量同步、wiki-plan 知识预干预）完成后**全量单测 246/246 全绿（45 套件，0 失败 0 跳过）**，另作隔离实例冒烟 2/2、图片 wire 报文与权威事实注入实测。
 
 ---
 
-## 1 优化历程（2026-11-27 ～ 12-11，共 119 个提交）
+## 1 优化历程（2026-11-27 ～ 12-11，共 123 个提交）
 
 ### 阶段一：从设计到可用（11-27 ～ 11-29）
 
@@ -44,6 +44,8 @@
 | 12-09 | 收尾轮预算 + 阻塞熔断（止损长会话跑偏）；提交 / 推送类请求限定为 git 状态核对、不读源码；**结构化提问卡**（Web 可点选作答）；检索与影响分析增强、**编辑后自动验收**、子代理回执自修复；评测支持归因与稳定性对比；AUTO 下转义 / heredoc 按字面量判定 |
 | 12-10 | 子代理 / 团队回执空闲自动续跑；**智能增强 F26-F28**：三路 RRF 检索融合、AUTO 验收修复环、LSP CodeIntel 与跨文件 RenameSymbol、会话蒸馏（单测 198/198）；只读定位改**能力优先并硬拦 Bash**；**可靠性 / 路由 / 评测闭环 22 项**：能力画像（实测通过率）优先、健康度滑窗冷却、轮内模型固定、空答复重试、结果带 models_used/verify/stage、只读污染与引用真实性校验、CodebaseWiki 等 |
 | 12-11 | AgentLoop 轮次循环拆分为阶段方法与独立职责类；**计划自述驱动预算与行为验证**：工具预算从固定次数上限改为「无新证据」止损，问答类不再降档；**写任务便宜档起步、欠费模型换候选、未配 Key 模型可见并禁用**；宿主证据预取（混合检索写证据包）使**实测问答轮次 37→7、成本 $0.43→$0.098** |
+| 12-11 | **对齐 Qoder 六项智能化优化**：记忆两段式注入（总览 + 固定召回，正文经 `MemorySearch` 按需取）、SemanticSearch **chunk 级 RRF**（`path#start-line` 定位）、Grep **系统 ripgrep 快路径**（不可用自动回退 Java 引擎）、验收证据**同命令同工作区复用**（`rerun` 可强制重跑）、工具表按 TurnPlan kind 裁剪、团队 lead **最短交付路径** kickoff；蒸馏幂等（seenPairs 去重）并在压缩前增量沉淀、台账无验收命令禁止 completed；**原生客户端输入框支持粘贴图片** |
+| 12-11 | **P2 三项**：多模态图片全链路接通（提交 → 队列/插话 → 历史 → OpenAI `image_url` parts；非视觉模型 wire 显式降级说明，提交带图直接 400 拒绝不静默丢弃）；LSP **didChange 版本化增量同步**替代重新 didOpen（写后 invalidate 即推全文，诊断缓存先清后通知防竞态）；**wiki-plan 知识预干预**（`.codeagent/wiki-plan.json` 权威事实/大纲/模块说明/备注，CodebaseWiki `init_plan` 出模板不覆盖、生成时应用计划，权威事实预注入证据包、检索为空也注入）。全量单测 **246/246 全绿**（45 套件），隔离实例冒烟 2/2、wire 报文与权威事实注入实测通过 |
 
 ### 贯穿始终的五条优化主线
 
@@ -51,7 +53,7 @@
 2. **性能**：流式渲染 CPU -35%、首屏提速、diff 去重复计算、写锁粒度缩小并发提升。
 3. **可靠性**：台账闸门 + 验收证据、自动验收修复环、子代理回执自修复、阻塞熔断、断线重连不重复回放。
 4. **体验**：Qoder 式时间线 / 队列 / 插队 / 步骤折叠、审批打扰持续降低、结构化提问卡。
-5. **评测闭环**：验收脚本（95 → 198 → 214 条单测全绿）→ 逐题基线、pass@1 与引用直证断言、稳定性对比与归因。
+5. **评测闭环**：验收脚本（95 → 198 → 214 → 246 条单测全绿）→ 逐题基线、pass@1 与引用直证断言、稳定性对比与归因。
 
 ---
 
@@ -81,7 +83,7 @@ open http://127.0.0.1:8104
 
 ## 3 界面与交互
 
-- **终端体验**：流式输出、思考折叠、Markdown 渲染、`@` 文件补全、`/` 命令补全、长粘贴折叠、历史输入召回、图片附件（需视觉模型）。
+- **终端体验**：流式输出、思考折叠、Markdown 渲染、`@` 文件补全、`/` 命令补全、长粘贴折叠、历史输入召回、图片附件（Web 选择/粘贴，原生客户端支持直接粘贴截图；需视觉模型，非视觉模型提交带图会被明确拒绝）。
 - **待发送队列**：运行中继续输入会进入输入框上方的独立托盘，显示顺序、普通/插话执行时机，支持原地「编辑」「保存」「取消」和单条「移除」；普通项可一键「插队」提升为 HIGH，在下一轮次边界提前执行。编辑保留顺序与优先级，消息真正出队后才进入对话流。普通消息在本轮结束后执行，HIGH 消息在轮次边界插入。
 - **工具与执行进度**：工具调用在执行时间线内压缩为紧凑动作行（中文动作名 + 文件 chip/命令/参数摘要），思考收尾为「已思考 · 摘要 · N秒」；整轮只有一条执行时间线，assistant 说明穿插在轮次之间、不随叙述切断；文件修改按 Agent 轮次生成扁平文件步骤（标题 `轮次 N/M`，段头显示该轮耗时），显示修改文件数与同路径净增删，支持每次修改独立对比、路径跳转预览与明细折叠；底部结果栏首位显示「步骤 x/y」（本轮到过 TodoList 时），后跟本轮文件数与净增删（轮次只在时间线内显示），点开「本轮概览」可看步骤清单与聚合文件列表（文件行标注「修改 / 新增」）；窄屏（≤720px）结果栏改为两行，首行步骤进度 + 净增删 + 状态，次行文件数整行展示。
 - **会话隔离**：输入区勾选「隔离」后新建的会话在独立 git 工作树中工作，主工作区保持原样；顶栏「🌿 工作树」按钮显示分支、未提交改动与未合并提交数，菜单可「合并到主工作区」或「丢弃工作树…」（不干净时二次确认）。工作区尚不是 git 仓库时会提示一键初始化。
@@ -107,7 +109,7 @@ open http://127.0.0.1:8104
 
 | 文档 | 内容 | 什么时候读 |
 |---|---|---|
-| [docs/功能说明.md](docs/功能说明.md) | 24 项能力逐项的「用户怎么用 → 系统行为 → 边界 → 验收」与优化交付清单 | 想知道能干什么、确认功能是否已交付 |
+| [docs/功能说明.md](docs/功能说明.md) | 35 项能力（F01-F35）逐项的「用户怎么用 → 系统行为 → 边界 → 验收」与优化交付清单 | 想知道能干什么、确认功能是否已交付 |
 | [docs/架构设计.md](docs/架构设计.md) | 3 内核 + 扩展点、模块划分、核心接口、Turn 时序、选型 tradeoff、原型 vs 生产差距、红线 | 动手前必读，尤其 §11 红线 |
 | [docs/详细设计.md](docs/详细设计.md) | 工具 schema、SSE 事件与错误码、会话恢复与归档、权限链、五闸、记忆、Skill、命令、Hook、MCP、SubAgent、Worktree、Teams | 写代码时逐节对照 |
 | [docs/操作手册.md](docs/操作手册.md) | 启停、接 DeepSeek、Web 页面、审批、命令、curl、运维、验收、故障排查 | 拿到仓库要跑起来/用时 |
@@ -117,7 +119,7 @@ open http://127.0.0.1:8104
 
 ---
 
-## 5 已实现的 28 项能力
+## 5 已实现的 31 项能力
 
 | # | 能力 | 落地位置 |
 |---|---|---|
@@ -130,7 +132,7 @@ open http://127.0.0.1:8104
 | 7 | Hooks（内部 Bean + 外部进程同总线） | `hook/` |
 | 8 | 五层纵深权限防御 + 审批宿主 | `permission/` |
 | 9 | 全口径预算 / 压缩 / 成本核算 / 磁盘配额 / 活跃时长闸 | `context/` |
-| 10 | 跨会话记忆（用户级 + 项目级，索引自动注入） | `memory/` |
+| 10 | 跨会话记忆（用户级 + 项目级，两段式注入：总览 + 固定召回，正文经 MemorySearch 按需检索） | `memory/`、`tool/builtin/MemorySearchTool` |
 | 11 | SubAgent 派发（类型工具集 / 深度 / 并发闸 / 结构化回执） | `subagent/` |
 | 12 | Git Worktree 隔离（磁盘预检 / 冲突预测 / 不自动 merge） | `subagent/WorktreeManager` |
 | 13 | Agent Teams（owns 边界 / 消息总线 / 环路防护 / 构建锁 / 总量闸） | `team/` |
@@ -148,7 +150,10 @@ open http://127.0.0.1:8104
 | 25 | 方案选型提问卡（AskUserQuestion：对话内单选/多选卡，作答唤醒阻塞轮次，Web + 原生） | `question/`、`tool/builtin/AskUserQuestionTool`、`web/ApiController`、`static/app.js`、`native/CodeAgentApp` |
 | 26 | 检索融合与上下文增强（RRF 三路融合 / SymbolSearch context / ModuleMap / 压缩证据锚点 / schema 稳定排序） | `index/Fusion`、`index/ModuleIndex`、`tool/builtin/SemanticSearchTool`、`tool/builtin/SymbolSearchTool`、`tool/builtin/ModuleMapTool`、`context/ContextManager`、`tool/ToolRegistry` |
 | 27 | 执行闭环增强（AUTO 验收修复环 / 写前基线 / 验收契约闭环 / 引用直证 / 并行探索 / repair 路由 / 模型重试 / PLAN 三件套 / 评测断言） | `agent/AgentLoop`、`agent/SystemPrompts`、`subagent/SubAgentRunner`、`llm/ModelRouter`、`llm/OpenAiCompatChatModel`、`scripts/ab_bench.py` |
-| 28 | 代码智能与会话蒸馏（LSP CodeIntel / RenameSymbol 安全重构 / DistillStore 修复经验沉淀） | `lsp/`、`tool/builtin/CodeIntelTool`、`tool/builtin/RenameSymbolTool`、`distill/DistillStore`、`checkpoint/CheckpointService` |
+| 28 | 代码智能与会话蒸馏（LSP CodeIntel / didChange 版本化增量同步 / RenameSymbol 安全重构 / DistillStore 修复经验幂等沉淀） | `lsp/`、`tool/builtin/CodeIntelTool`、`tool/builtin/RenameSymbolTool`、`distill/DistillStore`、`checkpoint/CheckpointService` |
+| 29 | 可靠性与评测闭环 F29-F33（能力画像路由 / 健康度冷却 / 只读污染与引用校验 / 规格产物与验收摘要 / CodebaseWiki 与自动约束记忆 / 多根工作区 / 评测门禁） | `llm/ModelRouter`、`agent/AgentLoop`、`tool/builtin/CodebaseWikiTool`、`memory/`、`scripts/ab_bench.py`、`scripts/bench_ci.sh` |
+| 30 | 多模态图片理解 F34（提交/队列/插话/历史全链路带图，视觉模型 wire 为 OpenAI `image_url` parts；非视觉模型显式降级 + 提交 400 拒绝；原生客户端粘贴截图） | `llm/ChatMessage`、`llm/OpenAiCompatChatModel`、`agent/SessionManager`、`agent/AgentLoop`、`native/CodeAgentApp` |
+| 31 | 知识预干预 F35（`.codeagent/wiki-plan.json` 权威事实/大纲/模块说明/备注；CodebaseWiki `init_plan` 模板与计划应用；权威事实预注入证据包） | `index/WikiPlan`、`tool/builtin/CodebaseWikiTool`、`agent/AgentLoop` |
 
 ### 不变量（改代码前先读）
 

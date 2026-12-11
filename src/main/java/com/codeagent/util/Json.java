@@ -20,6 +20,15 @@ public final class Json {
         }
     }
 
+    /** 人读人改的落盘产物（计划模板等）用缩进格式。 */
+    public static String writePretty(Object o) {
+        try {
+            return MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(o);
+        } catch (Exception e) {
+            throw new IllegalStateException("JSON 序列化失败: " + e.getMessage(), e);
+        }
+    }
+
     public static Object read(String s) {
         try {
             return MAPPER.readValue(s, Object.class);

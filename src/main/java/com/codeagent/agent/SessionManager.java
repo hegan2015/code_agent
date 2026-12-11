@@ -215,7 +215,7 @@ public class SessionManager {
                 id, expanded.length(), images == null ? 0 : images.size(), !started,
                 highPriority ? "HIGH" : "NORMAL");
         if (!started) {
-            AgentSession.UserInput input = AgentSession.UserInput.queued(expanded, highPriority, List.of());
+            AgentSession.UserInput input = AgentSession.UserInput.queued(expanded, highPriority, images);
             ack.put("queue_id", input.id());
             s.queue.add(input);
             bus.emit(id, "user_message", Map.of("queue_id", input.id(), "text", expanded, "queued", true,
@@ -225,9 +225,10 @@ public class SessionManager {
         }
         bus.emit(id, "user_message", Map.of("text", expanded, "queued", false));
         String finalText = expanded;
+        List<String> finalImages = images == null ? List.of() : List.copyOf(images);
         pool.submit(() -> {
             try {
-                runTurns(s, finalText);
+                runTurns(s, finalText, finalImages);
             } finally {
                 s.endLoop();
                 pumpQueue(s);
@@ -237,11 +238,17 @@ public class SessionManager {
     }
 
     private void runTurns(AgentSession s, String first) {
+        runTurns(s, first, List.of());
+    }
+
+    private void runTurns(AgentSession s, String first, List<String> firstImages) {
         String next = first;
+        List<String> nextImages = firstImages;
         while (next != null && !s.cancelled.get()) {
-            loop.getObject().run(s, next);
+            loop.getObject().run(s, next, nextImages);
             AgentSession.UserInput queued = s.queue.poll();
             next = queued == null ? null : queued.text();
+            nextImages = queued == null ? List.of() : queued.images();
             if (queued != null) {
                 emitDequeued(s, queued);
             }
@@ -290,7 +297,7 @@ public class SessionManager {
                         break;
                     }
                     emitDequeued(s, queued);
-                    loop.getObject().run(s, queued.text());
+                    loop.getObject().run(s, queued.text(), queued.images());
                 }
             } finally {
                 s.endLoop();

@@ -5,12 +5,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** 会话消息。role: system | user | assistant | tool。 */
+/** 会话消息。role: system | user | assistant | tool。images 为 dataURL 列表，仅 user 消息携带。 */
 public class ChatMessage {
     public String role;
     public String content;
     public String toolUseId;
     public List<ToolCall> toolCalls = new ArrayList<>();
+    public List<String> images = new ArrayList<>();
 
     public ChatMessage() {
     }
@@ -28,6 +29,14 @@ public class ChatMessage {
         return new ChatMessage("user", text);
     }
 
+    public static ChatMessage user(String text, List<String> images) {
+        ChatMessage m = new ChatMessage("user", text);
+        if (images != null) {
+            m.images.addAll(images);
+        }
+        return m;
+    }
+
     public static ChatMessage assistant(String text) {
         return new ChatMessage("assistant", text);
     }
@@ -42,13 +51,16 @@ public class ChatMessage {
         return toolCalls != null && !toolCalls.isEmpty();
     }
 
-    /** 全口径字符数：含 tool_calls 的 arguments（红线 4）。 */
+    /** 全口径字符数：含 tool_calls 的 arguments 与图片 dataURL（红线 4）。 */
     public int chars() {
         int n = content == null ? 0 : content.length();
         if (toolCalls != null) {
             for (ToolCall tc : toolCalls) {
                 n += tc.name.length() + String.valueOf(tc.arguments).length();
             }
+        }
+        for (String img : images) {
+            n += img == null ? 0 : img.length();
         }
         return n;
     }
@@ -67,6 +79,9 @@ public class ChatMessage {
             }
             m.put("tool_calls", calls);
         }
+        if (!images.isEmpty()) {
+            m.put("images", new ArrayList<>(images));
+        }
         return m;
     }
 
@@ -78,6 +93,13 @@ public class ChatMessage {
         if (calls instanceof List<?> list) {
             for (Object o : list) {
                 msg.toolCalls.add(ToolCall.fromMap((Map<String, Object>) o));
+            }
+        }
+        if (m.get("images") instanceof List<?> imgs) {
+            for (Object o : imgs) {
+                if (o instanceof String s) {
+                    msg.images.add(s);
+                }
             }
         }
         return msg;

@@ -215,7 +215,11 @@ public class AgentLoop {
     // ==================== 轮次编排 ====================
 
     public Turn run(AgentSession s, String userText) {
-        TurnState t = new TurnState(s, userText, bus.listener(s.id), props.getMaxRounds());
+        return run(s, userText, List.of());
+    }
+
+    public Turn run(AgentSession s, String userText, List<String> images) {
+        TurnState t = new TurnState(s, userText, images, bus.listener(s.id), props.getMaxRounds());
         prepareTurn(t);
         try {
             beginTurn(t);
@@ -272,7 +276,7 @@ public class AgentLoop {
             t.pollutionBefore = gitStatusSnapshot(s.root());
         }
 
-        ChatMessage user = ChatMessage.user(t.userText);
+        ChatMessage user = ChatMessage.user(t.userText, t.images);
         s.history.add(user);
         store.recordMessage(s, user, "u_" + shortId());
         // 逐字存档：摘要压缩会物理删历史，需求原文必须另有可靠通道
@@ -612,22 +616,38 @@ public class AgentLoop {
         if (t.latchKind == TurnPlan.Kind.COMMIT || t.latchKind == TurnPlan.Kind.REPORT) {
             return;
         }
+        // wiki_plan 式知识预干预：用户维护的权威事实先于检索结论注入，检索为空也照样到达现场
+        String facts = com.codeagent.index.WikiPlan.factsBlock(s.workspace);
         Tool search = registry.find(t.ctx, "SemanticSearch");
         if (search == null) {
+            if (!facts.isEmpty()) {
+                injectEvidencePack(t, facts);
+            }
             return;
         }
         s.extra.put("evidence_pack_done", true);
         ToolResult r = runPrefetch(search, t.ctx, t.userText.strip());
-        if (r == null) {
+        String searchBody = "";
+        if (r != null && r.ok && !r.text.contains("[无结果]")) {
+            searchBody = r.text;
+        }
+        if (facts.isEmpty() && searchBody.isEmpty()) {
+            if (r != null) {
+                s.extra.put("evidence_pack_empty", true);
+                bus.emit(s.id, "evidence_pack", Map.of("round", 0, "chars", 0, "escalate", false));
+            }
             return;
         }
-        if (!r.ok || r.text.contains("[无结果]")) {
-            s.extra.put("evidence_pack_empty", true);
-            bus.emit(s.id, "evidence_pack", Map.of("round", 0, "chars", 0, "escalate", false));
-            return;
+        String body = facts.isEmpty() ? searchBody
+                : (searchBody.isEmpty() ? facts : facts + "\n\n" + searchBody);
+        injectEvidencePack(t, body);
+    }
+
+    private void injectEvidencePack(TurnState t, String body) {
+        AgentSession s = t.s;
+        if (body.length() > EVIDENCE_PACK_CHARS) {
+            body = body.substring(0, EVIDENCE_PACK_CHARS) + "\n…（已截断）";
         }
-        String body = r.text.length() <= EVIDENCE_PACK_CHARS
-                ? r.text : r.text.substring(0, EVIDENCE_PACK_CHARS) + "\n…（已截断）";
         ChatMessage msg = ChatMessage.user(SystemPrompts.EVIDENCE_PACK_HEADER + "\n" + body);
         s.history.add(msg);
         store.recordMessage(s, msg, "u_" + shortId());
@@ -1350,7 +1370,7 @@ public class AgentLoop {
             return false;
         });
         for (AgentSession.UserInput u : high) {
-            ChatMessage m = ChatMessage.user(u.text());
+            ChatMessage m = ChatMessage.user(u.text(), u.images());
             s.history.add(m);
             store.recordMessage(s, m, "u_" + shortId());
             // 插队也是用户原话：进逐字档案，压缩删历史后仍能原样回填；系统回执不算需求原文

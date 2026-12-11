@@ -17,7 +17,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -39,10 +38,14 @@ public class LspClient implements AutoCloseable {
     private final AtomicLong ids = new AtomicLong();
     private final Map<Long, CompletableFuture<Map<String, Object>>> pending = new ConcurrentHashMap<>();
     private final Map<String, List<Map<String, Object>>> diagnosticsByUri = new ConcurrentHashMap<>();
-    private final List<String> opened = new CopyOnWriteArrayList<>();
+    /** 已打开文档的版本与上次同步全文：didChange 全量增量同步的依据。 */
+    private final Map<String, Doc> docs = new ConcurrentHashMap<>();
     private final Thread reader;
     private volatile boolean closed;
     private volatile String lastError;
+
+    private record Doc(int version, String text) {
+    }
 
     public LspClient(String name, List<String> command, Path root) throws IOException {
         this.name = name;
@@ -77,7 +80,7 @@ public class LspClient implements AutoCloseable {
                                 "references", Map.of(),
                                 "rename", Map.of(),
                                 "publishDiagnostics", Map.of(),
-                                "synchronization", Map.of("didOpen", true))));
+                                "synchronization", Map.of("didOpen", true, "didChange", true))));
         Map<String, Object> resp = request("initialize", params, timeoutMs);
         if (resp.get("error") != null) {
             throw new IOException("initialize 被拒绝：" + Json.write(resp.get("error")));
@@ -106,20 +109,51 @@ public class LspClient implements AutoCloseable {
         write(Map.of("jsonrpc", "2.0", "method", method, "params", params));
     }
 
-    /** 首次打开文件发送 didOpen（全文快照）；重复调用不重复发送。 */
+    /** 首次打开文件发送 didOpen（全文快照）；已打开则走 didChange 同步最新内容。 */
     public void open(Path file) throws IOException {
         String uri = file.toUri().toString();
-        if (opened.contains(uri)) {
+        if (docs.containsKey(uri)) {
+            sync(file);
             return;
         }
         String text = Files.readString(file, StandardCharsets.UTF_8);
         notify("textDocument/didOpen", Map.of("textDocument", Map.of(
                 "uri", uri, "languageId", languageId(file), "version", 1, "text", text)));
-        opened.add(uri);
+        docs.put(uri, new Doc(1, text));
     }
 
+    /** 已打开文档内容变化时发 textDocument/didChange（全量文本增量），并清旧诊断等新推送。 */
+    public void sync(Path file) throws IOException {
+        String uri = file.toUri().toString();
+        Doc doc = docs.get(uri);
+        if (doc == null) {
+            return;
+        }
+        String text = Files.readString(file, StandardCharsets.UTF_8);
+        if (text.equals(doc.text())) {
+            return;
+        }
+        int version = doc.version() + 1;
+        // 先清旧诊断再发通知：避免服务端新推送抢在清理之前到达又被抹掉
+        diagnosticsByUri.remove(uri);
+        notify("textDocument/didChange", Map.of(
+                "textDocument", Map.of("uri", uri, "version", version),
+                "contentChanges", List.of(Map.of("text", text))));
+        docs.put(uri, new Doc(version, text));
+    }
+
+    /** 文件被写后同步：已打开的推 didChange；读不到（被删/移动）则忘掉文档，下次重新 didOpen。 */
     public void changed(Path file) {
-        opened.remove(file.toUri().toString());
+        String uri = file.toUri().toString();
+        if (!docs.containsKey(uri)) {
+            return;
+        }
+        try {
+            sync(file);
+        } catch (IOException e) {
+            docs.remove(uri);
+            diagnosticsByUri.remove(uri);
+        }
     }
 
     /** 等该文件第一次 publishDiagnostics；服务端主动推空列表也算已诊断。 */

@@ -39,7 +39,7 @@ class ReceiptDeliveryTest {
     void idleSessionIsWokenByReceiptWithoutUserMessage() throws Exception {
         Fixture f = new Fixture();
         CountDownLatch ran = new CountDownLatch(1);
-        when(f.loop.run(any(), anyString())).thenAnswer(call -> {
+        when(f.loop.run(any(), anyString(), any())).thenAnswer(call -> {
             ran.countDown();
             return new AgentLoop.Turn(StopReason.completed, "ok", 1);
         });

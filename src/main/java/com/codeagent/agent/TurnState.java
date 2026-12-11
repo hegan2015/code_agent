@@ -24,6 +24,8 @@ final class TurnState {
     // —— 构造后不变 ——
     final AgentSession s;
     final String userText;
+    /** 本条用户输入携带的图片 dataURL（多模态），随用户消息进 wire。 */
+    final List<String> images;
     final AgentEventListener out;
     final ToolContext ctx;
     final int maxRounds;
@@ -86,8 +88,13 @@ final class TurnState {
     final List<DistillStore.Observed> toolLog = new ArrayList<>();
 
     TurnState(AgentSession s, String userText, AgentEventListener out, int defaultMaxRounds) {
+        this(s, userText, List.of(), out, defaultMaxRounds);
+    }
+
+    TurnState(AgentSession s, String userText, List<String> images, AgentEventListener out, int defaultMaxRounds) {
         this.s = s;
         this.userText = userText;
+        this.images = images == null ? List.of() : List.copyOf(images);
         this.out = out;
         this.ctx = new ToolContext(s, s.root(), s.additionalDirectories);
         this.maxRounds = s.extra.get("max_rounds") instanceof Number n ? n.intValue() : defaultMaxRounds;

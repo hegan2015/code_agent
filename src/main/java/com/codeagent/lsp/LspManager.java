@@ -137,7 +137,7 @@ public class LspManager {
         }
     }
 
-    /** 文件被写后让连接下次重新 didOpen。 */
+    /** 文件被写后同步连接：已打开的文档推 didChange（未打开的不动，下次 open 自然带最新全文）。 */
     public void invalidate(Path workspace, Path file) {
         if (workspace == null || file == null) {
             return;

@@ -69,6 +69,21 @@ class AgentSessionQueueTest {
         assertEquals("HIGH", item.get("priority"));
     }
 
+    @Test
+    void queuedImagesSurviveEditAndPromotion() {
+        AgentSession session = session();
+        List<String> images = List.of("data:image/png;base64,aGk=");
+        AgentSession.UserInput input = AgentSession.UserInput.queued("看图", false, images);
+        session.queue.add(input);
+        assertEquals(images, input.images());
+
+        session.updateQueued(input.id(), "看图（改）");
+        session.promoteQueued(input.id());
+        assertEquals(images, input.images(), "编辑/插队不得丢图片");
+        assertTrue(input.highPriority());
+        assertEquals(List.of(), AgentSession.UserInput.receipt("回执").images());
+    }
+
     private static AgentSession session() {
         return new AgentSession("s_test", Path.of("."), "local-stub");
     }

@@ -278,7 +278,7 @@ public class OpenAiCompatChatModel implements ChatModel {
         for (ChatMessage m : messages) {
             Map<String, Object> o = new LinkedHashMap<>();
             o.put("role", m.role);
-            o.put("content", m.content == null ? "" : m.content);
+            o.put("content", wireContent(m));
             if ("tool".equals(m.role)) {
                 o.put("tool_call_id", m.toolUseId);
             }
@@ -308,6 +308,26 @@ public class OpenAiCompatChatModel implements ChatModel {
         }
         lastDiagnostics = Map.of("cache_style", cacheStyle, "cache_breakpoints", breakpoints);
         return body;
+    }
+
+    /** 多模态 wire：user 消息带图时转 content parts（text + image_url）；无视觉能力的模型显式声明省略，不静默丢。 */
+    private Object wireContent(ChatMessage m) {
+        String text = m.content == null ? "" : m.content;
+        if (m.images.isEmpty() || !"user".equals(m.role)) {
+            return text;
+        }
+        if (!vision) {
+            return text + "\n[宿主] 本条消息附 " + m.images.size()
+                    + " 张图片，但当前模型无视觉能力，图片未送入；请改用文字描述或 /model 切视觉模型。";
+        }
+        List<Map<String, Object>> parts = new ArrayList<>();
+        if (!text.isEmpty()) {
+            parts.add(Map.of("type", "text", "text", text));
+        }
+        for (String img : m.images) {
+            parts.add(Map.of("type", "image_url", "image_url", Map.of("url", img)));
+        }
+        return parts;
     }
 
     /** anthropic 风格缓存断点：system 消息改块数组、末工具加 cache_control（经兼容网关透传）；auto 路径不进此方法。 */

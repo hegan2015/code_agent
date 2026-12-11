@@ -50,6 +50,19 @@ public final class FakeLspServer {
                                     "range", Map.of("start", Map.of("line", 1, "character", 0),
                                             "end", Map.of("line", 1, "character", 5)),
                                     "severity", 1, "message", "fake error")))));
+                } else if ("textDocument/didChange".equals(method)) {
+                    Map<String, Object> params = asMap(msg.get("params"));
+                    Map<String, Object> td = asMap(params.get("textDocument"));
+                    String text = "";
+                    if (params.get("contentChanges") instanceof List<?> cc && !cc.isEmpty()) {
+                        text = String.valueOf(asMap(cc.get(0)).get("text"));
+                    }
+                    send(out, Map.of("jsonrpc", "2.0", "method", "textDocument/publishDiagnostics",
+                            "params", Map.of("uri", td.get("uri"), "diagnostics", List.of(Map.of(
+                                    "range", Map.of("start", Map.of("line", 0, "character", 0),
+                                            "end", Map.of("line", 0, "character", 1)),
+                                    "severity", 1,
+                                    "message", "fake change v" + td.get("version") + " len" + text.length())))));
                 } else if ("exit".equals(method)) {
                     return;
                 }

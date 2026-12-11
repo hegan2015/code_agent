@@ -1,6 +1,7 @@
 package com.codeagent.tool.builtin;
 
 import com.codeagent.index.ModuleIndex;
+import com.codeagent.index.WikiPlan;
 import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
@@ -36,8 +37,11 @@ public class CodebaseWikiTool implements Tool {
     public Map<String, Object> spec() {
         return Schemas.spec(name(),
                 "生成/刷新代码库百科（.codeagent/wiki.md）：按模块汇总文件数、测试数、语言构成、关键类型与入口文件。"
+                        + "存在 .codeagent/wiki-plan.json（用户维护的知识预干预计划）时按大纲排序、保留权威事实与模块备注。"
+                        + "init_plan=true 先生成可编辑的计划模板（不覆盖已有计划），交用户补充事实/大纲后再刷新百科。"
                         + "返回总览与文件路径；生成后再针对需要的模块读取源码。",
-                Schemas.props(),
+                Schemas.props("init_plan", Schemas.prop("boolean",
+                        "只生成/补齐知识预干预计划模板 .codeagent/wiki-plan.json，不刷新百科")),
                 List.of());
     }
 
@@ -55,12 +59,28 @@ public class CodebaseWikiTool implements Tool {
     public ToolResult execute(ToolContext ctx, Map<String, Object> args) {
         Path ws = ctx.workspaceRoot;
         List<ModuleIndex.Card> cards = modules.cards(ws);
+        if (Boolean.TRUE.equals(args.get("init_plan"))) {
+            return initPlan(ws, cards);
+        }
         if (cards.isEmpty()) {
             return ToolResult.ok("[CodebaseWiki] 未识别到模块（工作区可能为空或只有根级文件）。");
         }
+        WikiPlan.Plan plan = WikiPlan.load(ws);
+        cards = WikiPlan.order(cards, plan);
         StringBuilder md = new StringBuilder();
         md.append("# 代码库百科\n\n");
-        md.append("> 由宿主从模块索引生成；只读产物，可随时重建。\n\n");
+        md.append("> 由宿主从模块索引生成；只读产物，可随时重建。");
+        if (!plan.empty()) {
+            md.append("已应用知识预干预计划 ").append(WikiPlan.FILE).append("（大纲排序 / 权威事实 / 模块备注）。");
+        }
+        md.append("\n\n");
+        if (!plan.facts().isEmpty()) {
+            md.append("## 权威事实（用户维护，原样保留）\n\n");
+            for (String f : plan.facts()) {
+                md.append("- ").append(f).append('\n');
+            }
+            md.append('\n');
+        }
         md.append("| 模块 | 文件 | 测试 | 语言 | 关键类型 |\n|---|---|---|---|---|\n");
         for (ModuleIndex.Card c : cards) {
             md.append("| ").append(c.name()).append(" | ").append(c.files()).append(" | ")
@@ -70,6 +90,10 @@ public class CodebaseWikiTool implements Tool {
         md.append('\n');
         for (ModuleIndex.Card c : cards) {
             md.append("## ").append(c.name()).append("\n\n");
+            WikiPlan.ModuleNote note = plan.modules().get(c.name());
+            if (note != null) {
+                md.append("> ").append(note.description()).append("\n\n");
+            }
             md.append("- 文件 ").append(c.files()).append(" 个，测试 ").append(c.tests()).append(" 个\n");
             md.append("- 语言：").append(langs(c)).append('\n');
             if (!c.keyTypes().isEmpty()) {
@@ -83,6 +107,9 @@ public class CodebaseWikiTool implements Tool {
             }
             md.append('\n');
         }
+        if (!plan.notes().isBlank()) {
+            md.append("## 作者备注（用户维护）\n\n").append(plan.notes()).append('\n');
+        }
         String path = null;
         try {
             Path dir = ws.resolve(".codeagent");
@@ -95,6 +122,27 @@ public class CodebaseWikiTool implements Tool {
                     + brief(cards));
         }
         return ToolResult.ok("[CodebaseWiki] 已生成 " + path + "\n\n" + brief(cards));
+    }
+
+    /** 知识预干预入口：从当前模块索引起草计划模板；已有计划不覆盖，提示直接编辑。 */
+    private ToolResult initPlan(Path ws, List<ModuleIndex.Card> cards) {
+        Path f = WikiPlan.file(ws);
+        try {
+            if (Files.isRegularFile(f)) {
+                WikiPlan.Plan existing = WikiPlan.load(ws);
+                return ToolResult.ok("[CodebaseWiki] 计划已存在：" + f + "（不覆盖）。"
+                        + "直接编辑 outline/modules/facts/notes 后重新调用 CodebaseWiki 生效。"
+                        + (existing.empty() ? "当前计划为空模板。" : "当前事实 " + existing.facts().size() + " 条。"));
+            }
+            Files.createDirectories(f.getParent());
+            Files.writeString(f, WikiPlan.template(cards));
+            return ToolResult.ok("[CodebaseWiki] 已生成知识预干预计划模板 " + f
+                    + "（模块 " + cards.size() + " 个）。请用户补充：facts=权威事实（开轮即注入证据包）、"
+                    + "outline=模块大纲顺序、modules.<名>.description=模块职责备注、notes=作者备注；"
+                    + "编辑后再调用 CodebaseWiki 刷新百科。");
+        } catch (Exception e) {
+            return ToolResult.fail("[CodebaseWiki] 计划模板落盘失败：" + e.getMessage());
+        }
     }
 
     private static String langs(ModuleIndex.Card c) {

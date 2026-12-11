@@ -12,6 +12,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -102,6 +103,43 @@ class LspManagerTest {
             Exception e = assertThrows(Exception.class, () -> mgr.clientFor(ws, file));
             assertTrue(e.getMessage().contains("没有匹配该文件扩展名"));
             assertTrue(e.getMessage().contains("fake"));
+        } finally {
+            mgr.close();
+        }
+    }
+
+    @Test
+    void didChangeSyncsWrittenFileAndRefreshesDiagnostics() throws Exception {
+        Path ws = Files.createDirectory(tmp.resolve("ws4"));
+        Path file = ws.resolve("A.java");
+        Files.writeString(file, "class A {}\n");
+        SettingsStore settings = store(tmp, serverJson());
+        LspManager mgr = new LspManager(settings);
+        try {
+            LspClient client = mgr.clientFor(ws, file);
+            client.open(file);
+            List<Map<String, Object>> d0 = client.awaitDiagnostics(file, 5_000);
+            assertNotNull(d0);
+            assertEquals("fake error", d0.get(0).get("message"));
+
+            String v2 = "class A { int x = 1; }\n";
+            Files.writeString(file, v2);
+            mgr.invalidate(ws, file);
+            List<Map<String, Object>> d1 = client.awaitDiagnostics(file, 5_000);
+            assertNotNull(d1, "写后 invalidate 必须推 didChange 并带来新诊断");
+            assertEquals("fake change v2 len" + v2.length(), d1.get(0).get("message"));
+
+            String v3 = "class A { int x = 2; long y = 3; }\n";
+            Files.writeString(file, v3);
+            client.open(file);
+            List<Map<String, Object>> d2 = client.awaitDiagnostics(file, 5_000);
+            assertNotNull(d2, "已打开文件再 open 应走 didChange 同步而不是沿用旧快照");
+            assertEquals("fake change v3 len" + v3.length(), d2.get(0).get("message"));
+
+            Path other = ws.resolve("B.java");
+            Files.writeString(other, "class B {}\n");
+            mgr.invalidate(ws, other);
+            assertNull(client.awaitDiagnostics(other, 300), "未打开的文件不受 invalidate 影响");
         } finally {
             mgr.close();
         }

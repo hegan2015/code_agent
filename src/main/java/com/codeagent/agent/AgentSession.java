@@ -221,20 +221,21 @@ public class AgentSession {
         public final String id;
         public volatile String text;
         private volatile boolean highPriority;
-        private final List<String> attachments;
+        /** 图片 dataURL 列表，随本条输入进入模型 wire（多模态）。 */
+        private final List<String> images;
         /** 系统注入（子代理回执等）而非用户输入：前端不渲染成用户气泡，不计入需求原文档案。 */
         private final boolean internal;
 
-        private UserInput(String id, String text, boolean highPriority, List<String> attachments, boolean internal) {
+        private UserInput(String id, String text, boolean highPriority, List<String> images, boolean internal) {
             this.id = id;
             this.text = text;
             this.highPriority = highPriority;
-            this.attachments = attachments;
+            this.images = images == null ? List.of() : List.copyOf(images);
             this.internal = internal;
         }
 
-        public static UserInput queued(String text, boolean highPriority, List<String> attachments) {
-            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, highPriority, attachments, false);
+        public static UserInput queued(String text, boolean highPriority, List<String> images) {
+            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, highPriority, images, false);
         }
 
         public static UserInput receipt(String text) {
@@ -244,7 +245,7 @@ public class AgentSession {
         public String id() { return id; }
         public String text() { return text; }
         public boolean highPriority() { return highPriority; }
-        public List<String> attachments() { return attachments; }
+        public List<String> images() { return images; }
         public boolean internal() { return internal; }
     }
 
