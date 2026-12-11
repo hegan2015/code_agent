@@ -335,6 +335,7 @@ public class AgentLoop {
 
             List<ToolResult> results = executeWithGate(t, assistant);
             if (results == null) {
+                answerInterruptedToolCalls(t, assistant);
                 break;
             }
             if (recordToolResults(t, assistant, results)) {
@@ -839,6 +840,17 @@ public class AgentLoop {
                 writeGate.release(s);
                 t.gateHeld = false;
             }
+        }
+    }
+
+    /** 工具段没能开跑（中断/取消）：补齐 tool 应答再退出，否则悬空的 assistant(tool_calls)
+     *  会让后续每个请求都被服务端以 400「缺 tool 应答」永久拒绝。 */
+    private void answerInterruptedToolCalls(TurnState t, ChatMessage assistant) {
+        for (ToolCall call : assistant.toolCalls) {
+            ChatMessage tm = ChatMessage.tool(call.id,
+                    "已被用户中断，本调用未执行。副作用状态未知，需要时先核实现状。");
+            t.s.history.add(tm);
+            store.recordMessage(t.s, tm, "t_" + shortId());
         }
     }
 

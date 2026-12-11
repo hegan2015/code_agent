@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -275,7 +276,7 @@ public class OpenAiCompatChatModel implements ChatModel {
 
     private Map<String, Object> baseBody(List<ChatMessage> messages, List<Map<String, Object>> toolSchemas) {
         List<Map<String, Object>> msgs = new ArrayList<>();
-        for (ChatMessage m : messages) {
+        for (ChatMessage m : repairToolPairing(messages)) {
             Map<String, Object> o = new LinkedHashMap<>();
             o.put("role", m.role);
             o.put("content", wireContent(m));
@@ -308,6 +309,43 @@ public class OpenAiCompatChatModel implements ChatModel {
         }
         lastDiagnostics = Map.of("cache_style", cacheStyle, "cache_breakpoints", breakpoints);
         return body;
+    }
+
+    /**
+     * 发请求前修复配对：中断/异常可能在历史里留下没有 tool 应答的 assistant(tool_calls)，
+     * 原样发出会被服务端 400 拒绝（"must be followed by tool messages"），且该错误会毒化
+     * 整轮会话。这里为该请求补齐占位应答、丢掉孤立 tool 消息；只修报文，不动历史。
+     */
+    static List<ChatMessage> repairToolPairing(List<ChatMessage> messages) {
+        List<ChatMessage> out = new ArrayList<>(messages.size() + 4);
+        LinkedHashSet<String> pending = new LinkedHashSet<>();
+        for (ChatMessage m : messages) {
+            if ("tool".equals(m.role)) {
+                if (m.toolUseId != null && pending.remove(m.toolUseId)) {
+                    out.add(m);
+                }
+                continue;
+            }
+            flushMissingToolResults(out, pending);
+            out.add(m);
+            if (m.hasToolCalls()) {
+                for (ToolCall tc : m.toolCalls) {
+                    if (tc.id != null) {
+                        pending.add(tc.id);
+                    }
+                }
+            }
+        }
+        flushMissingToolResults(out, pending);
+        return out;
+    }
+
+    private static void flushMissingToolResults(List<ChatMessage> out, LinkedHashSet<String> pending) {
+        for (String id : pending) {
+            out.add(ChatMessage.tool(id,
+                    "工具调用未返回结果（执行被中断或异常），成败未知；需要时先核实当前状态。"));
+        }
+        pending.clear();
     }
 
     /** 多模态 wire：user 消息带图时转 content parts（text + image_url）；无视觉能力的模型显式声明省略，不静默丢。 */
