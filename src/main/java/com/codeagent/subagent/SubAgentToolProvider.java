@@ -42,13 +42,14 @@ public class SubAgentToolProvider implements ToolProvider {
             return Schemas.spec(name(),
                     "把任务派给独立子 Agent。子 Agent 看不到本会话历史，prompt 必须自包含："
                             + "目标、为什么做、已知结论或已排除项、涉及文件路径与行号、期望产出格式。"
-                            + "含糊的 prompt 必然产出浅层结果。类型：explore(只读定位) / plan(方案) / general-purpose(可写执行)。",
+                            + "含糊的 prompt 必然产出浅层结果。"
+                            + "类型：explore(只读定位) / verify(运行时验证，可写 ScratchRun 探针) / plan(方案) / general-purpose(可写执行)。",
                     Schemas.props(
                             "description", Schemas.prop("string", "3-5 词任务简述"),
                             "prompt", Schemas.prop("string", "完整自包含任务说明"),
-                            "subagent_type", Schemas.prop("string", "explore | plan | general-purpose | 自定义类型名"),
+                            "subagent_type", Schemas.prop("string", "explore | verify | plan | general-purpose | 自定义类型名"),
                             "isolation", Schemas.prop("string", "default | worktree"),
-                            "model", Schemas.prop("string", "可选。指定子 Agent 模型名；不传时 explore/plan 用能力档强模型，其余跟随父层（父为 auto 时用默认强模型）"),
+                            "model", Schemas.prop("string", "可选。指定子 Agent 模型名；不传时 explore/verify/plan 用能力档强模型，其余跟随父层（父为 auto 时用默认强模型）"),
                             "run_in_background", Schemas.prop("boolean", "默认 true；仅当下一步完全依赖该结果才用 false")),
                     List.of("description", "prompt"));
         }

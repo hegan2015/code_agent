@@ -21,19 +21,20 @@ public class ToolRegistry {
     public static final Map<String, Set<String>> SUBAGENT_TOOLSETS = Map.of(
             "explore", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch", "ModuleMap", "CodeIntel"),
             "plan", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch", "ModuleMap", "CodeIntel", "TodoList"),
+            "verify", Set.of("ReadFile", "Glob", "Grep", "SymbolSearch", "ModuleMap", "CodeIntel", "ScratchRun"),
             "general-purpose", Set.of());
 
     /** 收窄永不摘掉的元工具，否则会话会把自己锁死。 */
     private static final Set<String> META_TOOLS = Set.of(
             "LoadSkill", "ReadSkillResource", "ReloadSkills", "SearchSkills", "ApprovalQuery",
-            "RecordAssumption", "VerifyItem", "AskUserQuestion");
+            "RecordAssumption", "VerifyItem", "AskUserQuestion", "TurnPlan");
 
     /**
      * 只读/计划模式下不出现在 schema 里的工具：写工具本就无法落盘；Bash 权限链会拒绝，
      * 留在 schema 里只会诱导模型拿它代替检索（评测里便宜模型因此浪费整轮）。
      */
     private static final Set<String> READONLY_HIDDEN = Set.of(
-            "WriteFile", "EditFile", "RenameSymbol", "VerifyItem", "Bash");
+            "WriteFile", "EditFile", "RenameSymbol", "VerifyItem", "Bash", "ScratchRun");
 
     private final org.springframework.beans.factory.ObjectProvider<ToolProvider> providerSource;
     private volatile List<ToolProvider> cached;

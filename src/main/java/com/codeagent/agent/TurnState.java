@@ -30,9 +30,9 @@ final class TurnState {
     /** 轮次告警线；maxRounds &lt; 3 时为 -1，不告警。 */
     final int roundWarnAt;
     final String turnKind;
-    final IntentClassifier.Intent intent;
+    /** 宿主抢占的显式命令（提交/汇报）；其余语义由模型 TurnPlan 自述。 */
+    final TurnPlan.Kind latchKind;
     final boolean readOnlyTurn;
-    final boolean workTurn;
     final int ledgerRevAtStart;
     final long turnStartActiveMs;
     final List<String> constraintsBefore;
@@ -58,8 +58,6 @@ final class TurnState {
     boolean noProgressWarned = false;
     int droppedAtStart;
     boolean dropWarned = false;
-    boolean locateHinted = false;
-    boolean analyzeHinted = false;
     final Map<String, Integer> repeatCounts = new HashMap<>();
     final Set<String> repeatWarned = new HashSet<>();
     final Map<String, Integer> failureCounts = new HashMap<>();
@@ -76,6 +74,8 @@ final class TurnState {
     boolean ledgerProgress = false;
     boolean fileProgress = false;
     boolean verifyProgress = false;
+    /** 首次取得的工具证据（新文件/新命令/新探针），只读轮据此判断「还在推进」而不是按次数收口。 */
+    boolean evidenceProgress = false;
     boolean anyOkThisRound = false;
 
     final List<Map<String, Object>> turnDone = new ArrayList<>();
@@ -91,9 +91,8 @@ final class TurnState {
         this.maxRounds = s.extra.get("max_rounds") instanceof Number n ? n.intValue() : defaultMaxRounds;
         this.roundWarnAt = maxRounds >= 3 ? maxRounds * 7 / 10 : -1;
         this.turnKind = AgentLoop.classifyTurn(userText);
-        this.intent = IntentClassifier.classify(userText);
+        this.latchKind = TurnPlan.latch(userText);
         this.readOnlyTurn = s.mode == PermissionMode.READ_ONLY || s.mode == PermissionMode.PLAN;
-        this.workTurn = !isReportOnly(intent) && !"commit".equals(turnKind);
         this.ledgerRevAtStart = TaskLedger.load(s.workspace, s.id).rev();
         this.lastProgressRev = ledgerRevAtStart;
         this.droppedAtStart = AgentLoop.countDropped(s);
@@ -105,7 +104,14 @@ final class TurnState {
         this.startMiss = s.cacheMissTokens;
     }
 
-    static boolean isReportOnly(IntentClassifier.Intent intent) {
-        return intent == IntentClassifier.Intent.REPORT || intent == IntentClassifier.Intent.ANALYZE;
+    /** 当前生效计划：模型自述优先，未声明时用宿主抢占。 */
+    TurnPlan.Kind effectiveKind() {
+        TurnPlan.Kind declared = TurnPlan.declared(s);
+        return declared != null ? declared : latchKind;
+    }
+
+    /** 汇报/分析轮不走施工闸门；提交轮同样按收尾处理。 */
+    boolean workTurn() {
+        return !TurnPlan.reportOnly(effectiveKind()) && !"commit".equals(turnKind);
     }
 }

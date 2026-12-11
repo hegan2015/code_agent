@@ -73,13 +73,7 @@ import java.util.regex.Pattern;
 public class AgentLoop {
 
     private static final Logger log = LoggerFactory.getLogger(AgentLoop.class);
-    /** 汇报轮只读查询预算；提交/推送轮工具预算；定位/问答轮预算。防止收尾指令变成施工、定位变成全仓扫描。 */
-    static final int REPORT_TOOL_BUDGET = 2;
-    static final int COMMIT_TOOL_BUDGET = 20;
-    static final int LOCATE_TOOL_BUDGET = 14;
-    static final int QUESTION_TOOL_BUDGET = 12;
-    /** 分析/方案类：允许较多只读取证，但不写文件。 */
-    static final int ANALYZE_TOOL_BUDGET = 30;
+    /** 汇报/提交等收尾闸门的轮次口径；工具预算按模型自述的 TurnPlan 取（TurnPlan.budget）。 */
     static final int NO_PROGRESS_WARN = 6;
     static final int NO_PROGRESS_BLOCK = 9;
     static final long TURN_ACTIVE_CAP_MS = 1_800_000L;
@@ -240,19 +234,15 @@ public class AgentLoop {
         log.info("turn start session={} model={} max_rounds={} rounds={} history={}",
                 s.id, s.modelName, t.maxRounds, s.rounds.get(), s.history.size());
         s.interruptRequested.set(false);
-        s.extra.put("turn_intent", t.intent.name());
+        /* 语义意图不再用关键词猜：本轮清空旧计划，等模型首轮用 TurnPlan 自述；宿主只抢占显式收尾命令。 */
+        TurnPlan.clear(s);
+        s.extra.put(TurnPlan.LATCH, t.latchKind.name());
+        s.extra.put("turn_intent", t.latchKind.name());
         // 会话内模型稳定：本轮首次选模后固定，非质量原因（修复/规划）不在轮中抖动
         s.extra.remove("turn_pinned_model");
         s.extra.remove("turn_pin_reason");
-        s.reportOnlyTurn = TurnState.isReportOnly(t.intent);
-        s.turnToolBudget = switch (t.intent) {
-            case REPORT -> REPORT_TOOL_BUDGET;
-            case COMMIT -> COMMIT_TOOL_BUDGET;
-            case LOCATE -> LOCATE_TOOL_BUDGET;
-            case QUESTION -> QUESTION_TOOL_BUDGET;
-            case ANALYZE -> ANALYZE_TOOL_BUDGET;
-            default -> -1;
-        };
+        s.reportOnlyTurn = TurnPlan.reportOnly(t.latchKind);
+        s.turnToolBudget = TurnPlan.budget(t.latchKind);
         s.blockedReason = null;
         captureConstraints(s, t.userText);
     }
@@ -300,8 +290,9 @@ public class AgentLoop {
             }
             warnRoundThreshold(t);
             withdrawToolsAtRoundLimit(t);
-            if (t.turnRounds == 0) {
-                String halt = maybeAskSpecCard(s, t.userText, t.intent, t.out);
+            /* 规格卡要等模型自述 EDIT 后才判：首轮先让它声明计划（round 0 只有宿主锁定，不弹卡）。 */
+            if (t.turnRounds <= 1 && t.turnFiles.isEmpty()) {
+                String halt = maybeAskSpecCard(s, t.userText, t.effectiveKind(), t.out);
                 if (halt != null) {
                     t.reason = StopReason.interrupted;
                     break;
@@ -542,11 +533,6 @@ public class AgentLoop {
                 s.extra.put("host_tail_hash", tailHash);
             }
         }
-        if (shouldNudgePlan(s, t.ctx, t.userText, t.turnRounds)) {
-            wire.add(ChatMessage.user(SystemPrompts.PLAN_NUDGE));
-            s.extra.put("plan_nudged", true);
-            bus.emit(s.id, "plan_nudge", Map.of("round", t.turnRounds));
-        }
         if (t.turnRounds == 1) {
             String distilled = distill.hints(s.workspace, t.userText);
             if (!distilled.isEmpty()) {
@@ -554,25 +540,26 @@ public class AgentLoop {
                 bus.emit(s.id, "distill_hint", Map.of("round", t.turnRounds));
             }
         }
-        if (shouldNudgeExplore(s, t.ctx, t.userText, t.turnRounds, t.turnKind)) {
-            boolean broad = BROAD_CHANGE.matcher(t.userText).find();
-            wire.add(ChatMessage.user(broad
-                    ? SystemPrompts.EXPLORE_PARALLEL_NUDGE : SystemPrompts.EXPLORE_NUDGE));
-            s.extra.put("explore_nudged", true);
-            bus.emit(s.id, "explore_nudge", Map.of("round", t.turnRounds,
-                    "mode", broad ? "parallel" : "single"));
-        }
-        if (!t.locateHinted && t.turnRounds == 1 && !s.toolsWithdrawn
-                && t.intent == IntentClassifier.Intent.LOCATE) {
-            t.locateHinted = true;
-            wire.add(ChatMessage.user(SystemPrompts.LOCATE_HINT));
-            bus.emit(s.id, "intent_hint", Map.of("intent", t.intent.name(), "round", t.turnRounds));
-        }
-        if (!t.analyzeHinted && t.turnRounds == 1 && !s.toolsWithdrawn
-                && t.intent == IntentClassifier.Intent.ANALYZE) {
-            t.analyzeHinted = true;
-            wire.add(ChatMessage.user(SystemPrompts.ANALYZE_HINT));
-            bus.emit(s.id, "intent_hint", Map.of("intent", t.intent.name(), "round", t.turnRounds));
+        /* 一轮最多注入一条宿主动作指令：计划未声明时先让它声明，探索/建台账提示顺延到下一轮 */
+        boolean planNudge = t.turnRounds >= 1 && t.turnRounds <= 2 && s.subagentType == null
+                && !s.toolsWithdrawn && TurnPlan.declared(s) == null
+                && !"commit".equals(t.turnKind) && !"report".equals(t.turnKind);
+        if (planNudge) {
+            wire.add(ChatMessage.user(SystemPrompts.TURN_PLAN_NUDGE));
+            bus.emit(s.id, "turn_plan_nudge", Map.of("round", t.turnRounds));
+        } else {
+            if (shouldNudgePlan(s, t.ctx, t.userText, t.turnRounds)) {
+                wire.add(ChatMessage.user(SystemPrompts.PLAN_NUDGE));
+                s.extra.put("plan_nudged", true);
+                bus.emit(s.id, "plan_nudge", Map.of("round", t.turnRounds));
+            } else if (shouldNudgeExplore(s, t.ctx, t.userText, t.turnRounds, t.turnKind)) {
+                boolean broad = BROAD_CHANGE.matcher(t.userText).find();
+                wire.add(ChatMessage.user(broad
+                        ? SystemPrompts.EXPLORE_PARALLEL_NUDGE : SystemPrompts.EXPLORE_NUDGE));
+                s.extra.put("explore_nudged", true);
+                bus.emit(s.id, "explore_nudge", Map.of("round", t.turnRounds,
+                        "mode", broad ? "parallel" : "single"));
+            }
         }
         return wire;
     }
@@ -602,7 +589,7 @@ public class AgentLoop {
         }
         if (!s.toolsWithdrawn) {
             // 汇报/提交轮是收尾，不因历史遗留项被拖回施工
-            boolean ledgerGateApplies = t.workTurn;
+            boolean ledgerGateApplies = t.workTurn();
             // 只有「本轮确实干过活」才把台账开口当作未完成：纯问答不被历史遗留项打扰
             boolean ledgerTouched = TaskLedger.load(s.workspace, s.id).rev() != t.ledgerRevAtStart;
             String open = ledgerGateApplies && (t.usedToolsThisTurn || ledgerTouched)
@@ -701,7 +688,7 @@ public class AgentLoop {
         return false;
     }
 
-    /** 进度分析：台账/文件/验收三类进展，连续无进展时先告警再止损。返回 true 表示已执行止损（应 continue）。 */
+    /** 进度分析：台账/文件/验收/新证据四类进展，连续无进展时先告警再止损。返回 true 表示已执行止损（应 continue）。 */
     private boolean analyzeProgress(TurnState t, ChatMessage assistant, List<ToolResult> results) {
         AgentSession s = t.s;
         t.toolCallsThisTurn += assistant.toolCalls.size();
@@ -712,51 +699,60 @@ public class AgentLoop {
         }
         t.fileProgress = false;
         t.verifyProgress = false;
+        t.evidenceProgress = false;
         for (int i = 0; i < assistant.toolCalls.size(); i++) {
             ToolResult tr = results.get(i);
-            if (tr.ok && (tr.change != null || (tr.changes != null && !tr.changes.isEmpty()))) {
+            ToolCall call = assistant.toolCalls.get(i);
+            if (!tr.ok) {
+                continue;
+            }
+            if (tr.change != null || (tr.changes != null && !tr.changes.isEmpty())) {
                 t.fileProgress = true;
             }
-            if (tr.ok && "VerifyItem".equals(assistant.toolCalls.get(i).name)) {
+            if ("VerifyItem".equals(call.name)) {
                 t.verifyProgress = true;
             }
+            /* 只读轮没有台账/文件变更，用「首次出现的工具+参数」当作新证据：
+               同一读取/命令重复执行不算推进，这正是「无进展才收」的判据。 */
+            if (!t.repeatCounts.containsKey(fingerprint(call))) {
+                t.evidenceProgress = true;
+            }
         }
-        if (t.ledgerProgress || t.fileProgress || t.verifyProgress) {
+        if (t.ledgerProgress || t.fileProgress || t.verifyProgress || t.evidenceProgress) {
             t.noProgressRounds = 0;
-        } else if (t.workTurn && !s.toolsWithdrawn) {
+        } else if (t.workTurn() && !s.toolsWithdrawn) {
             t.noProgressRounds++;
             if (t.noProgressRounds == NO_PROGRESS_WARN && !t.noProgressWarned) {
                 t.noProgressWarned = true;
                 error(t.out, ErrorCode.E_LOOP_WARN, "已连续 " + t.noProgressRounds
-                        + " 轮没有台账变更、文件写入或验收通过：停止换命令试探，转向阻塞说明");
+                        + " 轮没有台账变更、文件写入、验收通过或新证据：停止换命令试探，转向阻塞说明");
                 s.history.add(ChatMessage.user(SystemPrompts.ESCALATE_NUDGE));
                 bus.emit(s.id, "escalate", Map.of("round", t.turnRounds,
                         "why", "连续 " + t.noProgressRounds + " 轮无进展"));
             } else if (t.noProgressRounds >= NO_PROGRESS_BLOCK) {
                 blockAndDrain(t, "连续 " + t.noProgressRounds
-                        + " 轮无台账变更、无文件写入、无验收通过");
+                        + " 轮无台账变更、无文件写入、无验收通过、无新证据");
                 return true;
             }
         }
         return false;
     }
 
-    /** 意图预算：达到本轮工具调用上限即摘工具收敛。 */
+    /** 计划预算：达到本轮工具调用上限即摘工具收敛。 */
     private void applyToolBudgetLimit(TurnState t) {
         AgentSession s = t.s;
         if (s.turnToolBudget <= 0 || t.toolCallsThisTurn < s.turnToolBudget || s.toolsWithdrawn) {
             return;
         }
         s.toolsWithdrawn = true;
-        boolean readOnlyClosing = s.reportOnlyTurn
-                || t.intent == IntentClassifier.Intent.LOCATE
-                || t.intent == IntentClassifier.Intent.QUESTION;
+        TurnPlan.Kind kind = t.effectiveKind();
+        boolean reportClosing = TurnPlan.closingAsReport(kind);
         error(t.out, ErrorCode.E_LOOP_WARN, "本轮已用 " + t.toolCallsThisTurn + " 次工具，达到"
-                + budgetLabel(t.intent) + "预算 " + s.turnToolBudget + "，已摘工具收敛");
-        String closing = t.intent == IntentClassifier.Intent.ANALYZE
+                + TurnPlan.label(kind) + "预算 " + s.turnToolBudget + "，已摘工具收敛");
+        String closing = kind == TurnPlan.Kind.ANALYZE
                 ? SystemPrompts.ANALYZE_CONVERGE : SystemPrompts.REPORT_CONVERGE;
-        s.history.add(ChatMessage.user(readOnlyClosing ? closing : SystemPrompts.CONVERGE));
-        t.reason = readOnlyClosing ? StopReason.completed : StopReason.unfinished;
+        s.history.add(ChatMessage.user(reportClosing ? closing : SystemPrompts.CONVERGE));
+        t.reason = reportClosing ? StopReason.completed : StopReason.unfinished;
     }
 
     /** 单轮活跃时长上限：超限强制收敛，遗留项留到下一轮。 */
@@ -764,7 +760,7 @@ public class AgentLoop {
         AgentSession s = t.s;
         long turnCap = s.extra.get("max_turn_active_ms") instanceof Number tn
                 ? tn.longValue() : TURN_ACTIVE_CAP_MS;
-        if (!t.workTurn || s.toolsWithdrawn || s.activeMillis() - t.turnStartActiveMs < turnCap) {
+        if (!t.workTurn() || s.toolsWithdrawn || s.activeMillis() - t.turnStartActiveMs < turnCap) {
             return;
         }
         s.toolsWithdrawn = true;
@@ -778,11 +774,11 @@ public class AgentLoop {
     private boolean checkDroppedTasks(TurnState t) {
         AgentSession s = t.s;
         int droppedNow = countDropped(s);
-        if (t.workTurn && !s.toolsWithdrawn && droppedNow - t.droppedAtStart >= 2) {
+        if (t.workTurn() && !s.toolsWithdrawn && droppedNow - t.droppedAtStart >= 2) {
             blockAndDrain(t, "本轮连续放弃 " + (droppedNow - t.droppedAtStart) + " 项台账任务");
             return true;
         }
-        if (t.workTurn && !t.dropWarned && droppedNow >= 2) {
+        if (t.workTurn() && !t.dropWarned && droppedNow >= 2) {
             t.dropWarned = true;
             error(t.out, ErrorCode.E_LOOP_WARN, "台账已放弃 " + droppedNow
                     + " 项：如属主线，请停止并输出阻塞卡，把决定权交还用户");
@@ -823,7 +819,7 @@ public class AgentLoop {
             t.dirtySinceVerify = false;
             s.extra.remove("verify_failed_turn");
         }
-        if (t.workTurn && !s.toolsWithdrawn) {
+        if (t.workTurn() && !s.toolsWithdrawn) {
             String warnTool = null;
             String warnSummary = null;
             for (int i = 0; i < assistant.toolCalls.size(); i++) {
@@ -847,7 +843,7 @@ public class AgentLoop {
                 bus.emit(s.id, "failure_hint", Map.of("tool", warnTool, "round", t.turnRounds));
             }
         }
-        if (t.workTurn && !s.toolsWithdrawn) {
+        if (t.workTurn() && !s.toolsWithdrawn) {
             String repeatedTool = null;
             for (ToolCall c : assistant.toolCalls) {
                 String key = fingerprint(c);
@@ -866,11 +862,11 @@ public class AgentLoop {
                 return true;
             }
         }
-        if (t.workTurn && !s.toolsWithdrawn && t.permissionDeniedStreak >= 2) {
+        if (t.workTurn() && !s.toolsWithdrawn && t.permissionDeniedStreak >= 2) {
             blockAndDrain(t, "权限链连续两轮拒绝本次操作，不要换写法绕行；请说明被拒原因并交还用户决定");
             return true;
         }
-        if (t.workTurn && !s.toolsWithdrawn && t.dirtySinceVerify) {
+        if (t.workTurn() && !s.toolsWithdrawn && t.dirtySinceVerify) {
             String command = TestMap.verifyCommand(s.workspace, changedPaths(s.turnFiles));
             boolean auto = AutoVerifier.autoVerifyEnabled() && s.mode == PermissionMode.AUTO
                     && command != null && !command.isBlank();
@@ -897,7 +893,7 @@ public class AgentLoop {
                 }
             }
         }
-        if (t.workTurn && t.ledgerProgress && t.replanNudges < 2) {
+        if (t.workTurn() && t.ledgerProgress && t.replanNudges < 2) {
             List<Map<String, Object>> tasksNow = TaskLedger.load(s.workspace, s.id).tasks();
             Set<String> droppedNowIds = new HashSet<>();
             for (Map<String, Object> task : tasksNow) {
@@ -990,13 +986,13 @@ public class AgentLoop {
             bus.emit(s.id, "citation_warning", Map.of("missing", citations.get("missing")));
         }
         rp.put("turn_kind", t.turnKind);
-        rp.put("intent", t.intent.name());
+        rp.put("intent", t.effectiveKind().name());
         rp.put("tool_calls", t.toolCallsThisTurn);
         rp.put("tool_budget", s.turnToolBudget);
         Map<String, Object> confirm = new LinkedHashMap<>();
         confirm.put("question_cards", s.sessionAskCards.get());
         confirm.put("spec_cards", intExtra(s, "spec_cards_asked"));
-        confirm.put("plan_cards", planCardShown(s, t.intent, t.finalText) ? 1 : 0);
+        confirm.put("plan_cards", planCardShown(s, t.effectiveKind(), t.finalText) ? 1 : 0);
         confirm.put("wait_ms", s.askWaitMs.get());
         rp.put("confirm", confirm);
         if (t.reason == StopReason.blocked) {
@@ -1227,10 +1223,10 @@ public class AgentLoop {
         return registry.find(ctx, "TaskUpdate") != null;
     }
 
-    /** 多文件任务且本会话还没探索过：第一轮注入一次探索指令，把“先探索”从提示词建议变成宿主动作。 */
+    /** 多文件任务且本会话还没探索过：计划声明后的一轮内注入一次探索指令。 */
     private boolean shouldNudgeExplore(AgentSession s, ToolContext ctx, String userText, int turnRounds,
                                        String turnKind) {
-        return turnRounds == 1 && !s.toolsWithdrawn && s.depth == 0 && s.mode.writesAllowed()
+        return turnRounds <= 3 && !s.toolsWithdrawn && s.depth == 0 && s.mode.writesAllowed()
                 && !s.extra.containsKey("explore_nudged")
                 && !"report".equals(turnKind) && !"commit".equals(turnKind)
                 && looksMultiStep(userText)
@@ -1265,7 +1261,10 @@ public class AgentLoop {
 
     // ==================== 规格确认卡 ====================
 
-    /** 汇报/提交类指令识别：短句才按收尾处理，带附件或长描述一律视为施工。 */
+    /**
+     * 只识别有外部副作用的显式收尾短命令：提交/推送、汇报。
+     * 其余语义（定位/问答/验证/编辑）由模型用 TurnPlan 自述，不再按关键词猜。
+     */
     static String classifyTurn(String text) {
         if (text == null) {
             return "work";
@@ -1278,9 +1277,6 @@ public class AgentLoop {
             return "work";
         }
         String lower = t.toLowerCase(Locale.ROOT);
-        if (lower.matches("(?s).*(继续|接着|然后|再改|修复|实现|检查|运行|跑一下|写|改).*")) {
-            return "work";
-        }
         if (lower.matches("(?s).*(提交|推送|commit|push).*")) {
             return "commit";
         }
@@ -1290,27 +1286,13 @@ public class AgentLoop {
         return "work";
     }
 
-    /** 预算文案：与意图分类共用一套标签，避免「定位轮」被说成汇报轮。 */
-    private static String budgetLabel(IntentClassifier.Intent intent) {
-        return switch (intent) {
-            case REPORT -> "汇报";
-            case COMMIT -> "提交/推送";
-            case LOCATE -> "定位";
-            case QUESTION -> "问答";
-            case ANALYZE -> "分析/方案";
-            default -> "本轮";
-        };
-    }
-
-    /** 与前端计划卡渲染条件保持一致：PLAN 模式、非只读意图、正文含三件套。 */
-    private static boolean planCardShown(AgentSession s, IntentClassifier.Intent intent, String text) {
+    /** 与前端计划卡渲染条件保持一致：PLAN 模式、非只读计划、正文含三件套。 */
+    private static boolean planCardShown(AgentSession s, TurnPlan.Kind kind, String text) {
         if (s.mode != PermissionMode.PLAN || text == null || text.isBlank()) {
             return false;
         }
-        boolean readOnly = switch (intent) {
-            case QUESTION, ANALYZE, LOCATE, REPORT -> true;
-            default -> false;
-        };
+        boolean readOnly = TurnPlan.reportOnly(kind) || kind == TurnPlan.Kind.LOCATE
+                || kind == TurnPlan.Kind.QUESTION || kind == TurnPlan.Kind.VERIFY;
         return !readOnly && text.contains("验收标准") && text.contains("影响文件") && text.contains("风险");
     }
 
@@ -1319,9 +1301,9 @@ public class AgentLoop {
         return v instanceof Number n ? n.intValue() : 0;
     }
 
-    /** 保守触发：编辑意图、原话含明确写动作、未给验收命令，且从原话能看出改动面 ≥3 文件。 */
-    static boolean needsSpecConfirmation(String text, IntentClassifier.Intent intent) {
-        if (intent != IntentClassifier.Intent.EDIT || text == null || text.isBlank()) {
+    /** 保守触发：模型已自述编辑计划、原话含明确写动作、未给验收命令，且从原话能看出改动面 ≥3 文件。 */
+    static boolean needsSpecConfirmation(String text, TurnPlan.Kind kind) {
+        if (kind != TurnPlan.Kind.EDIT || text == null || text.isBlank()) {
             return false;
         }
         if (ANALYSIS_SKIP.matcher(text).find() || !WRITE_ACTION.matcher(text).find()) {
@@ -1348,12 +1330,12 @@ public class AgentLoop {
     }
 
     /** 首轮编辑规格卡；返回非 null 表示本轮应中断（用户打断提问）。 */
-    private String maybeAskSpecCard(AgentSession s, String userText, IntentClassifier.Intent intent,
+    private String maybeAskSpecCard(AgentSession s, String userText, TurnPlan.Kind kind,
                                     AgentEventListener out) {
-        if (!needsSpecConfirmation(userText, intent)) {
+        if (!needsSpecConfirmation(userText, kind)) {
             return null;
         }
-        if (s.mode == PermissionMode.PLAN) {
+        if (!s.mode.writesAllowed()) {
             return null;
         }
         if (s.extra.putIfAbsent("spec_card_asked", Boolean.TRUE) != null) {
@@ -1598,12 +1580,15 @@ public class AgentLoop {
         return n;
     }
 
+    /** 汇报/分析轮的工具表：只读工具，外加只写 .tmp/scratch 的 ScratchRun——分析轮必须能跑探针。 */
     private List<Map<String, Object>> readOnlySchemas(ToolContext ctx, List<Map<String, Object>> all) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> sc : all) {
-            Object n = sc.get("name");
-            Tool t = n instanceof String name ? registry.find(ctx, name) : null;
-            if (t != null && t.readOnly()) {
+            if (!(sc.get("name") instanceof String name)) {
+                continue;
+            }
+            Tool t = registry.find(ctx, name);
+            if (t != null && (t.readOnly() || "ScratchRun".equals(name))) {
                 out.add(sc);
             }
         }

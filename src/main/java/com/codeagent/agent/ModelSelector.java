@@ -40,8 +40,11 @@ final class ModelSelector {
         boolean repair = verifyFailed(s);
         boolean readOnly = s.mode == PermissionMode.READ_ONLY;
         String intentName = String.valueOf(s.extra.getOrDefault("turn_intent", ""));
-        boolean locate = "LOCATE".equals(intentName);
-        boolean light = "QUESTION".equals(intentName) || "REPORT".equals(intentName);
+        /* 问答同样走能力档：便宜模型会把「有没有/为什么」读成定义检索并草率收口，
+           省下的钱不足以抵消返工。只有纯汇报允许最便宜档。 */
+        boolean locate = "LOCATE".equals(intentName) || "VERIFY".equals(intentName)
+                || "QUESTION".equals(intentName);
+        boolean light = "REPORT".equals(intentName);
         Set<String> excluded = excludedModels(s);
         /* 会话内模型稳定：本轮首次选定的模型在后续轮直接复用，不再按成本重排抖动；
            规划/修复属于质量关键阶段，允许跳过固定重新取能力档。 */
