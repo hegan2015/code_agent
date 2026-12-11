@@ -1,0 +1,6 @@
+# 本地覆盖（优先于 jar 内 application.yml）：长跑任务放宽墙钟硬闸
+# 软闸 active-soft-ms 保持默认 30 分钟提醒；0 = 关闭对应闸门
+codeagent:
+  active-hard-ms: 604800000
+  # 新会话默认免兜底询问；deny 规则与高危操作仍会被拦（不绕安全兜底）
+  default-mode: AUTO
