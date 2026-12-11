@@ -3,14 +3,23 @@ package com.codeagent.tool.builtin;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.util.Json;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 任务验收证据。台账项标记 completed 前必须有一条「验收命令实际跑通」的记录，
@@ -52,6 +61,7 @@ public final class Evidence {
         line.put("command", command == null ? "" : command);
         line.put("ok", ok);
         line.put("output", tail);
+        line.put("ws_fp", workspaceFingerprint(ctx.session.workspace));
         try {
             Path f = file(ctx.session.workspace, ctx.sessionId());
             Files.createDirectories(f.getParent());
@@ -72,6 +82,65 @@ public final class Evidence {
             return false;
         }
         return Boolean.TRUE.equals(last.get("ok")) && command.trim().equals(String.valueOf(last.get("command")).trim());
+    }
+
+    /** 证据复用：同一验收命令上次已跑通、且工作区内容此后未变更 → 返回该条证据；否则 null（须重跑）。 */
+    public static Map<String, Object> reusable(Path workspace, String sessionId, String itemId, String command) {
+        if (command == null || command.isBlank()) {
+            return null;
+        }
+        Map<String, Object> last = lastFor(workspace, sessionId, itemId);
+        if (last == null || !Boolean.TRUE.equals(last.get("ok"))
+                || !command.trim().equals(String.valueOf(last.get("command")).trim())) {
+            return null;
+        }
+        String fp = String.valueOf(last.getOrDefault("ws_fp", ""));
+        if (fp.isBlank() || "null".equals(fp)) {
+            return null;
+        }
+        return fp.equals(workspaceFingerprint(workspace)) ? last : null;
+    }
+
+    private static final Set<String> FP_IGNORED = Set.of(
+            ".git", ".codeagent", "node_modules", "target", "build", "dist");
+
+    /** 工作区内容指纹：源文件相对路径+大小+mtime（跳过构建/版本库/运行时目录）。失败返回空串=不可复用。 */
+    public static String workspaceFingerprint(Path workspace) {
+        List<String> entries = new ArrayList<>();
+        try {
+            Files.walkFileTree(workspace, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+                    return FP_IGNORED.contains(dir.getFileName().toString())
+                            ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    entries.add(workspace.relativize(file) + "|" + attrs.size()
+                            + "|" + attrs.lastModifiedTime().toMillis());
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    return FileVisitResult.CONTINUE;
+                }
+            });
+        } catch (Exception e) {
+            return "";
+        }
+        Collections.sort(entries);
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (String e : entries) {
+                md.update(e.getBytes(StandardCharsets.UTF_8));
+                md.update((byte) '\n');
+            }
+            return HexFormat.of().formatHex(md.digest());
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     public static Map<String, Object> lastFor(Path workspace, String sessionId, String itemId) {

@@ -70,7 +70,13 @@ public class DistillStore {
                 continue;
             }
             String dedupe = o.tool() + "|" + clip(signature(error), 160);
+            String pairSig = clip(signature(error), 160) + ">" + clip(signature(fix), 160);
             Map<String, Object> e = entries.get(dedupe);
+            List<String> seen = seenPairs(e);
+            if (e != null && seen.contains(pairSig)) {
+                // 同一修复对已沉淀：重复观察（压缩前/轮末各一次）不再计数
+                continue;
+            }
             changed = true;
             if (e == null) {
                 e = new LinkedHashMap<>();
@@ -78,7 +84,13 @@ public class DistillStore {
                 e.put("count", 0);
                 entries.put(dedupe, e);
                 touched++;
+                seen = seenPairs(e);
             }
+            seen.add(pairSig);
+            if (seen.size() > 50) {
+                seen = new ArrayList<>(seen.subList(seen.size() - 50, seen.size()));
+            }
+            e.put("seen", seen);
             e.put("count", num(e.get("count")) + 1);
             e.put("last_seen", System.currentTimeMillis());
             e.put("error", error);
@@ -201,6 +213,14 @@ public class DistillStore {
         } catch (Exception e) {
             log.warn("distill save fail workspace={} msg={}", workspace, e.getMessage());
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<String> seenPairs(Map<String, Object> e) {
+        if (e != null && e.get("seen") instanceof List<?> l) {
+            return new ArrayList<>((List<String>) l);
+        }
+        return new ArrayList<>();
     }
 
     private static String target(Observed o) {

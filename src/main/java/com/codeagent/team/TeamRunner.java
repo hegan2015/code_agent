@@ -90,7 +90,10 @@ public class TeamRunner {
         ownership.register(teamId, def.lead(), owns);
         deliver(teamId, def.lead(), "[团队总目标]\n" + goal
                 + "\n\n你是 lead。按 owns 边界拆解任务，用 TeamMessage 分派并写明验收判据；"
-                + "收齐回执后校验再汇总，最后用 TeamClose 终止团队。你不亲自改代码。");
+                + "收齐回执后校验再汇总，最后用 TeamClose 终止团队。你不亲自改代码。"
+                + "\n默认走最短交付路径：低风险、边界清晰的改动只派「实现+自检」，不额外加评审/验收阶段；"
+                + "确需评审时与验收并行分派，不串行等待。已跑通的验收证据在工作区未变更时直接复用"
+                + "（VerifyItem 会自动复用，不重跑）；返工后只复检受影响的项，不全员重跑。");
         String goalBrief = goal == null ? "-" : goal.replaceAll("\\s+", " ").trim();
         if (goalBrief.length() > 120) {
             goalBrief = goalBrief.substring(0, 120) + "…";

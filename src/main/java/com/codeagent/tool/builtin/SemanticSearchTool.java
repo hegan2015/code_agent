@@ -20,7 +20,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** 语义检索：向量召回 + 轻量字面召回混合排序；索引不可用时降级纯字面并标注，不抛裸栈。 */
+/**
+ * 语义检索：向量召回 + 轻量字面召回混合排序；索引不可用时降级纯字面并标注，不抛裸栈。
+ * 融合粒度是 chunk（path#起始行）而不是文件：同文件多个相关方法各自参与排名，
+ * 字面/符号命中落在向量 chunk 行范围内时并入该 chunk 记 hybrid，否则自成一条。
+ */
 @Component
 public class SemanticSearchTool implements Tool {
 
@@ -28,7 +32,9 @@ public class SemanticSearchTool implements Tool {
     private static final double VECTOR_WEIGHT = 1.0;
     private static final double LEXICAL_WEIGHT = 0.8;
     private static final double SYMBOL_WEIGHT = 0.5;
-    private static final int SNIPPET_CAP = 160;
+    private static final int SNIPPET_CAP = 320;
+    /** 字面召回每文件最多保留的行数：同文件多命中点各自成条，但不让单文件刷屏。 */
+    private static final int LEXICAL_LINES_PER_FILE = 3;
 
     private final VectorIndex index;
     private final SymbolIndex symbols;
@@ -41,7 +47,12 @@ public class SemanticSearchTool implements Tool {
         this.distill = distill;
     }
 
-    private record Merged(String path, int line, String snippet, double vector, double lexical, double symbol) {
+    private record Merged(String key, String path, int line, int endLine, String snippet,
+                          double vector, double lexical, double symbol) {
+
+        static String key(String path, int line) {
+            return path + "#" + line;
+        }
 
         String source() {
             int channels = (vector > 0 ? 1 : 0) + (lexical > 0 ? 1 : 0) + (symbol > 0 ? 1 : 0);
@@ -49,6 +60,10 @@ public class SemanticSearchTool implements Tool {
                 return "hybrid";
             }
             return vector > 0 ? "vector" : lexical > 0 ? "lexical" : "symbol";
+        }
+
+        String location() {
+            return endLine > line ? path + ":" + line + "-" + endLine : path + ":" + line;
         }
 
         /** 实现代码优先于测试与文档：检索结果排序的质量信号。 */
@@ -76,9 +91,9 @@ public class SemanticSearchTool implements Tool {
     @Override
     public Map<String, Object> spec() {
         return Schemas.spec(name(),
-                "语义检索工作区代码/文档：向量 + 字面 + 符号名三路召回混合排序，返回 path:line + 来源"
-                        + "(vector/lexical/symbol/hybrid) + snippet。适合按意图找相关实现；"
-                        + "已知符号名用 SymbolSearch，精确正则用 Grep。",
+                "语义检索工作区代码/文档：向量 + 字面 + 符号名三路召回按 chunk 混合排序，"
+                        + "返回 path:line(-endLine) + 来源(vector/lexical/symbol/hybrid) + snippet。"
+                        + "适合按意图找相关实现；已知符号名用 SymbolSearch，精确正则用 Grep。",
                 Schemas.props(
                         "query", Schemas.prop("string", "自然语言或关键词查询"),
                         "max_results", Schemas.prop("integer", "返回条数 1~20，默认 8")),
@@ -136,41 +151,34 @@ public class SemanticSearchTool implements Tool {
         }
         Map<String, Merged> merged = new LinkedHashMap<>();
         for (VectorIndex.Hit h : vectorHits) {
-            Merged prev = merged.get(h.path());
             double v = Math.max(0, Math.min(1, h.score()));
-            if (prev == null || v > prev.vector()) {
-                merged.put(h.path(), new Merged(h.path(), h.line(), firstLine(h.snippet()), v,
-                        prev == null ? 0 : prev.lexical(), prev == null ? 0 : prev.symbol()));
-            }
-        }
-        Map<String, Merged> lexical = lexicalRecall(ws, query);
-        for (Merged l : lexical.values()) {
-            Merged prev = merged.get(l.path());
+            String key = Merged.key(h.path(), h.line());
+            int endLine = h.line() + Math.max(1, h.snippet().split("\n", -1).length) - 1;
+            Merged prev = merged.get(key);
             if (prev == null) {
-                merged.put(l.path(), l);
-            } else {
-                merged.put(l.path(), new Merged(prev.path(), prev.line(), prev.snippet(), prev.vector(),
-                        l.lexical(), prev.symbol()));
+                merged.put(key, new Merged(key, h.path(), h.line(), endLine,
+                        firstLine(h.snippet()), v, 0, 0));
+            } else if (v > prev.vector()) {
+                merged.put(key, new Merged(key, prev.path(), prev.line(), prev.endLine(),
+                        prev.snippet(), v, prev.lexical(), prev.symbol()));
             }
         }
-        Map<String, Merged> symbolHits = symbolRecall(ws, query);
-        for (Merged sym : symbolHits.values()) {
-            Merged prev = merged.get(sym.path());
-            if (prev == null) {
-                merged.put(sym.path(), sym);
-            } else {
-                merged.put(sym.path(), new Merged(prev.path(), prev.line(), prev.snippet(), prev.vector(),
-                        prev.lexical(), sym.symbol()));
-            }
+        List<Merged> lexical = lexicalRecall(ws, query);
+        for (Merged l : lexical) {
+            mergeHit(merged, l);
         }
-        Map<String, Double> fused = fuse(vectorHits, lexical, symbolHits);
+        List<Merged> symbolHits = symbolRecall(ws, query);
+        for (Merged sym : symbolHits) {
+            mergeHit(merged, sym);
+        }
+        Map<String, Double> fused = fuse(merged);
         List<Merged> ranked = new ArrayList<>(merged.values());
         ranked.sort((a, b) -> Double.compare(fusedScore(b, fused), fusedScore(a, fused)));
         StringBuilder head = new StringBuilder("[SemanticSearch] embedder=").append(embedder)
                 .append(" | 向量命中 ").append(vectorHits.size())
                 .append(" · 字面命中 ").append(lexical.size())
                 .append(" · 符号命中 ").append(symbolHits.size())
-                .append(" · 合并 ").append(ranked.size()).append("（RRF 融合）");
+                .append(" · 合并 ").append(ranked.size()).append("（chunk 级 RRF 融合）");
         for (String n : notes) {
             head.append('\n').append("[说明] ").append(n);
         }
@@ -186,7 +194,7 @@ public class SemanticSearchTool implements Tool {
         int shown = Math.min(k, ranked.size());
         for (int i = 0; i < shown; i++) {
             Merged m = ranked.get(i);
-            body.append('\n').append(i + 1).append(". ").append(m.path()).append(':').append(m.line())
+            body.append('\n').append(i + 1).append(". ").append(m.location())
                     .append(" [").append(m.source()).append("] score=")
                     .append(String.format(Locale.ROOT, "%.2f", fusedScore(m, fused)))
                     .append(" | ").append(m.snippet());
@@ -199,29 +207,48 @@ public class SemanticSearchTool implements Tool {
         return ToolResult.ok(body.toString());
     }
 
-    /** 三路名次融合：向量按相似度、字面与符号按各自得分降序，RRF 后归一，再叠加路径偏好。 */
-    private static Map<String, Double> fuse(List<VectorIndex.Hit> vectorHits, Map<String, Merged> lexical,
-                                            Map<String, Merged> symbolHits) {
-        List<VectorIndex.Hit> vs = new ArrayList<>(vectorHits);
-        vs.sort((a, b) -> Double.compare(b.score(), a.score()));
-        LinkedHashSet<String> vectorPaths = new LinkedHashSet<>();
-        for (VectorIndex.Hit h : vs) {
-            vectorPaths.add(h.path());
+    /**
+     * 字面/符号命中并入：落在某向量 chunk 的行范围内 → 记到该 chunk（hybrid）；
+     * 否则按自身 path#行 独立成条，同键取各信道最高分。
+     */
+    private static void mergeHit(Map<String, Merged> merged, Merged hit) {
+        for (Merged m : merged.values()) {
+            if (m.vector() > 0 && m.path().equals(hit.path())
+                    && hit.line() >= m.line() && hit.line() <= m.endLine()) {
+                merged.put(m.key(), new Merged(m.key(), m.path(), m.line(), m.endLine(), m.snippet(),
+                        m.vector(), Math.max(m.lexical(), hit.lexical()), Math.max(m.symbol(), hit.symbol())));
+                return;
+            }
         }
-        return Fusion.normalize(Fusion.rrf(List.of(
-                new Fusion.Channel("vector", VECTOR_WEIGHT, new ArrayList<>(vectorPaths)),
-                new Fusion.Channel("lexical", LEXICAL_WEIGHT, byScoreDesc(lexical, Merged::lexical)),
-                new Fusion.Channel("symbol", SYMBOL_WEIGHT, byScoreDesc(symbolHits, Merged::symbol)))));
+        Merged prev = merged.get(hit.key());
+        if (prev == null) {
+            merged.put(hit.key(), hit);
+        } else {
+            merged.put(hit.key(), new Merged(hit.key(), hit.path(), hit.line(), hit.endLine(), hit.snippet(),
+                    prev.vector(), Math.max(prev.lexical(), hit.lexical()),
+                    Math.max(prev.symbol(), hit.symbol())));
+        }
     }
 
-    private static List<String> byScoreDesc(Map<String, Merged> in, java.util.function.ToDoubleFunction<Merged> f) {
-        List<Merged> list = new ArrayList<>(in.values());
-        list.sort((a, b) -> Double.compare(f.applyAsDouble(b), f.applyAsDouble(a)));
-        return list.stream().map(Merged::path).toList();
+    /** 三路名次融合：各信道内按自身得分降序取 chunk 键，RRF 后归一，再叠加路径偏好。 */
+    private static Map<String, Double> fuse(Map<String, Merged> merged) {
+        return Fusion.normalize(Fusion.rrf(List.of(
+                new Fusion.Channel("vector", VECTOR_WEIGHT, keysByScore(merged, Merged::vector)),
+                new Fusion.Channel("lexical", LEXICAL_WEIGHT, keysByScore(merged, Merged::lexical)),
+                new Fusion.Channel("symbol", SYMBOL_WEIGHT, keysByScore(merged, Merged::symbol)))));
+    }
+
+    private static List<String> keysByScore(Map<String, Merged> in,
+                                            java.util.function.ToDoubleFunction<Merged> f) {
+        return in.values().stream()
+                .filter(m -> f.applyAsDouble(m) > 0)
+                .sorted((a, b) -> Double.compare(f.applyAsDouble(b), f.applyAsDouble(a)))
+                .map(Merged::key)
+                .toList();
     }
 
     private static double fusedScore(Merged m, Map<String, Double> fused) {
-        return fused.getOrDefault(m.path(), 0.0) + Merged.pathBonus(m.path());
+        return fused.getOrDefault(m.key(), 0.0) + Merged.pathBonus(m.path());
     }
 
     /** 查询改写：分词后用空格拼接做第二次向量检索，缓解自然语言长句与代码词形差异；单 token 不重复检索。 */
@@ -242,8 +269,8 @@ public class SemanticSearchTool implements Tool {
         return joined.equalsIgnoreCase(query.strip()) ? "" : joined;
     }
 
-    /** 符号召回：query 分词后按名字匹配类型/方法定义，每个路径取最高分。 */
-    private Map<String, Merged> symbolRecall(Path ws, String query) {
+    /** 符号召回：query 分词后按名字匹配类型/方法定义，每个定义行独立成条。 */
+    private List<Merged> symbolRecall(Path ws, String query) {
         LinkedHashSet<String> terms = new LinkedHashSet<>();
         for (String t : LocalTfidfEmbedder.tokenize(query)) {
             if (t.length() >= 3 && t.chars().anyMatch(c -> c < 0x4E00)) {
@@ -259,17 +286,22 @@ public class SemanticSearchTool implements Tool {
             for (int i = 0; i < defs.size(); i++) {
                 SymbolIndex.Symbol s = defs.get(i);
                 double score = Math.max(0.4, 1.0 - i * 0.15);
-                Merged prev = out.get(s.path());
+                String key = Merged.key(s.path(), s.line());
+                Merged prev = out.get(key);
                 if (prev == null || score > prev.symbol()) {
-                    out.put(s.path(), new Merged(s.path(), s.line(), s.kind() + " " + s.name(), 0, 0, score));
+                    out.put(key, new Merged(key, s.path(), s.line(), s.line(),
+                            s.kind() + " " + s.name(), 0, 0, score));
                 }
             }
         }
-        return out;
+        return new ArrayList<>(out.values());
     }
 
-    /** 轻量字面召回：query 分词后做文件名/内容包含匹配，raw 分归一到 [0,1]。 */
-    private Map<String, Merged> lexicalRecall(Path ws, String query) {
+    /**
+     * 轻量字面召回：query 分词后做文件名/内容包含匹配，raw 分归一到 [0,1]。
+     * 每文件保留命中关键词最多的前几行（各自成条），不再只留全文件最高分一行。
+     */
+    private List<Merged> lexicalRecall(Path ws, String query) {
         LinkedHashSet<String> kwSet = new LinkedHashSet<>();
         for (String t : LocalTfidfEmbedder.tokenize(query)) {
             if (t.length() >= 2) {
@@ -306,37 +338,42 @@ public class SemanticSearchTool implements Tool {
             if (nameHits == 0 && contentKws.isEmpty()) {
                 continue;
             }
-            int bestLine = 1;
-            int bestHits = 0;
-            String bestSnippet = "";
-            String[] lines = text.split("\n", -1);
-            for (int i = 0; i < lines.length; i++) {
-                String ll = lines[i].toLowerCase(Locale.ROOT);
-                int hits = 0;
-                for (String kw : contentKws) {
-                    if (ll.contains(kw)) {
-                        hits++;
-                    }
-                }
-                if (hits > bestHits) {
-                    bestHits = hits;
-                    bestLine = i + 1;
-                    bestSnippet = lines[i].strip();
-                }
-            }
-            if (bestSnippet.isEmpty() && lines.length > 0) {
-                bestSnippet = lines[0].strip();
-            }
             double raw = 0.5 * nameHits / kws.size() + 0.5 * contentKws.size() / kws.size();
             max = Math.max(max, raw);
-            raws.add(new Raw(ws.relativize(f).toString(), bestLine, cap(bestSnippet), raw));
+            String rel = ws.relativize(f).toString();
+            String[] lines = text.split("\n", -1);
+            record LineHit(int line, int hits, String text) {
+            }
+            List<LineHit> hits = new ArrayList<>();
+            for (int i = 0; i < lines.length; i++) {
+                String ll = lines[i].toLowerCase(Locale.ROOT);
+                int n = 0;
+                for (String kw : contentKws) {
+                    if (ll.contains(kw)) {
+                        n++;
+                    }
+                }
+                if (n > 0) {
+                    hits.add(new LineHit(i + 1, n, lines[i].strip()));
+                }
+            }
+            hits.sort((a, b) -> Integer.compare(b.hits(), a.hits()));
+            if (hits.isEmpty()) {
+                raws.add(new Raw(rel, 1, cap(lines.length > 0 ? lines[0].strip() : ""), raw));
+                continue;
+            }
+            for (int i = 0; i < Math.min(LEXICAL_LINES_PER_FILE, hits.size()); i++) {
+                LineHit h = hits.get(i);
+                raws.add(new Raw(rel, h.line(), cap(h.text()), raw));
+            }
         }
-        Map<String, Merged> out = new LinkedHashMap<>();
+        List<Merged> out = new ArrayList<>();
         if (max <= 0) {
             return out;
         }
         for (Raw r : raws) {
-            out.put(r.path(), new Merged(r.path(), r.line(), r.snippet(), 0, r.raw() / max, 0));
+            String key = Merged.key(r.path(), r.line());
+            out.add(new Merged(key, r.path(), r.line(), r.line(), r.snippet(), 0, r.raw() / max, 0));
         }
         return out;
     }

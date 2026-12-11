@@ -69,6 +69,8 @@ final class TurnState {
     String lastAutoVerifySig = null;
     final Set<String> droppedSeen = new HashSet<>();
     int replanNudges = 0;
+    /** 已交给蒸馏观察的 toolLog 前缀长度：压缩前增量沉淀，避免重复全量观察。 */
+    int distillObserved = 0;
 
     /** 本轮工具结果分析结论：进度分析与收敛增强两个阶段共用。 */
     boolean ledgerProgress = false;

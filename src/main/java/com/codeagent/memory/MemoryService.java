@@ -31,26 +31,35 @@ public class MemoryService {
         return s.workspace.resolve(".codeagent/memory");
     }
 
-    /** 注入总量上限：分层各自有单文件上限，但索引里链接很多条目时会叠加失控。 */
+    /** 注入总量上限：总览 + 固定召回正文的硬保险。 */
     private static final int MAX_INJECTED_CHARS = 8_000;
+    /** 每层索引注入上限。 */
+    private static final int INDEX_CAP = 2_500;
+    /** 固定召回（type=user 的偏好/规范）正文直注：这类记忆每轮都生效，不该等检索。 */
+    private static final int FIXED_BODY_CAP = 800;
+    private static final int FIXED_TOTAL_CAP = 2_000;
 
+    /**
+     * 两段式注入（Qoder memory 式）：每轮只注入索引总览 + 固定召回正文，
+     * 其余条目正文由模型用 MemorySearch 按主题取——全量拼接既烧窗口又稀释注意力。
+     */
     public String inject(AgentSession s) {
         StringBuilder sb = new StringBuilder();
-        appendLayer(sb, "用户级", userDir());
-        appendLayer(sb, "项目级", projectDir(s));
+        appendOverview(sb, "用户级", userDir());
+        appendOverview(sb, "项目级", projectDir(s));
         if (sb.isEmpty()) {
             return "";
         }
         String body = sb.toString();
         if (body.length() > MAX_INJECTED_CHARS) {
-            body = body.substring(0, MAX_INJECTED_CHARS)
-                    + "\n[记忆注入已达上限 " + MAX_INJECTED_CHARS + " 字符，后续条目省略：需要时用 ReadFile 读原文件]\n";
+            body = body.substring(0, MAX_INJECTED_CHARS) + "\n[总览已达上限，后续条目省略]\n";
         }
-        return "[跨会话记忆]\n" + body
+        return "[跨会话记忆·总览]\n" + body
+                + "\n以上多为索引（标题+摘要）；需要正文用 MemorySearch（query=主题词）按需取，或 ReadFile 读原文件。\n"
                 + "记忆是历史快照，可能已过期：据此行动前须核实现状；与当前观察冲突时以现状为准。\n";
     }
 
-    private void appendLayer(StringBuilder sb, String label, Path dir) {
+    private void appendOverview(StringBuilder sb, String label, Path dir) {
         Path index = dir.resolve("MEMORY.md");
         if (!Files.exists(index)) {
             return;
@@ -58,19 +67,96 @@ public class MemoryService {
         try {
             String text = readCached(index);
             sb.append("## ").append(label).append("（").append(dir).append("）\n");
-            sb.append(text.length() > 4000 ? text.substring(0, 4000) + "\n[索引已截断]" : text).append('\n');
+            sb.append(text.length() > INDEX_CAP ? text.substring(0, INDEX_CAP) + "\n[索引已截断]" : text)
+                    .append('\n');
+            int fixedChars = 0;
             for (String link : linkedTopics(text)) {
                 Path topic = dir.resolve(link);
-                if (Files.exists(topic)) {
-                    String body = readCached(topic);
-                    sb.append("### ").append(link).append('\n')
-                            .append(body.length() > 3000 ? body.substring(0, 3000) + "\n[已截断]" : body)
-                            .append('\n');
+                if (!Files.exists(topic) || fixedChars >= FIXED_TOTAL_CAP) {
+                    continue;
                 }
+                String body = readCached(topic);
+                if (!"user".equals(frontmatterType(body))) {
+                    continue;
+                }
+                String clipped = body.length() > FIXED_BODY_CAP
+                        ? body.substring(0, FIXED_BODY_CAP) + "\n[已截断]" : body;
+                sb.append("### [固定召回] ").append(link).append('\n').append(clipped).append('\n');
+                fixedChars += clipped.length();
             }
         } catch (Exception e) {
             sb.append("[记忆读取失败：").append(dir).append(" ").append(e.getMessage()).append("]\n");
         }
+    }
+
+    private static String frontmatterType(String body) {
+        if (!body.startsWith("---")) {
+            return "";
+        }
+        int end = body.indexOf("\n---", 3);
+        if (end < 0) {
+            return "";
+        }
+        for (String line : body.substring(0, end).split("\n")) {
+            if (line.startsWith("type:")) {
+                return line.substring(5).strip();
+            }
+        }
+        return "";
+    }
+
+    /** 按主题检索记忆正文：两层目录全扫，标题命中加权，返回相关度最高的前 max 条全文。 */
+    public String search(AgentSession s, String query, int max) {
+        java.util.Set<String> tokens = new java.util.LinkedHashSet<>();
+        for (String t : query.toLowerCase(java.util.Locale.ROOT).split("[^\\p{L}\\p{N}_]+")) {
+            if (t.length() >= 2) {
+                tokens.add(t);
+            }
+        }
+        if (tokens.isEmpty()) {
+            return "[MemorySearch] query 太短，给不出主题词。";
+        }
+        record Scored(String scope, Path file, String title, String body, int hits) {
+        }
+        List<Scored> scored = new ArrayList<>();
+        for (Path dir : List.of(userDir(), projectDir(s))) {
+            String scope = dir.equals(userDir()) ? "user" : "project";
+            try (var st = Files.list(dir)) {
+                for (Path p : st.filter(x -> x.toString().endsWith(".md")
+                        && !x.getFileName().toString().equals("MEMORY.md")).toList()) {
+                    String body = readCached(p);
+                    String name = p.getFileName().toString();
+                    int hits = 0;
+                    for (String t : tokens) {
+                        if (name.toLowerCase(java.util.Locale.ROOT).contains(t)) {
+                            hits += 2;
+                        }
+                        if (body.toLowerCase(java.util.Locale.ROOT).contains(t)) {
+                            hits++;
+                        }
+                    }
+                    if (hits > 0) {
+                        scored.add(new Scored(scope, p, name, body, hits));
+                    }
+                }
+            } catch (Exception ignored) {
+                // 目录不存在视为该层无记忆
+            }
+        }
+        if (scored.isEmpty()) {
+            return "[MemorySearch] 无命中 query=" + query + "。可换主题词，或 ReadFile 直接读记忆目录。";
+        }
+        scored.sort((a, b) -> Integer.compare(b.hits(), a.hits()));
+        StringBuilder sb = new StringBuilder("[MemorySearch] query=").append(query)
+                .append(" 命中 ").append(scored.size()).append(" 条，显示前 ")
+                .append(Math.min(max, scored.size())).append(" 条（历史快照，用前核实现状）\n");
+        for (int i = 0; i < Math.min(max, scored.size()); i++) {
+            Scored e = scored.get(i);
+            String body = e.body().length() > 2000 ? e.body().substring(0, 2000) + "\n[已截断]" : e.body();
+            sb.append("\n## [").append(e.scope()).append("] ").append(e.title()).append('\n')
+                    .append(body).append('\n');
+        }
+        return sb.toString();
     }
 
     private record CachedText(long mtime, long size, String text) {

@@ -146,9 +146,10 @@ public class ModelRouter {
     /**
      * 规划/探索的能力优先路由：能力档里实测通过率更高的优先（画像样本 ≥3），
      * 其次用显式强模型；不参与 cost 降档——这两类调用的质量决定后续全部动作。
+     * 画像键与 ab_bench 写入键一致（locate/edit）：写任务的实测通过率是干活能力的度量。
      */
     public Decision routeStrong(AgentSession s, int occupancyTokens, Set<String> excluded) {
-        return routeCapability(s, occupancyTokens, excluded, "规划/探索", "plan");
+        return routeCapability(s, occupancyTokens, excluded, "规划/探索", "edit");
     }
 
     /** 只读定位同样能力优先：便宜模型会用 Bash 代替检索、编造引用，省下的钱不够返工。 */

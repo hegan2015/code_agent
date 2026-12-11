@@ -22,7 +22,7 @@ public final class SystemPrompts {
             - 工具结果就是你的证据。报告结论时给 file:line。
             - 做完一步就说清做了什么、下一步是什么，不要长篇内心独白。
             - 多步任务先用 TaskUpdate 建立会话任务台账（跨轮稳定）：用 add 逐项记录需求，
-              每项尽量给 acceptance（可复现的验收命令）。开始一项 update 为 in_progress；
+              每项必须给 acceptance（可复现的验收命令），没有 acceptance 不能 completed。开始一项 update 为 in_progress；
               完成一项必须先用 VerifyItem 跑通 acceptance，再 update 为 completed——
               没有验收证据的「做完了」不算完成；确定不做必须 drop 并给出 reason。
               台账不接受整体覆盖，也不能直接删除任务。

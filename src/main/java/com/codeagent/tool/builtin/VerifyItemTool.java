@@ -38,11 +38,13 @@ public class VerifyItemTool implements Tool {
         return Schemas.spec(name(),
                 "执行台账某项的验收命令，通过后写入验收证据，之后才能把该项标记 completed。"
                         + "命令会像 Bash 一样经过权限链；同一任务的验收命令需与 acceptance 一致。"
+                        + "工作区未变更时同一命令直接复用上次通过证据，不重跑；依赖外部状态（服务/网络）的验收传 rerun=true。"
                         + "验收失败时先修再验，不要直接完成；确实做不到就 drop 并写明原因。",
                 Schemas.props(
                         "item_id", Schemas.prop("string", "台账任务 id（t_xxxxxxxx）"),
                         "command", Schemas.prop("string", "验收命令，例如 mvn -q -Dtest=X test、curl -s localhost:8104/health"),
-                        "note", Schemas.prop("string", "本次验收说明，可选")),
+                        "note", Schemas.prop("string", "本次验收说明，可选"),
+                        "rerun", Schemas.prop("boolean", "默认 false；true 时即使有可复用证据也强制重跑")),
                 List.of("item_id", "command"));
     }
 
@@ -99,6 +101,15 @@ public class VerifyItemTool implements Tool {
         } else if (!acceptance.equals(command)) {
             return ToolResult.fail("任务 " + itemId + " 的验收命令是「" + acceptance + "」，与本次「" + command
                     + "」不一致。请用原验收命令执行；若确需更换，先 TaskUpdate 修改 acceptance，再重新验收。");
+        }
+
+        if (!Boolean.TRUE.equals(args.get("rerun"))) {
+            Map<String, Object> prev = Evidence.reusable(ctx.session.workspace, ctx.sessionId(), itemId, command);
+            if (prev != null) {
+                return ToolResult.ok("验收复用：该命令上次已跑通且工作区此后未变更，未重跑（证据时间 "
+                        + prev.get("ts") + "）。\n--- 上次验收输出 ---\n" + prev.get("output")
+                        + "\n现在可以把 " + itemId + " 标记 completed。");
+            }
         }
 
         ToolExecutor executor = executorSource.getObject();

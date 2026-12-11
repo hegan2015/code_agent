@@ -31,13 +31,13 @@ class DistillStoreTest {
                         "BUILD SUCCESS"));
 
         assertEquals(1, store.observe(s, log));
-        assertEquals(0, store.observe(s, log), "同一错误签名不重复新增");
+        assertEquals(0, store.observe(s, log), "同一修复对幂等：压缩前/轮末重复观察不重复计数");
 
         Path f = store.file(ws);
         assertTrue(Files.isRegularFile(f));
         List<String> lines = Files.readAllLines(f);
         assertEquals(1, lines.size());
-        assertTrue(lines.get(0).contains("\"count\":2"));
+        assertTrue(lines.get(0).contains("\"count\":1"));
         assertTrue(lines.get(0).contains("BUILD FAILURE"));
     }
 

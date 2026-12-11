@@ -231,6 +231,25 @@ class ModelRouterTest {
     }
 
     @Test
+    void strongRouteReadsEditProfileWrittenByBench() throws Exception {
+        AgentSession s = new AgentSession("s9b", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("mid", 128000, true, 5, 10),
+                model("strong", 128000, true, 10, 30)));
+        when(catalog.strongModel()).thenReturn("strong");
+        Files.writeString(temp.resolve("model-profile.json"), """
+                {"edit":{"mid":{"pass":9,"n":10},"strong":{"pass":3,"n":10}}}
+                """);
+
+        ModelRouter.Decision d = router.routeStrong(s, 1000, Set.of());
+
+        assertThat(d.model()).isEqualTo("mid");
+        assertThat(d.reason()).contains("实测通过率最优");
+        assertThat(router.routeRepair(s, 1000, Set.of()).model()).isEqualTo("mid");
+    }
+
+    @Test
     void capabilityRouteAlsoDowngradesAfterAutoDowngradeLine() {
         AgentSession s = new AgentSession("s11", temp, ModelCatalog.AUTO);
         when(catalog.describe()).thenReturn(List.of(

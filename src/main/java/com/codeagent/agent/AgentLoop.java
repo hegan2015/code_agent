@@ -245,6 +245,7 @@ public class AgentLoop {
         s.extra.remove("turn_pin_reason");
         s.extra.remove("escalate_turn");
         s.extra.remove("evidence_pack_done");
+        s.extra.remove("evidence_pack_empty");
         s.extra.remove("answer_nudged");
         s.extra.remove("hedge_retried");
         s.reportOnlyTurn = TurnPlan.reportOnly(t.latchKind);
@@ -276,6 +277,7 @@ public class AgentLoop {
         store.recordMessage(s, user, "u_" + shortId());
         // 逐字存档：摘要压缩会物理删历史，需求原文必须另有可靠通道
         Requirements.record(s.workspace, s.id, s.turnStartRound, t.userText);
+        prefetchEvidence(t);
     }
 
     /**
@@ -396,13 +398,13 @@ public class AgentLoop {
     /** 组好本轮上下文：系统提示、工具表、选模、压缩与预算事件。压缩被拒返回 null（本轮终止）。 */
     private RoundContext prepareRound(TurnState t) {
         AgentSession s = t.s;
-        injectEvidencePack(t);
+        escalateIfPackEmpty(t);
         String skillMeta = skillMeta(s);
         String mem = memory.inject(s);
         String system = SystemPrompts.main(s, t.ctx, skillMeta, mem);
         List<Map<String, Object>> schemas = s.toolsWithdrawn ? List.of() : registry.schemas(t.ctx);
-        if (!s.toolsWithdrawn && s.reportOnlyTurn) {
-            schemas = readOnlySchemas(t.ctx, schemas);
+        if (!s.toolsWithdrawn) {
+            schemas = schemasForKind(t, schemas);
         }
 
         /* 窗口过滤要拿当前占用做分母，所以先算一次预算再定模型 */
@@ -411,6 +413,7 @@ public class AgentLoop {
         t.modelsUsed.add(model.name());
         ChatModel aux = modelSelector.compactionModel(s, model, occupancy);
 
+        distillIncremental(t);
         ContextManager.CompressResult cr =
                 context.compressIfNeeded(s, t.ctx, aux, system, schemas, skillMeta, mem);
         announceCompaction(t, system, schemas, skillMeta, mem, cr);
@@ -600,41 +603,27 @@ public class AgentLoop {
             "需要(你|用户)?(手动|自己)?确认|(无法|不能|难以)(确定|确认|判断|断言)|请你(手动)?确认|待(你|用户)确认|有待确认");
 
     /**
-     * 模型声明本轮计划后，宿主先做一次混合检索并把命中位置作为证据包注入历史。
-     * 这是 Qoder 式效率的核心：证据在模型开口前就绪，便宜模型无需用多轮工具调用换同一份线索。
-     * 只覆盖问答/定位/验证/未声明写入的其它轮；命中为空时标记升级，交给能力档模型继续。
+     * Qoder UserPromptSubmit 式宿主预取：每条用户消息开轮即做一次混合检索，
+     * 命中位置作为证据包紧跟用户消息注入——不依赖模型自述 TurnPlan，模型不申报也拿得到证据。
+     * 仅宿主抢占的机械收尾轮（提交/汇报）跳过；超时/失败一律放行，不拖住主循环。
      */
-    private void injectEvidencePack(TurnState t) {
+    private void prefetchEvidence(TurnState t) {
         AgentSession s = t.s;
-        if (t.turnRounds < 1 || s.toolsWithdrawn || s.extra.containsKey("evidence_pack_done")) {
-            return;
-        }
-        TurnPlan.Kind kind = TurnPlan.declared(s);
-        if (kind == null) {
-            return;
-        }
-        s.extra.put("evidence_pack_done", true);
-        if (kind == TurnPlan.Kind.COMMIT || kind == TurnPlan.Kind.REPORT
-                || kind == TurnPlan.Kind.EDIT
-                || Boolean.TRUE.equals(s.extra.get(TurnPlan.WRITE_NEEDED))) {
+        if (t.latchKind == TurnPlan.Kind.COMMIT || t.latchKind == TurnPlan.Kind.REPORT) {
             return;
         }
         Tool search = registry.find(t.ctx, "SemanticSearch");
         if (search == null) {
             return;
         }
-        String goal = s.extra.get(TurnPlan.GOAL) instanceof String g ? g.strip() : "";
-        String query = (goal.isEmpty() ? t.userText : t.userText + " " + goal).strip();
-        ToolResult r = runPrefetch(search, t.ctx, query);
+        s.extra.put("evidence_pack_done", true);
+        ToolResult r = runPrefetch(search, t.ctx, t.userText.strip());
         if (r == null) {
             return;
         }
         if (!r.ok || r.text.contains("[无结果]")) {
-            if (kind != TurnPlan.Kind.OTHER) {
-                s.extra.put("escalate_turn", true);
-            }
-            bus.emit(s.id, "evidence_pack", Map.of("round", t.turnRounds,
-                    "chars", 0, "escalate", true));
+            s.extra.put("evidence_pack_empty", true);
+            bus.emit(s.id, "evidence_pack", Map.of("round", 0, "chars", 0, "escalate", false));
             return;
         }
         String body = r.text.length() <= EVIDENCE_PACK_CHARS
@@ -642,8 +631,48 @@ public class AgentLoop {
         ChatMessage msg = ChatMessage.user(SystemPrompts.EVIDENCE_PACK_HEADER + "\n" + body);
         s.history.add(msg);
         store.recordMessage(s, msg, "u_" + shortId());
-        bus.emit(s.id, "evidence_pack", Map.of("round", t.turnRounds,
+        bus.emit(s.id, "evidence_pack", Map.of("round", 0,
                 "chars", body.length(), "escalate", false));
+    }
+
+    /**
+     * 预取为空时的升级判定：等模型声明计划后，只有取证类轮（问答/定位/验证且无写入）
+     * 才升能力档——写入轮检索为空可能是新仓库无索引，不该因此换贵模型。
+     */
+    private void escalateIfPackEmpty(TurnState t) {
+        AgentSession s = t.s;
+        if (!s.extra.containsKey("evidence_pack_empty")) {
+            return;
+        }
+        TurnPlan.Kind kind = TurnPlan.declared(s);
+        if (kind == null) {
+            return;
+        }
+        s.extra.remove("evidence_pack_empty");
+        boolean evidenceTurn = (kind == TurnPlan.Kind.QUESTION || kind == TurnPlan.Kind.VERIFY
+                || kind == TurnPlan.Kind.LOCATE)
+                && !Boolean.TRUE.equals(s.extra.get(TurnPlan.WRITE_NEEDED));
+        if (evidenceTurn) {
+            s.extra.put("escalate_turn", true);
+            bus.emit(s.id, "evidence_pack", Map.of("round", t.turnRounds, "chars", 0, "escalate", true));
+        }
+    }
+
+    /**
+     * PreCompact 式提前蒸馏：压缩会物理删历史，修复经验必须在删除前落盘。
+     * 每轮压缩判定前与轮末各观察一次；observe 按修复对幂等，重复传全量日志不会重复计数。
+     */
+    private int distillIncremental(TurnState t) {
+        if (t.toolLog.size() <= t.distillObserved) {
+            return 0;
+        }
+        t.distillObserved = t.toolLog.size();
+        try {
+            return distill.observe(t.s, t.toolLog);
+        } catch (RuntimeException e) {
+            log.warn("distill observe fail session={} msg={}", t.s.id, e.getMessage());
+            return 0;
+        }
     }
 
     /** 预取放在虚拟线程里限时执行：索引刷新再慢也不能拖住主循环，超时即放弃（不升级）。 */
@@ -1205,13 +1234,9 @@ public class AgentLoop {
                 rp.put("pollution", delta);
             }
         }
-        try {
-            int learned = distill.observe(s, t.toolLog);
-            if (learned > 0) {
-                rp.put("distill_learned", learned);
-            }
-        } catch (RuntimeException e) {
-            log.warn("distill observe fail session={} msg={}", s.id, e.getMessage());
+        int learned = distillIncremental(t);
+        if (learned > 0) {
+            rp.put("distill_learned", learned);
         }
         if (t.reason.status() == ResultStatus.partial) {
             rp.put("completed", t.turnDone);
@@ -1732,6 +1757,40 @@ public class AgentLoop {
     }
 
     /** 汇报/分析轮的工具表：只读工具，外加只写 .tmp/scratch 的 ScratchRun——分析轮必须能跑探针。 */
+    /**
+     * 按轮类型裁剪工具表（Qoder 懒暴露式）：问答/定位只给检索与元工具，验证加探针与 Bash，
+     * 提交只给 git 相关。省每轮固定 schema token，也防便宜模型拿无关工具绕路。
+     * 未声明计划的 OTHER/EDIT 轮保持全量——裁剪只作用于意图明确的轮。
+     */
+    private List<Map<String, Object>> schemasForKind(TurnState t, List<Map<String, Object>> all) {
+        TurnPlan.Kind kind = t.effectiveKind();
+        if (t.s.reportOnlyTurn || TurnPlan.reportOnly(kind)) {
+            return readOnlySchemas(t.ctx, all);
+        }
+        return switch (kind) {
+            case QUESTION, LOCATE -> byNames(readOnlySchemas(t.ctx, all), Set.of("ScratchRun"), false);
+            case VERIFY -> {
+                List<Map<String, Object>> out = new ArrayList<>(readOnlySchemas(t.ctx, all));
+                out.addAll(byNames(all, Set.of("Bash", "VerifyItem"), true));
+                yield out;
+            }
+            case COMMIT -> byNames(all, Set.of("Bash", "ReadFile", "Glob", "Grep",
+                    "TurnPlan", "AskUserQuestion", "ApprovalQuery", "VerifyItem"), true);
+            default -> all;
+        };
+    }
+
+    private static List<Map<String, Object>> byNames(List<Map<String, Object>> all,
+                                                     Set<String> names, boolean keep) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> sc : all) {
+            if (sc.get("name") instanceof String name && keep == names.contains(name)) {
+                out.add(sc);
+            }
+        }
+        return out;
+    }
+
     private List<Map<String, Object>> readOnlySchemas(ToolContext ctx, List<Map<String, Object>> all) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> sc : all) {

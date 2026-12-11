@@ -8,7 +8,6 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -17,40 +16,61 @@ class MemoryServiceTest {
     @TempDir
     Path temp;
 
-    @Test
-    void injectionIsCappedAcrossLayersAndSaysSo() throws Exception {
+    private MemoryService service(String home) {
         AppProps props = new AppProps();
-        props.setHome(temp.resolve("home").toString());
+        props.setHome(temp.resolve(home).toString());
+        return new MemoryService(props);
+    }
+
+    @Test
+    void injectionIsOverviewOnlyAndPointsToSearch() throws Exception {
         Path ws = temp.resolve("ws");
         Path memory = ws.resolve(".codeagent/memory");
         Files.createDirectories(memory);
         Files.writeString(memory.resolve("MEMORY.md"),
-                "- [a](a.md) — a\n- [b](b.md) — b\n- [c](c.md) — c\n" + "x".repeat(3900));
+                "- [a](a.md) — a\n- [b](b.md) — b\n- [c](c.md) — c\n");
         for (String name : new String[]{"a.md", "b.md", "c.md"}) {
-            Files.writeString(memory.resolve(name), "y".repeat(2500));
+            Files.writeString(memory.resolve(name), "---\ntype: reference\n---\n" + "y".repeat(2500));
         }
 
-        AgentSession s = new AgentSession("s_test", ws, "local-stub");
-        String injected = new MemoryService(props).inject(s);
+        String injected = service("home").inject(new AgentSession("s_test", ws, "local-stub"));
 
-        assertTrue(injected.contains("记忆注入已达上限 8000 字符"), injected.length() + " 未触达总量上限");
-        assertTrue(injected.contains("ReadFile"), "截断提示须给出替代路径");
-        assertTrue(injected.length() < 8600, "总量须明显低于 9000：" + injected.length());
+        assertTrue(injected.contains("总览"), injected);
+        assertTrue(injected.contains("MemorySearch"), "须指路按需检索正文");
+        assertFalse(injected.contains("yyyyy"), "非固定召回条目正文不应全量注入");
+        assertTrue(injected.length() < 1500, "总览应远小于旧全量注入：" + injected.length());
     }
 
     @Test
-    void smallMemoryIsInjectedWhole() throws Exception {
-        AppProps props = new AppProps();
-        props.setHome(temp.resolve("home2").toString());
+    void userTypeEntriesAreFixedRecall() throws Exception {
         Path ws = temp.resolve("ws2");
-        Files.createDirectories(ws.resolve(".codeagent/memory"));
-        Files.writeString(ws.resolve(".codeagent/memory/MEMORY.md"), "- [偏好](pref.md) — 中文\n");
-        Files.writeString(ws.resolve(".codeagent/memory/pref.md"), "# 偏好\n默认中文\n");
+        Path memory = ws.resolve(".codeagent/memory");
+        Files.createDirectories(memory);
+        Files.writeString(memory.resolve("MEMORY.md"), "- [偏好](pref.md) — 中文\n");
+        Files.writeString(memory.resolve("pref.md"), "---\ntype: user\n---\n默认中文\n");
 
-        String injected = new MemoryService(props).inject(new AgentSession("s_test2", ws, "local-stub"));
+        String injected = service("home2").inject(new AgentSession("s_test2", ws, "local-stub"));
 
-        assertTrue(injected.contains("默认中文"));
-        assertFalse(injected.contains("已达上限"));
-        assertEquals(1, injected.split("默认中文", -1).length - 1);
+        assertTrue(injected.contains("默认中文"), "type=user 偏好应固定召回直注正文");
+        assertTrue(injected.contains("固定召回"));
+    }
+
+    @Test
+    void searchReturnsBodiesByTopic() throws Exception {
+        Path ws = temp.resolve("ws3");
+        Path memory = ws.resolve(".codeagent/memory");
+        Files.createDirectories(memory);
+        Files.writeString(memory.resolve("MEMORY.md"), "- [路由](routing.md) — 模型路由决策\n");
+        Files.writeString(memory.resolve("routing.md"), "---\ntype: project\n---\n模型路由按能力画像选模\n");
+        Files.writeString(memory.resolve("other.md"), "---\ntype: reference\n---\n无关条目\n");
+        MemoryService svc = service("home3");
+        AgentSession s = new AgentSession("s_test3", ws, "local-stub");
+
+        String hit = svc.search(s, "模型路由", 3);
+        assertTrue(hit.contains("模型路由按能力画像选模"), hit);
+        assertFalse(hit.contains("无关条目"));
+
+        String miss = svc.search(s, "zzzz不存在", 3);
+        assertTrue(miss.contains("无命中"), miss);
     }
 }

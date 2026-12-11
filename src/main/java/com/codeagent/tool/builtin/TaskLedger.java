@@ -288,15 +288,17 @@ public final class TaskLedger {
     }
 
     /**
-     * 完成闸门：声明了 acceptance 的任务，必须有「同一条验收命令最近一次跑通」的证据，
-     * 否则拒绝 completed。没有证据的「做完了」正是「说 5 做 3」的来源。
+     * 完成闸门：completed 必须有「同一条验收命令最近一次跑通」的证据。
+     * 未声明 acceptance 同样拒绝——留空验收就能绕过证据门禁，正是「说 5 做 3」的来源。
      */
     private static void requireEvidence(ToolContext ctx, Map<String, Object> task) {
+        String id = String.valueOf(task.get("id"));
         String acceptance = text(task.get("acceptance"));
         if (acceptance.isBlank()) {
-            return;
+            throw new LedgerException("任务 " + id + " 没有验收命令，不能标记 completed。"
+                    + "请先用 update 声明 acceptance（一条可执行的检查命令，如测试/构建/文件断言），"
+                    + "再用 VerifyItem 跑通（item_id=" + id + "）；确实无法验证或不再需要请用 drop 并写明 reason。");
         }
-        String id = String.valueOf(task.get("id"));
         if (Evidence.passed(ctx.session.workspace, ctx.sessionId(), id, acceptance)) {
             return;
         }

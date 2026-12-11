@@ -42,7 +42,7 @@ class TaskLedgerTest {
     void addUpdateDropReopenKeepsHistory() {
         ToolContext ctx = ctx("s1");
         TaskLedger.Applied a1 = TaskLedger.apply(ctx, List.of(
-                op("add", "content", "任务甲"),
+                op("add", "content", "任务甲", "acceptance", "mvn -q test"),
                 op("add", "content", "任务乙")));
         assertEquals(1, a1.rev());
         assertEquals(2, a1.tasks().size());
@@ -53,6 +53,7 @@ class TaskLedgerTest {
                 op("update", "id", id1, "status", "in_progress")));
         assertEquals("in_progress", a2.tasks().get(0).get("status"));
 
+        Evidence.record(ctx, id1, "mvn -q test", true, "exit_code=0");
         TaskLedger.Applied a3 = TaskLedger.apply(ctx, List.of(
                 op("update", "id", id1, "status", "completed"),
                 op("drop", "id", id2, "reason", "需求取消")));
@@ -210,6 +211,20 @@ class TaskLedgerTest {
         TaskLedger.Applied done = TaskLedger.apply(ctx, List.of(op("update", "id", id, "status", "completed")));
         assertEquals("completed", done.tasks().get(0).get("status"));
         assertFalse(String.valueOf(done.tasks().get(0).get("verified_at")).isBlank());
+    }
+
+    @Test
+    void completionWithoutAcceptanceIsRejected() {
+        ToolContext ctx = ctx("s1");
+        TaskLedger.Applied a = TaskLedger.apply(ctx, List.of(op("add", "content", "无验收任务")));
+        String id = String.valueOf(a.tasks().get(0).get("id"));
+        TaskLedger.LedgerException e = assertThrows(TaskLedger.LedgerException.class,
+                () -> TaskLedger.apply(ctx, List.of(op("update", "id", id, "status", "completed"))));
+        assertTrue(e.getMessage().contains("acceptance"), "空验收不能绕过证据门禁，须指路先声明验收");
+        TaskLedger.apply(ctx, List.of(op("update", "id", id, "acceptance", "test -f out.txt")));
+        Evidence.record(ctx, id, "test -f out.txt", true, "exit_code=0");
+        TaskLedger.Applied done = TaskLedger.apply(ctx, List.of(op("update", "id", id, "status", "completed")));
+        assertEquals("completed", done.tasks().get(0).get("status"));
     }
 
     @Test
