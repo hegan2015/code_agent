@@ -27,8 +27,9 @@ final class ModelSelector {
     }
 
     /**
-     * auto 路由：先用窗口/Key/单价过滤候选，再按成本排序（有实测样本用实测均次），
-     * 规划/探索、只读定位、修复阶段走能力档强模型，干活走默认强模型，累计金额过降档线再降到窗口够用的最便宜。
+     * auto 路由：先用窗口/Key/单价过滤候选，再按成本排序（有实测样本用实测均次）。
+     * 规划/探索、只读定位、修复阶段走能力档；问答/汇报与干活轮便宜档起步，
+     * 调用失败换下一候选，验收失败下一轮走修复档升级；累计金额过降档线后能力档也降档。
      */
     String resolveModel(AgentSession s, AgentEventListener out, int occupancy) {
         if (!ModelCatalog.AUTO.equals(s.modelName)) {
@@ -38,18 +39,11 @@ final class ModelSelector {
         }
         boolean thinking = thinkingPhase(s);
         boolean repair = verifyFailed(s);
-        boolean readOnly = s.mode == PermissionMode.READ_ONLY;
-        String intentName = String.valueOf(s.extra.getOrDefault("turn_intent", ""));
-        /* 问答同样走能力档：便宜模型会把「有没有/为什么」读成定义检索并草率收口，
-           省下的钱不足以抵消返工。只有纯汇报允许最便宜档。 */
-        boolean locate = "LOCATE".equals(intentName) || "VERIFY".equals(intentName)
-                || "QUESTION".equals(intentName);
-        boolean light = "REPORT".equals(intentName);
         Set<String> excluded = excludedModels(s);
         /* 会话内模型稳定：本轮首次选定的模型在后续轮直接复用，不再按成本重排抖动；
-           规划/修复属于质量关键阶段，允许跳过固定重新取能力档。 */
+           规划/修复/证据不足升级属于质量关键阶段，允许跳过固定重新取能力档。 */
         String pinned = s.extra.get("turn_pinned_model") instanceof String p ? p : null;
-        if (!thinking && !repair && pinned != null && !excluded.contains(pinned)
+        if (!thinking && !repair && !escalated(s) && pinned != null && !excluded.contains(pinned)
                 && windowFits(pinned, occupancy)) {
             String pinReason = s.extra.get("turn_pin_reason") instanceof String r
                     ? r : "本轮固定模型（会话内稳定）";
@@ -64,12 +58,7 @@ final class ModelSelector {
             s.extra.put("auto_reason", pinReason + "（本轮已固定，不再重排）");
             return pinned;
         }
-        ModelRouter.Decision d = thinking
-                ? router.routeStrong(s, occupancy, excluded)
-                : repair ? router.routeRepair(s, occupancy, excluded)
-                : (readOnly || locate) ? router.routeReadOnly(s, occupancy, excluded)
-                : light ? router.routeLight(s, occupancy, excluded)
-                : router.route(s, occupancy, excluded);
+        ModelRouter.Decision d = decide(s, occupancy, excluded);
         if (!thinking && !repair && d.model() != null) {
             s.extra.put("turn_pinned_model", d.model());
             s.extra.put("turn_pin_reason", d.reason());
@@ -87,6 +76,29 @@ final class ModelSelector {
         }
         s.lastModelUsed = name;
         return name;
+    }
+
+    /**
+     * 本轮选模的单一决策点。问答默认成本优先（便宜模型 + 宿主证据包足以作答），
+     * 只有宿主判定证据不足（escalate_turn）才升到能力档；定位/验证/规划仍能力优先。
+     */
+    private ModelRouter.Decision decide(AgentSession s, int occupancy, Set<String> excluded) {
+        String intentName = String.valueOf(s.extra.getOrDefault("turn_intent", ""));
+        boolean question = "QUESTION".equals(intentName);
+        boolean locate = "LOCATE".equals(intentName) || "VERIFY".equals(intentName);
+        boolean light = "REPORT".equals(intentName);
+        return thinkingPhase(s)
+                ? router.routeStrong(s, occupancy, excluded)
+                : verifyFailed(s) ? router.routeRepair(s, occupancy, excluded)
+                : (locate || (question && escalated(s)))
+                ? router.routeReadOnly(s, occupancy, excluded)
+                : (question || light) ? router.routeLight(s, occupancy, excluded)
+                : router.route(s, occupancy, excluded);
+    }
+
+    /** 宿主在本轮内判定证据不足/回答含糊时的升级标记：只影响本轮剩余选模。 */
+    private static boolean escalated(AgentSession s) {
+        return Boolean.TRUE.equals(s.extra.get("escalate_turn"));
     }
 
     /** 压缩/摘要是纯文本活，不必占用强模型额度；候选取不到时用主模型。 */
@@ -112,12 +124,7 @@ final class ModelSelector {
         int occupancy = s.extra.get("auto_occupancy") instanceof Number n ? n.intValue() : 0;
         List<String> remaining = router.candidates(s, occupancy, excluded).stream()
                 .map(ModelRouter.Candidate::name).toList();
-        ModelRouter.Decision next = thinkingPhase(s)
-                ? router.routeStrong(s, occupancy, excluded)
-                : verifyFailed(s) ? router.routeRepair(s, occupancy, excluded)
-                : s.mode == PermissionMode.READ_ONLY
-                ? router.routeReadOnly(s, occupancy, excluded)
-                : router.route(s, occupancy, excluded);
+        ModelRouter.Decision next = decide(s, occupancy, excluded);
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("failed", failed);
         ev.put("reason", why);

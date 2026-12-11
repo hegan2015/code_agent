@@ -55,10 +55,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -241,6 +243,10 @@ public class AgentLoop {
         // 会话内模型稳定：本轮首次选模后固定，非质量原因（修复/规划）不在轮中抖动
         s.extra.remove("turn_pinned_model");
         s.extra.remove("turn_pin_reason");
+        s.extra.remove("escalate_turn");
+        s.extra.remove("evidence_pack_done");
+        s.extra.remove("answer_nudged");
+        s.extra.remove("hedge_retried");
         s.reportOnlyTurn = TurnPlan.reportOnly(t.latchKind);
         s.turnToolBudget = TurnPlan.budget(t.latchKind);
         s.blockedReason = null;
@@ -331,6 +337,9 @@ public class AgentLoop {
             if (analyzeProgress(t, assistant, results)) {
                 continue;
             }
+            if (answerGate(t)) {
+                continue;
+            }
             applyToolBudgetLimit(t);
             applyTimeCap(t);
             if (checkDroppedTasks(t)) {
@@ -387,6 +396,7 @@ public class AgentLoop {
     /** 组好本轮上下文：系统提示、工具表、选模、压缩与预算事件。压缩被拒返回 null（本轮终止）。 */
     private RoundContext prepareRound(TurnState t) {
         AgentSession s = t.s;
+        injectEvidencePack(t);
         String skillMeta = skillMeta(s);
         String mem = memory.inject(s);
         String system = SystemPrompts.main(s, t.ctx, skillMeta, mem);
@@ -478,6 +488,11 @@ public class AgentLoop {
             resp = rc.model().call(wire, rc.schemas(), new AgentEventListenerSink(t.out, messageId));
         } catch (ModelException e) {
             health.record(rc.model().name(), false);
+            boolean rejected = e.code() == ErrorCode.E_MODEL_REJECTED || e.code() == ErrorCode.E_MODEL_AUTH;
+            if (rejected) {
+                /* 欠费/鉴权/模型名错这类确定性拒绝不会马上自愈，先冷却，别让每轮都撞一次 */
+                health.reject(rc.model().name());
+            }
             if (e.code().recoverable()) {
                 log.warn("model fail session={} round={} model={} code={} msg={}",
                         s.id, t.turnRounds, s.lastModelUsed == null ? s.modelName : s.lastModelUsed,
@@ -489,6 +504,15 @@ public class AgentLoop {
             }
             error(t.out, e.code(), e.getMessage());
             if (!e.code().recoverable()) {
+                /* auto 的候选由宿主挑：某个候选确定性拒绝（欠费/鉴权）时剔出并换下一个，不终止整轮 */
+                boolean autoFailover = rejected && ModelCatalog.AUTO.equals(s.modelName)
+                        && s.lastModelUsed != null && t.turnRounds < t.maxRounds;
+                if (autoFailover) {
+                    modelSelector.excludeModel(s, t.out, s.lastModelUsed, e.getMessage());
+                    s.history.add(ChatMessage.user("[宿主] " + s.lastModelUsed + " 不可用（"
+                            + e.getMessage() + "），已剔出本轮候选，下一轮改用其他候选继续。"));
+                    return new ModelOutcome(null, false, messageId);
+                }
                 t.reason = StopReason.error;
                 return new ModelOutcome(null, true, messageId);
             }
@@ -542,7 +566,7 @@ public class AgentLoop {
         }
         /* 一轮最多注入一条宿主动作指令：计划未声明时先让它声明，探索/建台账提示顺延到下一轮 */
         boolean planNudge = t.turnRounds >= 1 && t.turnRounds <= 2 && s.subagentType == null
-                && !s.toolsWithdrawn && TurnPlan.declared(s) == null
+                && !s.toolsWithdrawn && TurnPlan.declared(s) == null && !answerKind(s)
                 && !"commit".equals(t.turnKind) && !"report".equals(t.turnKind);
         if (planNudge) {
             wire.add(ChatMessage.user(SystemPrompts.TURN_PLAN_NUDGE));
@@ -564,8 +588,132 @@ public class AgentLoop {
         return wire;
     }
 
-    private ChatMessage recordAssistant(TurnState t, ChatResponse resp, String messageId) {
+    private static final int EVIDENCE_PACK_CHARS = 1800;
+    private static final long EVIDENCE_PACK_TIMEOUT_MS = 8_000;
+    /** 问答轮的取证上限与收口线：宿主证据包命中时 2~3 轮就该出结论，不允许无界取证。 */
+    private static final int QUESTION_ROUND_CAP = 6;
+    private static final int QUESTION_NUDGE_AT = 3;
+    /** 验证轮允许比问答多跑两步（可能真要跑一次探针），但仍须在个位数轮次内收口。 */
+    private static final int VERIFY_ROUND_CAP = 8;
+    private static final int VERIFY_NUDGE_AT = 4;
+    private static final Pattern HEDGE = Pattern.compile(
+            "需要(你|用户)?(手动|自己)?确认|(无法|不能|难以)(确定|确认|判断|断言)|请你(手动)?确认|待(你|用户)确认|有待确认");
+
+    /**
+     * 模型声明本轮计划后，宿主先做一次混合检索并把命中位置作为证据包注入历史。
+     * 这是 Qoder 式效率的核心：证据在模型开口前就绪，便宜模型无需用多轮工具调用换同一份线索。
+     * 只覆盖问答/定位/验证/未声明写入的其它轮；命中为空时标记升级，交给能力档模型继续。
+     */
+    private void injectEvidencePack(TurnState t) {
         AgentSession s = t.s;
+        if (t.turnRounds < 1 || s.toolsWithdrawn || s.extra.containsKey("evidence_pack_done")) {
+            return;
+        }
+        TurnPlan.Kind kind = TurnPlan.declared(s);
+        if (kind == null) {
+            return;
+        }
+        s.extra.put("evidence_pack_done", true);
+        if (kind == TurnPlan.Kind.COMMIT || kind == TurnPlan.Kind.REPORT
+                || kind == TurnPlan.Kind.EDIT
+                || Boolean.TRUE.equals(s.extra.get(TurnPlan.WRITE_NEEDED))) {
+            return;
+        }
+        Tool search = registry.find(t.ctx, "SemanticSearch");
+        if (search == null) {
+            return;
+        }
+        String goal = s.extra.get(TurnPlan.GOAL) instanceof String g ? g.strip() : "";
+        String query = (goal.isEmpty() ? t.userText : t.userText + " " + goal).strip();
+        ToolResult r = runPrefetch(search, t.ctx, query);
+        if (r == null) {
+            return;
+        }
+        if (!r.ok || r.text.contains("[无结果]")) {
+            if (kind != TurnPlan.Kind.OTHER) {
+                s.extra.put("escalate_turn", true);
+            }
+            bus.emit(s.id, "evidence_pack", Map.of("round", t.turnRounds,
+                    "chars", 0, "escalate", true));
+            return;
+        }
+        String body = r.text.length() <= EVIDENCE_PACK_CHARS
+                ? r.text : r.text.substring(0, EVIDENCE_PACK_CHARS) + "\n…（已截断）";
+        ChatMessage msg = ChatMessage.user(SystemPrompts.EVIDENCE_PACK_HEADER + "\n" + body);
+        s.history.add(msg);
+        store.recordMessage(s, msg, "u_" + shortId());
+        bus.emit(s.id, "evidence_pack", Map.of("round", t.turnRounds,
+                "chars", body.length(), "escalate", false));
+    }
+
+    /** 预取放在虚拟线程里限时执行：索引刷新再慢也不能拖住主循环，超时即放弃（不升级）。 */
+    private ToolResult runPrefetch(Tool search, ToolContext ctx, String query) {
+        Future<ToolResult> f = pool.submit(() -> search.execute(ctx,
+                Map.of("query", query, "max_results", 6)));
+        try {
+            return f.get(EVIDENCE_PACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            f.cancel(true);
+            log.warn("evidence prefetch timeout query={}", query);
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (ExecutionException e) {
+            log.warn("evidence prefetch failed query={}", query, e.getCause());
+            return null;
+        }
+    }
+
+    /** 问答轮的收敛闸门：先催一次结论，再由宿主摘工具强制文本作答。 */
+    private boolean answerGate(TurnState t) {
+        AgentSession s = t.s;
+        if (s.depth > 0 || s.toolsWithdrawn || !answerKind(s)) {
+            return false;
+        }
+        boolean verify = TurnPlan.current(s) == TurnPlan.Kind.VERIFY;
+        int cap = verify ? VERIFY_ROUND_CAP : QUESTION_ROUND_CAP;
+        int nudgeAt = verify ? VERIFY_NUDGE_AT : QUESTION_NUDGE_AT;
+        if (t.turnRounds >= cap) {
+            s.toolsWithdrawn = true;
+            log.warn("answer rounds capped session={} kind={} round={}",
+                    s.id, TurnPlan.current(s), t.turnRounds);
+            error(t.out, ErrorCode.E_LOOP_MAX_ROUNDS, "问答/验证轮已取证 " + t.turnRounds
+                    + " 轮，工具已摘除，正在用现有证据直接作答");
+            s.history.add(ChatMessage.user(SystemPrompts.ANSWER_CONVERGE));
+            bus.emit(s.id, "answer_converge", Map.of("round", t.turnRounds));
+            return true;
+        }
+        if (t.turnRounds >= nudgeAt && s.extra.putIfAbsent("answer_nudged", true) == null) {
+            s.history.add(ChatMessage.user(SystemPrompts.ANSWER_NOW));
+            bus.emit(s.id, "answer_now", Map.of("round", t.turnRounds));
+            return true;
+        }
+        return false;
+    }
+
+    /** 只问答案、不施工的轮次：收敛与台账闸门都按「回答」处理。 */
+    private static boolean answerKind(AgentSession s) {
+        TurnPlan.Kind k = TurnPlan.current(s);
+        return k == TurnPlan.Kind.QUESTION || k == TurnPlan.Kind.VERIFY;
+    }
+
+    /** 结论停在「需要确认」上：升级到能力档追一轮，要求直接判定或指出唯一缺口。只触发一次。 */
+    private boolean maybeRetryHedgedAnswer(TurnState t, ChatResponse resp) {
+        AgentSession s = t.s;
+        if (s.depth > 0 || s.toolsWithdrawn || t.turnRounds > 5
+                || !answerKind(s)
+                || resp.text == null || !HEDGE.matcher(resp.text).find()
+                || s.extra.putIfAbsent("hedge_retried", true) != null) {
+            return false;
+        }
+        s.extra.put("escalate_turn", true);
+        s.history.add(ChatMessage.user(SystemPrompts.ANSWER_DECIDE));
+        bus.emit(s.id, "answer_escalated", Map.of("round", t.turnRounds));
+        return true;
+    }
+
+    private ChatMessage recordAssistant(TurnState t, ChatResponse resp, String messageId) {        AgentSession s = t.s;
         ChatMessage assistant = ChatMessage.assistant(resp.text);
         assistant.toolCalls.addAll(resp.toolCalls);
         s.history.add(assistant);
@@ -587,9 +735,12 @@ public class AgentLoop {
             bus.emit(s.id, "empty_retry", Map.of("round", t.turnRounds, "attempt", t.emptyRetries));
             return true;
         }
+        if (maybeRetryHedgedAnswer(t, resp)) {
+            return true;
+        }
         if (!s.toolsWithdrawn) {
-            // 汇报/提交轮是收尾，不因历史遗留项被拖回施工
-            boolean ledgerGateApplies = t.workTurn();
+            // 汇报/提交轮是收尾，不因历史遗留项被拖回施工；纯问答/验证同理，台账不决定回答
+            boolean ledgerGateApplies = t.workTurn() && !answerKind(s);
             // 只有「本轮确实干过活」才把台账开口当作未完成：纯问答不被历史遗留项打扰
             boolean ledgerTouched = TaskLedger.load(s.workspace, s.id).rev() != t.ledgerRevAtStart;
             String open = ledgerGateApplies && (t.usedToolsThisTurn || ledgerTouched)
@@ -1211,7 +1362,7 @@ public class AgentLoop {
     /** 多步任务却还没建台账：第二轮起注入一次计划提示（只一次，不进历史）。 */
     private boolean shouldNudgePlan(AgentSession s, ToolContext ctx, String userText, int turnRounds) {
         if (turnRounds != 2 || s.toolsWithdrawn || !s.mode.writesAllowed()
-                || s.extra.containsKey("plan_nudged")) {
+                || answerKind(s) || s.extra.containsKey("plan_nudged")) {
             return false;
         }
         if (!looksMultiStep(userText)) {
@@ -1227,7 +1378,7 @@ public class AgentLoop {
     private boolean shouldNudgeExplore(AgentSession s, ToolContext ctx, String userText, int turnRounds,
                                        String turnKind) {
         return turnRounds <= 3 && !s.toolsWithdrawn && s.depth == 0 && s.mode.writesAllowed()
-                && !s.extra.containsKey("explore_nudged")
+                && !s.extra.containsKey("explore_nudged") && !answerKind(s)
                 && !"report".equals(turnKind) && !"commit".equals(turnKind)
                 && looksMultiStep(userText)
                 && !exploreDispatched(s)

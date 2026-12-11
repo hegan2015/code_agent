@@ -48,6 +48,14 @@ public class ModelHealth {
         }
     }
 
+    /** 确定性拒绝（欠费/鉴权/模型名错）不会自行恢复：立即冷却，避免每轮都先撞一次。 */
+    public void reject(String model) {
+        if (model == null || model.isBlank()) {
+            return;
+        }
+        cooldownUntil.put(model, System.currentTimeMillis() + COOLDOWN_MS);
+    }
+
     public boolean healthy(String model) {
         Long until = cooldownUntil.get(model);
         return until == null || until <= System.currentTimeMillis();

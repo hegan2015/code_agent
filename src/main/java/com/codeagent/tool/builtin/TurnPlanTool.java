@@ -33,10 +33,11 @@ public class TurnPlanTool implements Tool {
         evidence.put("items", Map.of("type", "string"));
         return Schemas.spec(name(),
                 "声明本轮计划。每个用户轮次开始时调用一次；发现计划不成立或目标变化时重新调用修订。"
-                        + "kind 含义：LOCATE=定位在哪；QUESTION=解释/问答；VERIFY=确认某行为是否发生（有没有/会不会/是否可见）；"
+                        + "kind 含义：LOCATE=定位在哪；QUESTION=解释/事实问答/「有没有/是否」；"
+                        + "VERIFY=用户明确要求验证某行为或改动是否生效（接受跑测试/探针）；"
                         + "ANALYZE=方案/评估；EDIT=要改代码；COMMIT=提交推送；REPORT=汇报进度；OTHER=其余。"
-                        + "行为类（VERIFY/QUESTION）的 evidence_plan 必须包含运行时测量（命令/探针/判据），"
-                        + "只读静态定义不算验证。",
+                        + "QUESTION 用能直接定性的现有证据回答并标注证据档即可收口；"
+                        + "只有结论取决于运行时值/分支，或用户要求 VERIFY 时，evidence_plan 才安排运行时测量。",
                 Schemas.props(
                         "kind", Schemas.prop("string", "LOCATE | QUESTION | VERIFY | ANALYZE | EDIT | COMMIT | REPORT | OTHER"),
                         "goal", Schemas.prop("string", "用户真正要判定的问题（一句话）"),

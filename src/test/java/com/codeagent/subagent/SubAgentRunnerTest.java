@@ -58,6 +58,24 @@ class SubAgentRunnerTest {
     }
 
     @Test
+    void childInheritsParentTurnModelWhenNoExplicitModel() {
+        Fixture f = new Fixture();
+        f.parent.modelName = ModelCatalog.AUTO;
+        f.parent.lastModelUsed = "deepseek-flash";
+        String[] childModel = new String[1];
+        when(f.loop.run(any(), anyString())).thenAnswer(call -> {
+            AgentSession s = call.getArgument(0);
+            if (s.depth > 0) childModel[0] = s.modelName;
+            return new AgentLoop.Turn(StopReason.completed, "ok", 0);
+        });
+
+        SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "explore", "default", false, null);
+
+        assertNull(dispatch.error());
+        assertEquals("deepseek-flash", childModel[0]);
+    }
+
+    @Test
     void childProgressIsVisibleOnParentWithToolAndRoundDetails() {
         Fixture f = new Fixture();
         when(f.loop.run(any(), anyString())).thenAnswer(call -> {

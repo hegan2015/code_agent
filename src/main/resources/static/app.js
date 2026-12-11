@@ -1847,7 +1847,11 @@ async function api(path, opts) {
 }
 function setChip(id, text) { $(id).textContent = text; }
 /* 内置 local-stub 仅作内部兜底，界面不展示系统默认模型名。 */
-function modelDisplay(name) { return !name || name === 'local-stub' ? '未配置模型' : name; }
+function modelDisplay(name) {
+  if (!name || name === 'local-stub') return '未配置模型';
+  const mo = (S.models || []).find((x) => x.name === name);
+  return mo && mo.key_configured === false ? name + ' · 未配 Key' : name;
+}
 function fmtCompact(n) {
   const v = Number(n) || 0;
   if (v >= 1000000) return (v / 1000000).toFixed(1).replace(/\.0$/, '') + 'm';
@@ -2449,7 +2453,7 @@ function handle(name, p) {
       compactLine(failed ? 'warn' : 'info', failed ? '⚠' : '⇄',
         (failed ? failed + ' 调用失败 → ' : (from ? from + ' → ' : '本轮起用 ')) + to
         + (why ? '：' + why : ''));
-      if (S.pendingModel === 'auto' && to) $('modelLabel').textContent = 'auto · ' + to;
+      if (S.pendingModel === 'auto' && to) $('modelLabel').textContent = 'auto · ' + modelDisplay(to);
       break;
     }
     case 'budget': paintBudget(p); break;
@@ -4300,18 +4304,25 @@ async function toggleModelMenu() {
   } catch (e) { S.models = []; }
   const autoItem = el('button', 'pick-item' + (S.pendingModel === 'auto' ? ' active' : ''));
   autoItem.appendChild(el('span', 'pick-name', 'auto'));
-  autoItem.appendChild(el('span', 'pick-tag', '自动路由 · 规划/探索走强模型'));
+  autoItem.appendChild(el('span', 'pick-tag', '自动路由 · 按任务成本与能力选型'));
   autoItem.onclick = () => { closeMenus(); runCommand('/model auto'); };
   m.appendChild(autoItem);
   if (!S.models.length) m.appendChild(el('div', 'pick-empty', '尚未配置模型 · 请在 ⚙ 设置中添加'));
   S.models.forEach((mo) => {
-    const it = el('button', 'pick-item' + (mo.name === S.pendingModel ? ' active' : ''));
+    const unavailable = mo.key_configured === false;
+    const it = el('button', 'pick-item' + (mo.name === S.pendingModel ? ' active' : '')
+      + (unavailable ? ' is-unavailable' : ''));
     it.appendChild(el('span', 'pick-name', mo.name));
     const tags = [];
     if (mo.vision) tags.push('视觉');
-    if (mo.key_configured === false) tags.push('未配Key');
+    if (unavailable) tags.push('未配 Key · 不可用');
     if (tags.length) it.appendChild(el('span', 'pick-tag', tags.join(' · ')));
-    it.onclick = () => { closeMenus(); runCommand('/model ' + mo.name); };
+    if (unavailable) {
+      it.disabled = true;
+      it.title = '未配置 API Key，暂不可用；请到 ⚙ 设置里配置 Key 或改选其他模型';
+    } else {
+      it.onclick = () => { closeMenus(); runCommand('/model ' + mo.name); };
+    }
     m.appendChild(it);
   });
   const manage = el('button', 'pick-item pick-manage');
@@ -4968,6 +4979,7 @@ document.querySelectorAll('.starter').forEach((b) => {
   try {
     const h = await api('/health');
     S.pendingModel = h.default_model;
+    try { S.models = (await api('/models')).models || []; } catch (e) { S.models = []; }
     $('modelLabel').textContent = modelDisplay(h.default_model);
     row('system', '就绪', 'home ' + h.home + ' · 模型 ' + modelDisplay(h.default_model)
       + ' · MCP ' + (h.mcp_servers.length ? h.mcp_servers.join(', ') : '未配置'));

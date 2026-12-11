@@ -49,7 +49,7 @@ public class SubAgentToolProvider implements ToolProvider {
                             "prompt", Schemas.prop("string", "完整自包含任务说明"),
                             "subagent_type", Schemas.prop("string", "explore | verify | plan | general-purpose | 自定义类型名"),
                             "isolation", Schemas.prop("string", "default | worktree"),
-                            "model", Schemas.prop("string", "可选。指定子 Agent 模型名；不传时 explore/verify/plan 用能力档强模型，其余跟随父层（父为 auto 时用默认强模型）"),
+                            "model", Schemas.prop("string", "可选。指定子 Agent 模型名；不传时跟随父层本轮实际模型（父为 auto 时取本轮已选模型，未跑过则取默认强模型）"),
                             "run_in_background", Schemas.prop("boolean", "默认 true；仅当下一步完全依赖该结果才用 false")),
                     List.of("description", "prompt"));
         }

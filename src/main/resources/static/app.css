@@ -839,6 +839,10 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 }
 .pick-item:hover { background: var(--panel3); filter: none; }
 .pick-item.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.pick-item.is-unavailable { opacity: .55; cursor: not-allowed; }
+.pick-item.is-unavailable:hover { background: transparent; }
+.pick-item.is-unavailable .pick-name { color: var(--dim); }
+.pick-item.is-unavailable .pick-tag { color: var(--warn); }
 .pick-name { color: var(--fg); font-family: var(--mono); font-size: 12px; }
 .pick-item.active .pick-name { color: var(--accent2); }
 .pick-tag { color: var(--dim2); font-size: 10px; }

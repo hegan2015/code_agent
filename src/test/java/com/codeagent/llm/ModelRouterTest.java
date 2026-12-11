@@ -51,7 +51,7 @@ class ModelRouterTest {
 
     @Test
     void emptyPoolKeepsDefaultStrongModel() {
-        ModelRouter.Decision d = ModelRouter.decide(List.of(), "strong", 0, 5);
+        ModelRouter.Decision d = ModelRouter.decide(List.of(), "strong");
 
         assertThat(d.model()).isNull();
         assertThat(d.reason()).contains("无可用候选");
@@ -73,33 +73,33 @@ class ModelRouterTest {
     }
 
     @Test
-    void workRequestUsesStrongModelUntilDowngradeLine() {
+    void workRequestStartsFromCheapestWithStrongAsFallback() {
         List<ModelRouter.Candidate> pool = List.of(cand("cheap", 0.01, null),
                 cand("mid", 0.05, null), cand("strong", 0.2, null));
 
-        assertThat(ModelRouter.decide(pool, "strong", 4.9, 5).model()).isEqualTo("strong");
-        ModelRouter.Decision after = ModelRouter.decide(pool, "strong", 5.0, 5);
-        assertThat(after.model()).isEqualTo("cheap");
-        assertThat(after.reason()).contains("自动降档线");
+        ModelRouter.Decision d = ModelRouter.decide(pool, "strong");
+        assertThat(d.model()).isEqualTo("cheap");
+        assertThat(d.reason()).contains("便宜档起步").contains("验收失败下轮升 strong");
+        assertThat(d.fallbacks()).containsExactly("mid", "strong");
     }
 
     @Test
     void unavailableStrongModelFallsBackToCheapest() {
         ModelRouter.Decision d = ModelRouter.decide(
-                List.of(cand("cheap", 0.01, null), cand("mid", 0.05, null)), "strong", 0, 0);
+                List.of(cand("cheap", 0.01, null), cand("mid", 0.05, null)), "strong");
 
         assertThat(d.model()).isEqualTo("cheap");
-        assertThat(d.reason()).contains("strong 不可用").contains("降级到最便宜可用");
+        assertThat(d.reason()).contains("最便宜可用");
     }
 
     @Test
     void fallbacksAreCheapestFirstAndExcludeChosen() {
         ModelRouter.Decision d = ModelRouter.decide(List.of(cand("cheap", 0.01, null),
                 cand("mid", 0.05, null), cand("strong", 0.2, null), cand("extra", 0.9, null)),
-                "strong", 0, 5);
+                "strong");
 
-        assertThat(d.model()).isEqualTo("strong");
-        assertThat(d.fallbacks()).containsExactly("cheap", "mid", "extra");
+        assertThat(d.model()).isEqualTo("cheap");
+        assertThat(d.fallbacks()).containsExactly("mid", "strong", "extra");
     }
 
     @Test
@@ -167,7 +167,7 @@ class ModelRouterTest {
 
         assertThat(pool.get(0).name()).isEqualTo("mid");
         assertThat(pool.get(0).measuredPerCall()).isNotNull();
-        assertThat(ModelRouter.decide(pool, "strong", 0, 5).reason()).contains("实测均次");
+        assertThat(ModelRouter.decide(pool, "strong").reason()).contains("实测均次");
         assertThat(router.auxModel(s, 1000, "strong", Set.of())).isEqualTo("mid");
     }
 
@@ -228,6 +228,34 @@ class ModelRouterTest {
 
         assertThat(d.model()).isEqualTo("mid");
         assertThat(d.reason()).contains("实测通过率最优").contains("90");
+    }
+
+    @Test
+    void capabilityRouteAlsoDowngradesAfterAutoDowngradeLine() {
+        AgentSession s = new AgentSession("s11", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("strong", 128000, true, 100, 300)));
+        when(catalog.strongModel()).thenReturn("strong");
+        props.setAutoDowngradeCost(0.01);
+        cost.record(s, "strong", new Usage(100000, 1000, 0, 100000, true), "turn");
+
+        ModelRouter.Decision d = router.routeReadOnly(s, 1000, Set.of());
+
+        assertThat(d.model()).isEqualTo("cheap");
+        assertThat(d.reason()).contains("自动降档线").contains("只读定位");
+    }
+
+    @Test
+    void rejectedModelIsCooledImmediately() {
+        AgentSession s = new AgentSession("s12", temp, ModelCatalog.AUTO);
+        when(catalog.describe()).thenReturn(List.of(
+                model("cheap", 128000, true, 1, 2),
+                model("strong", 128000, true, 10, 30)));
+
+        router.health().reject("cheap");
+
+        assertThat(router.routeLight(s, 1000, Set.of()).model()).isEqualTo("strong");
     }
 
     @Test

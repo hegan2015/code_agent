@@ -298,10 +298,11 @@ struct CardBG: View {
 struct PickPill: View {
     let label: String
     let value: String
+    var warn = false
     var body: some View {
         HStack(spacing: 6) {
             Text(label).font(DS.mono(11)).foregroundStyle(DS.dim)
-            Text(value).font(DS.mono(11, .semibold)).foregroundStyle(DS.fg).lineLimit(1)
+            Text(value).font(DS.mono(11, .semibold)).foregroundStyle(warn ? DS.warn : DS.fg).lineLimit(1)
             Text("▾").font(DS.mono(9)).foregroundStyle(DS.dim2)
         }
         .padding(.horizontal, 12).padding(.vertical, 4)
@@ -312,13 +313,15 @@ struct PickPill: View {
 
 /// NSMenu 回调（SwiftUI Menu 的 borderlessButton 样式在 macOS 26 只画第一个 Text，吞掉自定义标签）
 private final class PillPick: NSObject {
+    let id: String
     let pick: (String) -> Void
-    init(_ p: @escaping (String) -> Void) { pick = p }
+    init(_ id: String, _ p: @escaping (String) -> Void) { self.id = id; pick = p }
 }
 
 private final class PillMenuTarget: NSObject {
     @objc func fire(_ item: NSMenuItem) {
-        (item.representedObject as? PillPick)?.pick(item.title)
+        guard let p = item.representedObject as? PillPick else { return }
+        p.pick(p.id)
     }
 }
 
@@ -1039,21 +1042,25 @@ struct SessionDetailView: View {
     }
 
     /// .pick-btn：胶囊选择器，点开是原生菜单（NSMenu 保证自定义标签完整渲染）
+    /// 不可用项仍展示（便于发现未配 Key 的模型），但标灰禁用；titles 只影响展示文本，回调始终拿到原始 id
     private func pillMenu(_ label: String, _ value: String, _ options: [String],
+                          titles: [String: String] = [:], disabled: Set<String> = [],
+                          warn: Bool = false,
                           pick: @escaping (String) -> Void) -> some View {
         Button {
             let menu = NSMenu()
             menu.autoenablesItems = false
             for m in options {
-                let it = NSMenuItem(title: m, action: #selector(PillMenuTarget.fire(_:)), keyEquivalent: "")
+                let it = NSMenuItem(title: titles[m] ?? m, action: #selector(PillMenuTarget.fire(_:)), keyEquivalent: "")
                 it.target = pillMenuTarget
-                it.representedObject = PillPick(pick)
+                it.representedObject = PillPick(m, pick)
                 it.state = m == value ? .on : .off
+                it.isEnabled = !disabled.contains(m)
                 menu.addItem(it)
             }
             menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         } label: {
-            PickPill(label: label, value: value)
+            PickPill(label: label, value: value, warn: warn)
         }
         .buttonStyle(.plain)
         .help(label)
@@ -1124,6 +1131,11 @@ struct SessionDetailView: View {
         let hot = !state.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let canSend = !state.sending && (hot || !state.ui.pendingImages.isEmpty)
         let busy = ["RUNNING", "AWAITING_APPROVAL"].contains(state.snapshot?["state"].text ?? "")
+        let modelIDs = ["auto"] + state.models.map(\.id)
+        let noKey = state.models.filter { !$0.keyConfigured }
+        let modelTitles = Dictionary(uniqueKeysWithValues: noKey.map { ($0.id, "\($0.id)（未配 Key，不可用）") })
+        let curModel = nonEmpty(state.snapshot?["model"].text)
+        let curNoKey = state.models.first { $0.id == curModel }?.keyConfigured == false
         return VStack(spacing: 8) {
             queuePanel
             planCard
@@ -1177,8 +1189,10 @@ struct SessionDetailView: View {
                          ["READ_ONLY", "PLAN", "ASK", "AUTO"]) { m in
                     Task { await state.switchMode(m) }
                 }
-                pillMenu("模型", nonEmpty(state.snapshot?["model"].text),
-                         ["auto"] + state.models.map(\.id)) { m in
+                pillMenu("模型", curNoKey ? curModel + " · 未配 Key" : curModel, modelIDs,
+                         titles: modelTitles,
+                         disabled: Set(noKey.map(\.id)),
+                         warn: curNoKey) { m in
                     Task { await state.switchModel(m) }
                 }
                 Spacer(minLength: 12)

@@ -15,7 +15,8 @@ import java.util.Set;
  * auto 模型路由（详细设计 §4.6）。成本决策三件事：
  * 规划/探索、只读定位、修复阶段按能力选（routeStrong/routeReadOnly/routeRepair），
  * 其余按成本选：先用「可用性 + 上下文窗口」筛掉跑不动的候选，再按成本排序
- * （有实测样本用实测，否则用挂牌单价估算），最后按已花金额决定是否从强模型降到最便宜可用模型。
+ * （有实测样本用实测，否则用挂牌单价估算）。干活轮与问答一样便宜档起步：
+ * 调用失败换下一候选，验收失败下一轮走修复档升级。累计金额过降档线后，能力档也降到最便宜可用。
  * 只读定位曾走最便宜档，评测显示便宜模型会拿 Bash 代替检索、编造引用，故改回能力优先。
  */
 @Component
@@ -57,8 +58,7 @@ public class ModelRouter {
     }
 
     /** 纯决策函数，便于单测；pool 需已按可用性与窗口过滤并按成本升序。 */
-    public static Decision decide(List<Candidate> pool, String strong,
-                                  double spent, double downgradeAt) {
+    public static Decision decide(List<Candidate> pool, String strong) {
         if (pool.isEmpty()) {
             return new Decision(null, "无可用候选（缺 Key/单价，或窗口容不下当前占用），沿用默认强模型", List.of());
         }
@@ -70,27 +70,21 @@ public class ModelRouter {
                 break;
             }
         }
-        Candidate chosen;
         String reason;
-        if (downgradeAt > 0 && spent >= downgradeAt) {
-            chosen = cheap;
-            reason = "已花 " + spent + " 达自动降档线 " + downgradeAt + " → 切最便宜可用 "
-                    + cheap.name() + costBasis(cheap);
-        } else if (strongC != null) {
-            chosen = strongC;
-            reason = "干活请求 → 默认强模型 " + strongC.name() + costBasis(strongC) + windowNote(strongC);
+        if (strongC == null || strongC.name().equals(cheap.name())) {
+            reason = "干活请求 → 最便宜可用 " + cheap.name() + costBasis(cheap) + windowNote(cheap);
         } else {
-            chosen = cheap;
-            reason = "默认强模型 " + strong + " 不可用（缺 Key/单价或窗口不足）→ 降级到最便宜可用 "
-                    + cheap.name() + costBasis(cheap);
+            /* 与问答同思路：先便宜档，调用失败自动换下一候选，验收失败下一轮走修复档升强 */
+            reason = "干活请求 → 便宜档起步 " + cheap.name() + costBasis(cheap)
+                    + "（调用失败换下一候选，验收失败下轮升 " + strongC.name() + "）" + windowNote(cheap);
         }
         List<String> fallbacks = new ArrayList<>();
         for (Candidate c : pool) {
-            if (!c.name().equals(chosen.name()) && fallbacks.size() < 3) {
+            if (!c.name().equals(cheap.name()) && fallbacks.size() < 3) {
                 fallbacks.add(c.name());
             }
         }
-        return new Decision(chosen.name(), reason, fallbacks);
+        return new Decision(cheap.name(), reason, fallbacks);
     }
 
     private static String costBasis(Candidate c) {
@@ -146,9 +140,7 @@ public class ModelRouter {
 
     /** auto 主模型选择；返回 null 模型表示交回调用方回退 strongDefault。 */
     public Decision route(AgentSession s, int occupancyTokens, Set<String> excluded) {
-        double spent = cost.gateAmount(s);
-        double downgradeAt = props.getAutoDowngradeCost();
-        return decide(candidates(s, occupancyTokens, excluded), catalog.strongDefault(), spent, downgradeAt);
+        return decide(candidates(s, occupancyTokens, excluded), catalog.strongDefault());
     }
 
     /**
@@ -187,6 +179,20 @@ public class ModelRouter {
         if (pool.isEmpty()) {
             return new Decision(null, "无可用候选（缺 Key/单价，或窗口容不下当前占用），沿用默认强模型",
                     List.of());
+        }
+        double line = props.getAutoDowngradeCost();
+        double spent = cost.gateAmount(s);
+        if (line > 0 && spent >= line) {
+            Candidate cheap = pool.get(0);
+            List<String> fallbacks = new ArrayList<>();
+            for (Candidate c : pool) {
+                if (!c.name().equals(cheap.name()) && fallbacks.size() < 3) {
+                    fallbacks.add(c.name());
+                }
+            }
+            return new Decision(cheap.name(), "已花 " + round(spent) + " 达自动降档线 " + line
+                    + " → " + phase + "也取最便宜可用 " + cheap.name() + costBasis(cheap) + windowNote(cheap),
+                    fallbacks);
         }
         String preferred = catalog.strongModel();
         Candidate chosen = null;

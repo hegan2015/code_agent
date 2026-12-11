@@ -46,13 +46,15 @@ class SystemPromptsTest {
     }
 
     @Test
-    void turnPlanNudgeRequiresRuntimeEvidenceForBehavior() {
+    void turnPlanNudgeTiersEvidenceByKind() {
         String nudge = SystemPrompts.TURN_PLAN_NUDGE;
         assertTrue(nudge.contains("TurnPlan"));
+        assertTrue(nudge.contains("QUESTION"));
         assertTrue(nudge.contains("VERIFY"));
         assertTrue(nudge.contains("evidence_plan"));
         assertTrue(nudge.contains("运行时测量"));
-        assertTrue(nudge.contains("ScratchRun"));
+        assertTrue(nudge.contains("ScratchRun"), "VERIFY 的运行时测量要保留探针选项");
+        assertTrue(nudge.contains("证据足够就收口"), "QUESTION 不得被强制多轮运行时验证");
 
         String verify = SystemPrompts.VERIFY_HINT;
         assertTrue(verify.contains("可替代证据"), verify);

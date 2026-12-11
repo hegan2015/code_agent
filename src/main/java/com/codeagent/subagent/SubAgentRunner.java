@@ -155,11 +155,9 @@ public class SubAgentRunner {
                 return new Dispatch(null, "未知模型：" + requestedModel + "。可用：" + models.names(), null);
             }
             childModel = requestedModel;
-        } else if ("explore".equals(kind) || "plan".equals(kind) || "verify".equals(kind)) {
-            /* 探索、规划与行为验证决定后续全部动作的质量：用能力档模型，而不是最便宜的 */
-            String strong = models.strongModel();
-            childModel = strong != null && !strong.isBlank() ? strong : effectiveModel(parent);
         } else {
+            /* 跟随父层本轮实际模型：父轮次已由 ModelSelector 按任务与画像选过档，
+               子代理再无条件换强模型既违背用户选择，也重复付能力档的钱。 */
             childModel = effectiveModel(parent);
         }
 
