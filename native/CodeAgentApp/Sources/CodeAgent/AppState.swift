@@ -116,6 +116,13 @@ struct ModelInfo: Identifiable, Equatable {
     var keyConfigured: Bool
 }
 
+/// 待发图片附件：UUID 身份保证增删时 SwiftUI 不会按下标取到越界元素
+struct PendingImage: Identifiable, Equatable {
+    let id = UUID()
+    let name: String
+    let dataURL: String
+}
+
 /// 斜杠命令目录（GET /api/commands?session_id=），用于输入区补全
 struct CommandInfo: Identifiable, Equatable {
     var id: String { name }
@@ -266,7 +273,7 @@ struct UIState {
     var treeScrollTick = 0
     // 每次成功打开预览 +1，目录树据此跟到该文件（自检样本直接赋值 previewPath 不触发）
     var previewOpenSeq = 0
-    var pendingImages: [(name: String, dataURL: String)] = []
+    var pendingImages: [PendingImage] = []
     var planText = ""
     var fileQuery = ""
     var fileResults: [J] = []

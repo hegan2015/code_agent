@@ -1139,21 +1139,26 @@ struct SessionDetailView: View {
         return VStack(spacing: 8) {
             queuePanel
             planCard
-            imageChips
             slashSuggest
             HStack(alignment: .bottom, spacing: 8) {
-                ZStack(alignment: .topLeading) {
-                    ComposerEditor(text: state.binding(\.input), onPasteImage: { name, dataURL in
-                        state.ui.pendingImages.append((name: name, dataURL: dataURL))
-                    })
-                        .frame(height: editorHeight - 12)
-                        .padding(.horizontal, 8).padding(.vertical, 6)
-                    if state.input.isEmpty {
-                        Text("输入消息，/ 触发命令；⌘↵ 发送，↵ 换行，⌘. 中断")
-                            .font(DS.mono(13))
-                            .foregroundStyle(DS.dim2)
-                            .padding(.horizontal, 13).padding(.vertical, 14)
-                            .allowsHitTesting(false)
+                // 图片 chip 放在输入框内部上方：与文字同框，一次发送即同一条图文消息
+                VStack(alignment: .leading, spacing: 0) {
+                    imageChips
+                        .padding(.horizontal, 8)
+                        .padding(.top, 6)
+                    ZStack(alignment: .topLeading) {
+                        ComposerEditor(text: state.binding(\.input), onPasteImage: { name, dataURL in
+                            state.ui.pendingImages.append(PendingImage(name: name, dataURL: dataURL))
+                        })
+                            .frame(height: editorHeight - 12)
+                            .padding(.horizontal, 8).padding(.vertical, 6)
+                        if state.input.isEmpty {
+                            Text("输入消息，/ 触发命令；⌘↵ 发送，↵ 换行，⌘. 中断")
+                                .font(DS.mono(13))
+                                .foregroundStyle(DS.dim2)
+                                .padding(.horizontal, 13).padding(.vertical, 14)
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
                 .background(DS.panel2, in: RoundedRectangle(cornerRadius: DS.rLG, style: .continuous))
@@ -1358,20 +1363,20 @@ struct SessionDetailView: View {
     private var imageChips: some View {
         if !state.ui.pendingImages.isEmpty {
             HStack(spacing: 6) {
-                ForEach(state.ui.pendingImages.indices, id: \.self) { i in
+                ForEach(state.ui.pendingImages) { img in
                     HStack(spacing: 4) {
                         Image(systemName: "photo").font(.system(size: 9)).foregroundStyle(DS.accent2)
-                        Text(state.ui.pendingImages[i].name).font(.system(size: 10))
+                        Text(img.name).font(.system(size: 10))
                             .foregroundStyle(DS.sub).lineLimit(1)
                         Button {
-                            state.ui.pendingImages.remove(at: i)
+                            state.ui.pendingImages.removeAll { $0.id == img.id }
                         } label: {
                             Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(DS.dim)
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 6).padding(.vertical, 3)
-                    .background(DS.panel2, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .background(DS.panel3, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(DS.line, lineWidth: 1))
                 }
                 Spacer(minLength: 0)
@@ -1390,8 +1395,9 @@ struct SessionDetailView: View {
             guard let d = try? Data(contentsOf: u), d.count <= 5_000_000 else { continue }
             let ext = u.pathExtension.lowercased()
             let mime = ext == "png" ? "image/png" : (ext == "gif" ? "image/gif" : (ext == "webp" ? "image/webp" : "image/jpeg"))
-            state.ui.pendingImages.append((name: u.lastPathComponent,
-                                           dataURL: "data:\(mime);base64," + d.base64EncodedString()))
+            state.ui.pendingImages.append(PendingImage(
+                name: u.lastPathComponent,
+                dataURL: "data:\(mime);base64," + d.base64EncodedString()))
         }
     }
 }
