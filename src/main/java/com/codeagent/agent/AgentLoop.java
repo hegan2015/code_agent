@@ -1397,6 +1397,9 @@ public class AgentLoop {
             ev.put("text", u.text());
             ev.put("queued", false);
             ev.put("steered", true);
+            if (!u.imageMetas().isEmpty()) {
+                ev.put("images", u.imageMetas());
+            }
             if (u.internal()) {
                 ev.put("internal", true);
             }

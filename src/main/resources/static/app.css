@@ -587,6 +587,14 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 }
 .tool-image img { display: block; max-width: 100%; max-height: 420px; }
 
+/* 用户附图（提交时落盘的会话附件，事件只带 URL） */
+.user-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.user-image {
+  display: block; border: 1px solid var(--line2); border-radius: 6px; overflow: hidden;
+  line-height: 0;
+}
+.user-image img { display: block; max-width: 220px; max-height: 160px; }
+
 @media (max-width: 720px) {
   .changes-card { width: 100vw; height: 100vh; max-height: none; border-radius: 0; }
   .chg-head-stats { display: none; }

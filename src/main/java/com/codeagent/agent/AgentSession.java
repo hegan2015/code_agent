@@ -225,29 +225,41 @@ public class AgentSession {
         private volatile boolean highPriority;
         /** 图片 dataURL 列表，随本条输入进入模型 wire（多模态）。 */
         private final List<String> images;
+        /** 图片落盘后的轻量元数据（url/name），只用于事件回显，不进模型 wire。 */
+        private final List<Map<String, Object>> imageMetas;
         /** 系统注入（子代理回执等）而非用户输入：前端不渲染成用户气泡，不计入需求原文档案。 */
         private final boolean internal;
 
-        private UserInput(String id, String text, boolean highPriority, List<String> images, boolean internal) {
+        private UserInput(String id, String text, boolean highPriority, List<String> images,
+                          List<Map<String, Object>> imageMetas, boolean internal) {
             this.id = id;
             this.text = text;
             this.highPriority = highPriority;
             this.images = images == null ? List.of() : List.copyOf(images);
+            this.imageMetas = imageMetas == null ? List.of() : List.copyOf(imageMetas);
             this.internal = internal;
         }
 
         public static UserInput queued(String text, boolean highPriority, List<String> images) {
-            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, highPriority, images, false);
+            return queued(text, highPriority, images, List.of());
+        }
+
+        public static UserInput queued(String text, boolean highPriority, List<String> images,
+                                       List<Map<String, Object>> imageMetas) {
+            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text,
+                    highPriority, images, imageMetas, false);
         }
 
         public static UserInput receipt(String text) {
-            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text, true, List.of(), true);
+            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text,
+                    true, List.of(), List.of(), true);
         }
 
         public String id() { return id; }
         public String text() { return text; }
         public boolean highPriority() { return highPriority; }
         public List<String> images() { return images; }
+        public List<Map<String, Object>> imageMetas() { return imageMetas; }
         public boolean internal() { return internal; }
     }
 

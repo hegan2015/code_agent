@@ -1110,6 +1110,36 @@ function row(kind, who, text, target = null) {
 }
 function mdBody(b, text) { b.innerHTML = MD.render(text); MD.bindCopy(b); }
 
+/* 用户附图：新版事件带落盘附件 URL；旧轨迹只有 message 记录里的 dataURL，也一并回显 */
+function rowWithImages(kind, who, text, images) {
+  const b = row(kind, who, text);
+  attachUserImages(b, images);
+  return b;
+}
+
+function attachUserImages(body, images) {
+  if (!body || !Array.isArray(images) || !images.length) return;
+  if (body.querySelector('.user-images')) return;
+  const strip = el('div', 'user-images');
+  images.forEach((img) => {
+    const url = typeof img === 'string' ? img : (img && img.url);
+    if (!url) return;
+    const name = typeof img === 'string' ? '附图' : (img.name || '附图');
+    const link = el('a', 'user-image');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.title = '新窗口打开原图：' + name;
+    const im = el('img');
+    im.src = url;
+    im.alt = name;
+    im.loading = 'lazy';
+    link.appendChild(im);
+    strip.appendChild(link);
+  });
+  if (strip.childElementCount) body.appendChild(strip);
+}
+
 /* 子代理回执正文是结构化 JSON：时间线只留标题行与终态，细节以子任务卡为准 */
 function clipReceipt(text) {
   const raw = String(text || '');
@@ -2376,7 +2406,9 @@ function handle(name, p) {
         row('system', '子代理回执', clipReceipt(p.text));
         break;
       }
-      row('user', '你', p.text);
+      const userBody = rowWithImages('user', '你', p.text, p.images);
+      S.lastUserBody = userBody;
+      S.lastUserText = p.text;
       break;
     case 'token': {
       hideWelcome();
@@ -2443,6 +2475,11 @@ function handle(name, p) {
         mdBody(b, p.content);
         S.lastAssistantRow = b.parentElement;
         if (S.timeline) scrollStick();
+      } else if (p.role === 'user' && Array.isArray(p.images) && p.images.length) {
+        /* 旧轨迹：图片只存在 message 记录里（dataURL），补到刚渲染的同文「你」气泡 */
+        if (S.lastUserBody && (p.content || '') === S.lastUserText) {
+          attachUserImages(S.lastUserBody, p.images);
+        }
       }
       break;
     case 'model_switch': {

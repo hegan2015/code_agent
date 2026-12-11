@@ -1094,6 +1094,28 @@ public class ApiController {
         return new ResponseEntity<>(Files.readAllBytes(f), headers, HttpStatus.OK);
     }
 
+    /** 用户附图回传：仅限 home/attachments/<会话>/ 下的图片；文件名是内容哈希，可长缓存。 */
+    @GetMapping("/sessions/{id}/attachments/{name}")
+    public ResponseEntity<byte[]> attachment(@PathVariable String id, @PathVariable String name) throws Exception {
+        if (!name.matches("[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\\.(png|jpg|jpeg|webp|gif)")) {
+            throw new IllegalArgumentException("非法附件名：" + name);
+        }
+        String safe = id.replaceAll("[^A-Za-z0-9_-]", "_");
+        Path dir = Path.of(props.getHome(), "attachments", safe).toAbsolutePath().normalize();
+        Path f = dir.resolve(name).normalize();
+        if (!f.startsWith(dir) || !Files.isRegularFile(f)) {
+            throw new IllegalArgumentException("附件不存在：" + name);
+        }
+        String type = name.endsWith(".png") ? "image/png"
+                : name.endsWith(".gif") ? "image/gif"
+                : name.endsWith(".webp") ? "image/webp" : "image/jpeg";
+        HttpHeaders headers = new HttpHeaders();
+        headers.set("Content-Type", type);
+        headers.set("Cache-Control", "max-age=31536000, immutable");
+        headers.set("X-Content-Type-Options", "nosniff");
+        return new ResponseEntity<>(Files.readAllBytes(f), headers, HttpStatus.OK);
+    }
+
     @GetMapping("/health")
     public Map<String, Object> health() {
         return Map.of("ok", true, "home", props.getHome(), "workspace", props.getWorkspace(),

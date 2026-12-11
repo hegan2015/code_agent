@@ -17,7 +17,9 @@ import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,6 +40,9 @@ public class SessionManager {
 
     private static final Pattern AT_REF = Pattern.compile("(?<![\\w/])@([\\w./\\-]+)");
     private static final int ATTACH_INLINE_LIMIT = 4000;
+    private static final Pattern DATA_URL = Pattern.compile("data:image/([A-Za-z]+);base64,(.+)", Pattern.DOTALL);
+    /** 与模型侧单图上限对齐；超限图不落盘（仍按原 dataURL 交给模型侧校验）。 */
+    private static final int MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 
     private final AppProps props;
     private final org.springframework.beans.factory.ObjectProvider<AgentLoop> loop;
@@ -196,6 +201,8 @@ public class SessionManager {
                         + "请改用文字描述，或用 /model 切到支持视觉的模型。");
             }
         }
+        // 图片落盘为附件：事件只带 URL（回放、重开界面都能回显），base64 不进事件流
+        List<Map<String, Object>> imageMetas = storeImageAttachments(s.id, images);
         String expanded = expandAttachments(s, text);
         HookBus.Result hr = hooks.fire(HookEvent.USER_PROMPT_SUBMIT, s,
                 Map.of("text", expanded, "session_id", id));
@@ -215,15 +222,28 @@ public class SessionManager {
                 id, expanded.length(), images == null ? 0 : images.size(), !started,
                 highPriority ? "HIGH" : "NORMAL");
         if (!started) {
-            AgentSession.UserInput input = AgentSession.UserInput.queued(expanded, highPriority, images);
+            AgentSession.UserInput input = AgentSession.UserInput.queued(expanded, highPriority, images, imageMetas);
             ack.put("queue_id", input.id());
             s.queue.add(input);
-            bus.emit(id, "user_message", Map.of("queue_id", input.id(), "text", expanded, "queued", true,
-                    "steered", highPriority));
+            Map<String, Object> queuedEvent = new LinkedHashMap<>();
+            queuedEvent.put("queue_id", input.id());
+            queuedEvent.put("text", expanded);
+            queuedEvent.put("queued", true);
+            queuedEvent.put("steered", highPriority);
+            if (!imageMetas.isEmpty()) {
+                queuedEvent.put("images", imageMetas);
+            }
+            bus.emit(id, "user_message", queuedEvent);
             emitQueueChanged(s);
             return ack;
         }
-        bus.emit(id, "user_message", Map.of("text", expanded, "queued", false));
+        Map<String, Object> startEvent = new LinkedHashMap<>();
+        startEvent.put("text", expanded);
+        startEvent.put("queued", false);
+        if (!imageMetas.isEmpty()) {
+            startEvent.put("images", imageMetas);
+        }
+        bus.emit(id, "user_message", startEvent);
         String finalText = expanded;
         List<String> finalImages = images == null ? List.of() : List.copyOf(images);
         pool.submit(() -> {
@@ -314,11 +334,76 @@ public class SessionManager {
         ev.put("text", input.text());
         ev.put("queued", false);
         ev.put("dequeued", true);
+        if (!input.imageMetas().isEmpty()) {
+            ev.put("images", input.imageMetas());
+        }
         if (input.internal()) {
             ev.put("internal", true);
         }
         bus.emit(s.id, "user_message", ev);
         emitQueueChanged(s);
+    }
+
+    /**
+     * 用户附图落盘为会话附件，返回轻量元数据 [{url,name}] 供事件回显。
+     * 文件名取内容哈希：同图重复提交不重复写盘；任何一张失败只跳过该张，不阻断发送。
+     */
+    private List<Map<String, Object>> storeImageAttachments(String sessionId, List<String> dataUrls) {
+        if (dataUrls == null || dataUrls.isEmpty()) {
+            return List.of();
+        }
+        String safe = sessionId.replaceAll("[^A-Za-z0-9_-]", "_");
+        Path dir = Path.of(props.getHome(), "attachments", safe);
+        List<Map<String, Object>> metas = new ArrayList<>();
+        int index = 0;
+        for (String dataUrl : dataUrls) {
+            index++;
+            Matcher m = dataUrl == null ? null : DATA_URL.matcher(dataUrl);
+            if (m == null || !m.matches()) {
+                continue;
+            }
+            String ext = m.group(1).toLowerCase();
+            if ("jpeg".equals(ext)) {
+                ext = "jpg";
+            }
+            byte[] bytes;
+            try {
+                bytes = Base64.getMimeDecoder().decode(m.group(2));
+            } catch (IllegalArgumentException e) {
+                continue;
+            }
+            if (bytes.length == 0 || bytes.length > MAX_ATTACHMENT_BYTES) {
+                continue;
+            }
+            try {
+                Files.createDirectories(dir);
+                String name = contentHash(bytes) + "." + ext;
+                Path file = dir.resolve(name);
+                if (!Files.exists(file)) {
+                    Files.write(file, bytes);
+                }
+                Map<String, Object> meta = new LinkedHashMap<>();
+                meta.put("url", "/api/sessions/" + safe + "/attachments/" + name);
+                meta.put("name", "附图 " + index);
+                metas.add(meta);
+            } catch (Exception e) {
+                log.warn("attachment save fail session={} ext={} msg={}", sessionId, ext, e.getMessage());
+            }
+        }
+        return metas;
+    }
+
+    private static String contentHash(byte[] bytes) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(bytes);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 8; i++) {
+                sb.append(String.format("%02x", d[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return UUID.randomUUID().toString().substring(0, 16);
+        }
     }
 
     public Map<String, Object> updateQueued(String id, String queueId, String text) {

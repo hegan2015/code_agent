@@ -3054,6 +3054,10 @@ struct TimelineRow: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            let pics = userImages
+            if !pics.isEmpty {
+                userImageStrip(pics)
+            }
         }
         .padding(.horizontal, 12).padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3067,6 +3071,79 @@ struct TimelineRow: View {
             Rectangle().fill(DS.accent).frame(width: 2)
         }
         .padding(.vertical, 2)
+    }
+
+    /// 用户附图：新版事件带落盘附件 URL；旧轨迹的 message 记录里是 dataURL，统一在这里渲染。
+    private var userImages: [J] {
+        let urls = item.payload["images"].array
+        return urls.isEmpty ? item.fallbackImages : urls
+    }
+
+    private func userImagePath(_ img: J) -> String {
+        // 新版是 {url,name} 对象；旧轨迹里是 dataURL 字符串
+        img.string ?? img["url"].text
+    }
+
+    private func userImageStrip(_ imgs: [J]) -> some View {
+        let base = state.backend.base
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(Array(imgs.enumerated()), id: \.offset) { _, img in
+                    let path = userImagePath(img)
+                    let name = img["name"].text.isEmpty ? "附图" : img["name"].text
+                    userImageThumb(path: path, name: name, base: base)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func userImageThumb(path: String, name: String, base: URL) -> some View {
+        Group {
+            if path.hasPrefix("data:") {
+                if let img = Self.decodeDataURL(path) {
+                    Image(nsImage: img).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.system(size: 18))
+                        .foregroundStyle(DS.dim)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(DS.bg2)
+                }
+            } else if let url = URL(string: path, relativeTo: base) {
+                AsyncImage(url: url) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                    } else if phase.error != nil {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 18))
+                            .foregroundStyle(DS.dim)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(DS.bg2)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(DS.bg2)
+                    }
+                }
+                .onTapGesture { NSWorkspace.shared.open(url) }
+            } else {
+                Color.clear
+            }
+        }
+        .frame(width: 140, height: 96)
+        .clipShape(RoundedRectangle(cornerRadius: DS.rSM, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: DS.rSM, style: .continuous)
+            .stroke(DS.line2, lineWidth: 1))
+        .help("点开查看原图：" + name)
+    }
+
+    private static func decodeDataURL(_ raw: String) -> NSImage? {
+        guard let comma = raw.firstIndex(of: ",") else { return nil }
+        guard let data = Data(base64Encoded: String(raw[raw.index(after: comma)...]),
+                              options: .ignoreUnknownCharacters) else { return nil }
+        return NSImage(data: data)
     }
 
     /// B/S compact-line：窄条 + 左侧色线 + 「查看压缩摘要」就地展开

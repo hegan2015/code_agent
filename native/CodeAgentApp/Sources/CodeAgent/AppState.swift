@@ -163,6 +163,8 @@ struct TimelineItem: Identifiable {
     var changePath: String? = nil
     // 助手/思考正文的不截断副本（detail 会被 clip，卡片要展示全文）
     var fullText: String = ""
+    /// 旧轨迹回显：user_message 事件没带 images，图片只存在 message(user) 记录里（dataURL）
+    var fallbackImages: [J] = []
     // 思考行结束时刻：算「已思考 · N秒」
     var endedAt: Date? = nil
     // 连续同签名错误合并计数（对应 B/S errAgg ×N）
@@ -1372,6 +1374,15 @@ final class AppState {
                 timeline[i].resulted = true
             }
             return
+        }
+        // 旧轨迹的「你」行没有 images（当时未落附件）：message(user) 记录里的 dataURL 补到该行。
+        // 按正文对齐：steered 消息的 message 记录先于 user_message 落盘，错配会挂到上一轮。
+        if name == "message", p["role"].text == "user", !p["images"].array.isEmpty,
+           let i = timeline.lastIndex(where: {
+               $0.event == "user_message" && $0.payload["images"].array.isEmpty
+                   && $0.fallbackImages.isEmpty && $0.payload["text"].text == p["content"].text
+           }) {
+            timeline[i].fallbackImages = p["images"].array
         }
         guard var item = TimelineItem.from(event: name, payload: p, maxDetail: maxDetail) else { return }
         if name == "result" { item.turnFilesSnap = turnFiles }
