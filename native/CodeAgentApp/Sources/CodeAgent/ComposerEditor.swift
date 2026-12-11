@@ -7,11 +7,16 @@ import AppKit
 /// NSViewRepresentable 复用同一个 NSTextView，且组合期间不回写文本。
 struct ComposerEditor: NSViewRepresentable {
     @Binding var text: String
+    /// 粘贴图片回调（文件名, dataURL）；不设置时粘贴行为与原来一致。
+    var onPasteImage: ((String, String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let tv = NSTextView()
+        let tv = PasteTextView()
+        tv.onPasteImage = { [weak coordinator = context.coordinator] name, dataURL in
+            coordinator?.parent.onPasteImage?(name, dataURL)
+        }
         tv.delegate = context.coordinator
         tv.isRichText = false
         tv.allowsUndo = true
@@ -73,5 +78,38 @@ struct ComposerEditor: NSViewRepresentable {
                 self.parent.text = s
             }
         }
+    }
+}
+
+/// 拦截图片粘贴（截图位图 / 复制的图片文件）转交附件区；其余粘贴走系统原路径。
+final class PasteTextView: NSTextView {
+    var onPasteImage: ((String, String) -> Void)?
+
+    override func paste(_ sender: Any?) {
+        if let handler = onPasteImage, let img = Self.pastedImage() {
+            handler(img.name, "data:\(img.mime);base64," + img.data.base64EncodedString())
+            return
+        }
+        super.paste(sender)
+    }
+
+    /// 与 attachImages 同口径：5MB 上限、按扩展名定 mime；位图统一转 PNG。
+    private static func pastedImage() -> (data: Data, name: String, mime: String)? {
+        let pb = NSPasteboard.general
+        let opts: [NSPasteboard.ReadingOptionKey: Any] =
+            [.urlReadingContentsConformToTypes: ["public.image"]]
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: opts) as? [URL],
+           let u = urls.first, let d = try? Data(contentsOf: u), d.count <= 5_000_000 {
+            let ext = u.pathExtension.lowercased()
+            let mime = ext == "png" ? "image/png"
+                : (ext == "gif" ? "image/gif" : (ext == "webp" ? "image/webp" : "image/jpeg"))
+            return (d, u.lastPathComponent, mime)
+        }
+        guard let img = NSImage(pasteboard: pb),
+              let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]),
+              png.count <= 5_000_000 else { return nil }
+        return (png, "剪贴板图片.png", "image/png")
     }
 }

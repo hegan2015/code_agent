@@ -1143,7 +1143,9 @@ struct SessionDetailView: View {
             slashSuggest
             HStack(alignment: .bottom, spacing: 8) {
                 ZStack(alignment: .topLeading) {
-                    ComposerEditor(text: state.binding(\.input))
+                    ComposerEditor(text: state.binding(\.input), onPasteImage: { name, dataURL in
+                        state.ui.pendingImages.append((name: name, dataURL: dataURL))
+                    })
                         .frame(height: editorHeight - 12)
                         .padding(.horizontal, 8).padding(.vertical, 6)
                     if state.input.isEmpty {
