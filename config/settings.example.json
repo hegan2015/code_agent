@@ -16,6 +16,14 @@
     }
   },
 
+  "embedding": {
+    "model": "text-embedding-v4",
+    "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "api_key_env": "DASHSCOPE_API_KEY",
+    "batch_size": 10
+  },
+  "index": { "enabled": true, "embedder": "auto" },
+
   "permissions": {
     "mode": "ASK",
     "allow": [

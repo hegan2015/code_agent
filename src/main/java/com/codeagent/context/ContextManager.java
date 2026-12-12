@@ -309,8 +309,9 @@ public class ContextManager {
         String requirements = requirementsBlock(origin, recent);
         String assumptions = com.codeagent.tool.builtin.Assumptions.render(s.workspace, s.id);
         List<String> anchorList = anchors(s);
+        String readLedger = readLedgerBlock(s);
         if (tasks.isBlank() && steps.isBlank() && requirements.isBlank() && assumptions.isBlank()
-                && anchorList.isEmpty()) {
+                && anchorList.isEmpty() && readLedger.isBlank()) {
             return "";
         }
         StringBuilder sb = new StringBuilder("[宿主注入] 以下内容由宿主回填，不受上下文压缩影响。\n");
@@ -334,6 +335,9 @@ public class ContextManager {
         if (!assumptions.isBlank()) {
             sb.append(assumptions);
         }
+        if (!readLedger.isBlank()) {
+            sb.append(readLedger);
+        }
         if (!anchorList.isEmpty()) {
             sb.append("[证据锚点] 压缩时点采集的 file:line（# 为当时文件内容前缀哈希，"
                     + "与现状不符说明文件已被改过，引用前先重读）：\n");
@@ -344,9 +348,35 @@ public class ContextManager {
         return sb.toString();
     }
 
+    private static final int READ_LEDGER_INJECT_CAP = 15;
+
+    /**
+     * 已读文件台账：只提示「读过哪些文件、当时哈希与行数」，不重发正文。
+     * 模型据此判断是否需要重读；压缩丢弃正文后仍知道文件现状是否可信。
+     */
+    private static String readLedgerBlock(AgentSession s) {
+        if (s.readLedger.isEmpty()) {
+            return "";
+        }
+        List<Map.Entry<String, AgentSession.ReadLedger>> entries = new ArrayList<>(s.readLedger.entrySet());
+        entries.sort((a, b) -> Long.compare(b.getValue().at(), a.getValue().at()));
+        StringBuilder sb = new StringBuilder("[已读文件台账] 本会话读过以下文件（#内容哈希；标「部分」的只读过片段，"
+                + "引用全文前须完整读一次；与现状不符先重读，勿凭记忆复述）：\n");
+        int n = 0;
+        for (Map.Entry<String, AgentSession.ReadLedger> e : entries) {
+            if (n++ >= READ_LEDGER_INJECT_CAP) {
+                break;
+            }
+            AgentSession.ReadLedger r = e.getValue();
+            sb.append("- ").append(e.getKey()).append("（").append(r.lines()).append(" 行，#")
+                    .append(r.hash8()).append("，第 ").append(r.round()).append(" 轮")
+                    .append(r.full() ? "" : "，部分").append("）\n");
+        }
+        return sb.toString();
+    }
+
     /** 原始需求 + 本轮原话；本轮第一条与原始需求相同时不重复。 */
-    private static String requirementsBlock(String origin, String recent) {
-        StringBuilder sb = new StringBuilder();
+    private static String requirementsBlock(String origin, String recent) {        StringBuilder sb = new StringBuilder();
         boolean duplicate = !origin.isBlank() && !recent.isBlank()
                 && recent.startsWith(origin.substring(0, Math.min(200, origin.length())));
         if (!origin.isBlank() && !duplicate) {
@@ -480,11 +510,11 @@ public class ContextManager {
                 String toolName = tc == null ? "" : tc.name;
                 String text = m.content;
                 if (List.of("ReadFile", "Glob", "Grep").contains(toolName)) {
-                    m.content = "[已读取 " + firstLine(text) + "，内容省略，需要时重读]";
+                    m.content = evictDigest(toolName, text);
                     changed = true;
                     if ("ReadFile".equals(toolName) && tc != null && tc.arguments != null
                             && tc.arguments.get("path") instanceof String p) {
-                        // 正文已被占位替代，读状态同步失效，否则重读会被误判为「未变更」
+                        // 正文已被摘要替代，读状态同步失效，否则重读会被误判为「未变更」
                         s.readState.remove(p);
                     }
                 } else if ("Bash".equals(toolName)) {
@@ -521,6 +551,37 @@ public class ContextManager {
             }
         }
         return changed;
+    }
+
+    private static final int EVICT_READ_HEAD = 20;
+    private static final int EVICT_READ_TAIL = 5;
+    private static final int EVICT_SEARCH_LINES = 15;
+
+    /**
+     * 淘汰不再把旧读取结果压成一行占位，而是保留首尾片段的轻量摘要：
+     * 既释放绝大部分 token，又保留定位信息，减少「淘汰→重读→再淘汰」的空转。
+     * 前缀 [已读取 使结果成为不动点，重复淘汰不再报变更。
+     */
+    static String evictDigest(String toolName, String text) {
+        int head = "ReadFile".equals(toolName) ? EVICT_READ_HEAD : EVICT_SEARCH_LINES;
+        int tail = "ReadFile".equals(toolName) ? EVICT_READ_TAIL : 0;
+        String[] lines = text.split("\n", -1);
+        int n = lines.length;
+        if (n > 0 && lines[n - 1].isEmpty()) {
+            n--;
+        }
+        StringBuilder sb = new StringBuilder("[已读取摘要] ");
+        if (n <= head + tail) {
+            return sb.append(text).append("\n（历史结果已摘要；需要最新内容请重读）").toString();
+        }
+        for (int i = 0; i < head; i++) {
+            sb.append(lines[i]).append('\n');
+        }
+        sb.append("[…已省略 ").append(n - head - tail).append(" 行…]\n");
+        for (int i = Math.max(head, n - tail); i < n; i++) {
+            sb.append(lines[i]).append('\n');
+        }
+        return sb.append("（需要完整内容请重读原文）").toString();
     }
 
     /** 首尾各留 20 行；结果视为不动点，已含标记的输出不再重截（避免每轮都报「有变更」）。 */

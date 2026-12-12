@@ -90,7 +90,9 @@ class SubAgentApiTest {
                     mock(ModelCatalog.class), mock(TeamRunner.class), props, mock(FileIndex.class), mock(SettingsStore.class),
                     mock(com.codeagent.checkpoint.CheckpointService.class), mock(com.codeagent.git.GitService.class),
                     mock(com.codeagent.subagent.WorktreeManager.class),
-                    new com.codeagent.context.CostAccountant(new com.codeagent.context.PricingTable(props)));
+                    new com.codeagent.context.CostAccountant(new com.codeagent.context.PricingTable(props)),
+                    mock(com.codeagent.index.VectorIndex.class), mock(com.codeagent.lsp.LspManager.class),
+                    mock(com.codeagent.llm.ModelRouter.class));
         }
     }
 }

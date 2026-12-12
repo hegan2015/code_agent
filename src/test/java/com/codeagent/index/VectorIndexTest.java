@@ -83,6 +83,16 @@ class VectorIndexTest {
     }
 
     @Test
+    void capDoesNotSplitSurrogatePairs() throws Exception {
+        java.lang.reflect.Method m = VectorIndex.class.getDeclaredMethod("cap", String.class, int.class);
+        m.setAccessible(true);
+        String s = "a".repeat(9) + "\uD83D\uDE00" + "b".repeat(5);
+        String out = (String) m.invoke(null, s, 10);
+        assertEquals(9, out.length(), "截断点落在代理对中间时应回退一位");
+        assertFalse(Character.isHighSurrogate(out.charAt(out.length() - 1)));
+    }
+
+    @Test
     void chunksChangeWhenOnlyFormatMismatchOnDisk() throws Exception {
         Path home = temp.resolve("home");
         Path ws = temp.resolve("ws");
@@ -104,5 +114,55 @@ class VectorIndexTest {
         VectorIndex.Status rebuilt = second.refresh(ws);
         assertEquals(1, rebuilt.files());
         assertTrue(rebuilt.chunks() > 0);
+    }
+
+    @Test
+    void statusDoesNotBlockWhileRefreshHoldsLock() throws Exception {
+        Path home = temp.resolve("home");
+        Path ws = temp.resolve("ws");
+        Files.createDirectories(ws);
+        Files.writeString(ws.resolve("app.py"), "def run():\n    return 1\n");
+        VectorIndex index = index(home);
+        VectorIndex.Status built = index.refresh(ws);
+
+        // 模拟重建持锁（远端 embedding 重建全程 synchronized(ws.lock)）
+        java.lang.reflect.Field byHashField = VectorIndex.class.getDeclaredField("byHash");
+        byHashField.setAccessible(true);
+        java.util.Map<String, Object> byHash = castMap(byHashField.get(index));
+        Object wsState = byHash.get(VectorIndex.wsHash(ws));
+        java.lang.reflect.Field lockField = wsState.getClass().getDeclaredField("lock");
+        lockField.setAccessible(true);
+        Object lock = lockField.get(wsState);
+
+        java.util.concurrent.CountDownLatch held = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            synchronized (lock) {
+                held.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        holder.start();
+        try {
+            assertTrue(held.await(2, java.util.concurrent.TimeUnit.SECONDS), "辅助线程应已持锁");
+            long t0 = System.nanoTime();
+            VectorIndex.Status during = index.status(ws);
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            assertTrue(ms < 500, "重建持锁期间 status 不应等锁，实际耗时 " + ms + "ms");
+            assertEquals(built.files(), during.files());
+            assertEquals(built.chunks(), during.chunks());
+        } finally {
+            release.countDown();
+            holder.join(2000);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static java.util.Map<String, Object> castMap(Object o) {
+        return (java.util.Map<String, Object>) o;
     }
 }

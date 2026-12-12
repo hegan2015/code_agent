@@ -112,7 +112,18 @@ public class ReadFileTool implements Tool {
     }
 
     static void recordRead(AgentSession s, String path, Path file, byte[] bytes, boolean full) throws Exception {
-        s.readState.put(path, new AgentSession.ReadState(Files.getLastModifiedTime(file).toMillis(), sha256(bytes), full));
+        String hash = sha256(bytes);
+        s.readState.put(path, new AgentSession.ReadState(Files.getLastModifiedTime(file).toMillis(), hash, full));
+        int lines = 0;
+        for (byte b : bytes) {
+            if (b == '\n') {
+                lines++;
+            }
+        }
+        if (bytes.length > 0 && bytes[bytes.length - 1] != '\n') {
+            lines++;
+        }
+        s.recordReadLedger(path, hash, lines, full);
     }
 
     static String sha256(byte[] bytes) throws Exception {

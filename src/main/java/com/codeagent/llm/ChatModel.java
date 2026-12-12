@@ -23,6 +23,11 @@ public interface ChatModel {
     ChatResponse call(List<ChatMessage> messages, List<Map<String, Object>> toolSchemas, DeltaSink sink)
             throws ModelException;
 
+    /** 思考强度覆盖（auto/off/low/medium/high）；不支持的实现原样返回自身。 */
+    default ChatModel withReasoningEffort(String effort) {
+        return this;
+    }
+
     /** 非流式补全，供压缩摘要使用。这次调用同样计费（§4.5）。 */
     ChatResponse complete(String systemPrompt, String body, int maxTokens) throws ModelException;
 

@@ -33,6 +33,8 @@ public class OpenAiCompatChatModel implements ChatModel {
     private final int window;
     private final boolean vision;
     private final String cacheStyle;
+    /** 思考强度（auto/off/low/medium/high）；空或 auto 时不发该参数，完全交给服务端默认。 */
+    private final String reasoningEffort;
     /** 429/5xx/408/网络抖动的有界重试次数；CA_LLM_RETRIES=0 关闭。 */
     private static final int MAX_RETRIES = envInt("CA_LLM_RETRIES", 2);
     private volatile Map<String, Object> lastDiagnostics;
@@ -45,13 +47,28 @@ public class OpenAiCompatChatModel implements ChatModel {
 
     public OpenAiCompatChatModel(String name, String baseUrl, String apiKey, int window, boolean vision,
                                  String cacheStyle) {
+        this(name, baseUrl, apiKey, window, vision, cacheStyle, null);
+    }
+
+    public OpenAiCompatChatModel(String name, String baseUrl, String apiKey, int window, boolean vision,
+                                 String cacheStyle, String reasoningEffort) {
         this.name = name;
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.apiKey = apiKey;
         this.window = window;
         this.vision = vision;
         this.cacheStyle = cacheStyle == null || cacheStyle.isBlank() ? "auto" : cacheStyle;
+        this.reasoningEffort = reasoningEffort == null ? "" : reasoningEffort.trim();
         this.lastDiagnostics = Map.of("cache_style", this.cacheStyle, "cache_breakpoints", 0);
+    }
+
+    @Override
+    public ChatModel withReasoningEffort(String effort) {
+        String e = effort == null ? "" : effort.trim();
+        if (e.equalsIgnoreCase(reasoningEffort)) {
+            return this;
+        }
+        return new OpenAiCompatChatModel(name, baseUrl, apiKey, window, vision, cacheStyle, e);
     }
 
     @Override
@@ -296,6 +313,10 @@ public class OpenAiCompatChatModel implements ChatModel {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", name);
         body.put("messages", msgs);
+        if (!reasoningEffort.isBlank() && !"auto".equalsIgnoreCase(reasoningEffort)
+                && !"off".equalsIgnoreCase(reasoningEffort)) {
+            body.put("reasoning_effort", reasoningEffort.toLowerCase());
+        }
         if (toolSchemas != null && !toolSchemas.isEmpty()) {
             List<Map<String, Object>> tools = new ArrayList<>();
             for (Map<String, Object> s : toolSchemas) {

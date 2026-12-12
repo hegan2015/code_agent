@@ -61,7 +61,12 @@ public class ModelCatalog {
         int window = def.get("context_window") instanceof Number n ? n.intValue() : 128_000;
         boolean vision = Boolean.TRUE.equals(def.get("vision"));
         String cacheStyle = String.valueOf(def.getOrDefault("cache_style", "auto"));
-        return new OpenAiCompatChatModel(name, baseUrl, key, window, vision, cacheStyle);
+        String effort = String.valueOf(def.getOrDefault("reasoning_effort", "")).trim();
+        if (effort.isBlank()) {
+            Object global = settings.section(Path.of(props.getWorkspace()), "reasoning").get("effort");
+            effort = global instanceof String g ? g.trim() : "";
+        }
+        return new OpenAiCompatChatModel(name, baseUrl, key, window, vision, cacheStyle, effort);
     }
 
     @SuppressWarnings("unchecked")

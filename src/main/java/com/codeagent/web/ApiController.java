@@ -10,7 +10,10 @@ import com.codeagent.command.CommandRegistry;
 import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
 import com.codeagent.index.FileIndex;
+import com.codeagent.index.VectorIndex;
 import com.codeagent.llm.ModelCatalog;
+import com.codeagent.llm.ModelRouter;
+import com.codeagent.lsp.LspManager;
 import com.codeagent.mcp.McpManager;
 import com.codeagent.skill.SkillMeta;
 import com.codeagent.skill.SkillsLoader;
@@ -67,13 +70,17 @@ public class ApiController {
     private final com.codeagent.git.GitService git;
     private final com.codeagent.subagent.WorktreeManager worktrees;
     private final com.codeagent.context.CostAccountant accountant;
+    private final VectorIndex vectorIndex;
+    private final LspManager lsp;
+    private final ModelRouter router;
 
     public ApiController(SessionManager sessions, AgentLoop loop, SseHub hub, SessionEventBus bus,
                          CommandRegistry commands, SessionStore store, SkillsLoader skills, McpManager mcp,
                          ModelCatalog models, TeamRunner teams, AppProps props, FileIndex fileIndex,
                          SettingsStore settings, com.codeagent.checkpoint.CheckpointService checkpoints,
                          com.codeagent.git.GitService git, com.codeagent.subagent.WorktreeManager worktrees,
-                         com.codeagent.context.CostAccountant accountant) {
+                         com.codeagent.context.CostAccountant accountant, VectorIndex vectorIndex,
+                         LspManager lsp, ModelRouter router) {
         this.sessions = sessions;
         this.loop = loop;
         this.hub = hub;
@@ -91,6 +98,9 @@ public class ApiController {
         this.git = git;
         this.worktrees = worktrees;
         this.accountant = accountant;
+        this.vectorIndex = vectorIndex;
+        this.lsp = lsp;
+        this.router = router;
     }
 
     @PostMapping("/sessions")
@@ -584,7 +594,7 @@ public class ApiController {
     @SuppressWarnings("unchecked")
     public Map<String, Object> updateGlobalSettings(@RequestBody Map<String, Object> body) {
         for (Map.Entry<String, Object> e : body.entrySet()) {
-            if (!List.of("compact", "index", "embedding").contains(e.getKey())) {
+            if (!List.of("compact", "index", "embedding", "reasoning").contains(e.getKey())) {
                 throw new IllegalArgumentException("不可经此端点写入设置段：" + e.getKey());
             }
             if (!(e.getValue() instanceof Map<?, ?>)) {
@@ -744,9 +754,137 @@ public class ApiController {
     }
 
     @GetMapping("/models")
-    public Map<String, Object> modelList() {
-        return Map.of("models", models.describe(), "key_dir", models.keyDir().toString(),
-                "note", "Key 只从 " + models.keyDir() + "/<name>.key 或环境变量读取，仓库内不存任何凭据");
+    public Map<String, Object> modelList(@RequestParam(value = "session_id", required = false) String id) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("models", models.describe());
+        out.put("key_dir", models.keyDir().toString());
+        out.put("note", "Key 只从 " + models.keyDir() + "/<name>.key 或环境变量读取，仓库内不存任何凭据");
+        out.put("auto", autoRouting(id));
+        return out;
+    }
+
+    /** auto 路由透明化：强模型、默认模型，以及（有会话时）按当前实测成本算出的选择与降档判断。 */
+    private Map<String, Object> autoRouting(String sessionId) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("strong", models.strongModel());
+        m.put("default", models.strongDefault());
+        AgentSession s = null;
+        if (sessionId != null && !sessionId.isBlank()) {
+            try {
+                s = sessions.get(sessionId);
+            } catch (Exception ignored) {
+                // 会话不存在时只返回静态信息
+            }
+        }
+        if (s == null) {
+            m.put("note", "传 session_id 可看按当前会话实测成本算出的实际候选与降档判断");
+            return m;
+        }
+        m.put("spent", accountant.gateAmount(s));
+        m.put("work", decisionMap(router.route(s, 0, Set.of())));
+        m.put("plan", decisionMap(router.routeStrong(s, 0, Set.of())));
+        m.put("light", decisionMap(router.routeLight(s, 0, Set.of())));
+        return m;
+    }
+
+    private static Map<String, Object> decisionMap(ModelRouter.Decision d) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("model", d.model());
+        m.put("reason", d.reason());
+        m.put("fallbacks", d.fallbacks());
+        return m;
+    }
+
+    @GetMapping("/index/status")
+    public Map<String, Object> indexStatus(@RequestParam(value = "session_id", required = false) String id) {
+        Path ws = workspaceOf(id);
+        return indexPayload(ws, vectorIndex.status(ws));
+    }
+
+    @PostMapping("/index/refresh")
+    public Map<String, Object> indexRefresh(@RequestBody(required = false) Map<String, Object> body) {
+        Path ws = workspaceOf(body == null ? null : str(body.get("session_id")));
+        return indexPayload(ws, vectorIndex.refresh(ws));
+    }
+
+    private Map<String, Object> indexPayload(Path ws, VectorIndex.Status st) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("workspace", ws.toString());
+        m.put("enabled", st.enabled());
+        m.put("embedder", st.embedder());
+        m.put("files", st.files());
+        m.put("chunks", st.chunks());
+        m.put("built_at", st.builtAt() == 0 ? null : java.time.Instant.ofEpochMilli(st.builtAt()).toString());
+        m.put("dir", vectorIndex.dir(ws).toString());
+        m.put("note", st.note());
+        return m;
+    }
+
+    /** 代码库百科状态：.codeagent/wiki.md 是否存在、新鲜度与刷新提示。 */
+    @GetMapping("/wiki")
+    public Map<String, Object> wikiStatus(@RequestParam(value = "session_id", required = false) String id) {
+        Path ws = workspaceOf(id);
+        Path file = ws.resolve(".codeagent/wiki.md");
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("workspace", ws.toString());
+        m.put("path", file.toString());
+        boolean exists = Files.isRegularFile(file);
+        m.put("exists", exists);
+        m.put("plan_exists", Files.isRegularFile(ws.resolve(".codeagent/wiki-plan.json")));
+        if (exists) {
+            try {
+                long mtime = Files.getLastModifiedTime(file).toMillis();
+                long ageHours = Math.max(0, (System.currentTimeMillis() - mtime) / 3_600_000L);
+                m.put("bytes", Files.size(file));
+                m.put("modified_at", java.time.Instant.ofEpochMilli(mtime).toString());
+                m.put("age_hours", ageHours);
+                m.put("hint", ageHours > 24 * 7
+                        ? "百科已超过 7 天，结构变化后建议重新调用 CodebaseWiki 刷新"
+                        : "百科较新，可直接作为参考；结构大改后再刷新");
+            } catch (Exception e) {
+                m.put("hint", "读取百科属性失败：" + e.getMessage());
+            }
+        } else {
+            m.put("hint", "尚未生成：在会话里让模型调用 CodebaseWiki 生成 .codeagent/wiki.md");
+        }
+        return m;
+    }
+
+    /** LSP 生效服务：settings 显式配置优先，未配置时按 PATH 自动发现；附运行中连接。 */
+    @GetMapping("/lsp/status")
+    public Map<String, Object> lspStatus(@RequestParam(value = "session_id", required = false) String id) {
+        Path ws = workspaceOf(id);
+        Set<String> running = new HashSet<>(lsp.runningNames());
+        List<Map<String, Object>> servers = new ArrayList<>();
+        for (LspManager.Effective e : lsp.effective(ws)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("name", e.name());
+            m.put("command", e.command());
+            m.put("extensions", e.extensions());
+            m.put("source", e.source());
+            m.put("running", running.contains(e.name()));
+            servers.add(m);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("workspace", ws.toString());
+        out.put("servers", servers);
+        out.put("running", lsp.runningNames());
+        if (servers.isEmpty()) {
+            out.put("hint", "未配置 lsp.servers 且 PATH 未发现语言服务；安装 jdtls/clangd/gopls 等或显式配置后重试");
+        }
+        return out;
+    }
+
+    /** 会话工作区；session_id 缺失或不存在时退回默认工作区。 */
+    private Path workspaceOf(String sessionId) {
+        if (sessionId != null && !sessionId.isBlank()) {
+            try {
+                return sessions.get(sessionId).root().toAbsolutePath().normalize();
+            } catch (Exception ignored) {
+                // 退回默认工作区
+            }
+        }
+        return Path.of(props.getWorkspace()).toAbsolutePath().normalize();
     }
 
     /** 新增/更新自定义模型。只收连接配置，不收密钥本身。 */

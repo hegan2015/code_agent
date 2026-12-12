@@ -34,6 +34,7 @@
   <button id="btnFiles" class="ghost" title="文件浏览：目录树 / 文件名搜索 / 预览">文件</button>
   <button id="btnChanges" class="ghost" title="执行与变更：变更文件 / 全量对比">变更</button>
   <button id="btnMonitor" class="ghost" title="任务监控：并行会话 / 后台进程 / 团队">监控</button>
+  <button id="btnUsage" class="ghost" title="跨会话用量：轮次 / token / 缓存命中 / 金额 / 工具">用量</button>
   <button id="btnInterrupt" class="ghost" title="Esc">中断</button>
 </header>
 
@@ -62,6 +63,17 @@
     </div>
   </div>
   <div id="monitorBody" class="monitor-body"></div>
+</aside>
+
+<aside id="usage" class="monitor hidden" aria-label="跨会话用量">
+  <div class="drawer-head">
+    <span>用量 · 近 30 天</span>
+    <div class="drawer-acts">
+      <button id="btnUsageRefresh" class="ghost mini">刷新</button>
+      <button id="btnUsageClose" class="ghost icon" title="关闭">×</button>
+    </div>
+  </div>
+  <div id="usageBody" class="monitor-body"></div>
 </aside>
 
 <aside id="explorer" class="explorer hidden" aria-label="文件浏览">

@@ -109,6 +109,49 @@ class LspManagerTest {
     }
 
     @Test
+    void explicitEmptyConfigDisablesAutoDetect() throws Exception {
+        Path ws = Files.createDirectory(tmp.resolve("ws5"));
+        SettingsStore settings = store(tmp, "[]");
+        LspManager mgr = new LspManager(settings);
+        try {
+            assertTrue(mgr.servers(ws).isEmpty(), "显式 servers: [] 时不得回退自动发现");
+        } finally {
+            mgr.close();
+        }
+    }
+
+    @Test
+    void autoDetectMapsExtensionsWhenNoExplicitConfig() {
+        List<LspManager.Server> found = LspManager.detectServers(
+                exe -> exe.equals("jdtls") || exe.equals("clangd"));
+        assertEquals(List.of("jdtls", "clangd"), found.stream().map(LspManager.Server::name).toList());
+        assertTrue(found.get(0).extensions().contains("java"));
+        assertTrue(found.get(1).extensions().contains("cpp"));
+    }
+
+    @Test
+    void effectiveReportsConfigSource() throws Exception {
+        Path ws = Files.createDirectory(tmp.resolve("ws6"));
+        SettingsStore settings = store(tmp, "[]");
+        LspManager mgr = new LspManager(settings);
+        try {
+            assertTrue(mgr.effective(ws).isEmpty());
+        } finally {
+            mgr.close();
+        }
+        SettingsStore configured = store(tmp, serverJson());
+        LspManager mgr2 = new LspManager(configured);
+        try {
+            List<LspManager.Effective> eff = mgr2.effective(ws);
+            assertEquals(1, eff.size());
+            assertEquals("fake", eff.get(0).name());
+            assertEquals("config", eff.get(0).source());
+        } finally {
+            mgr2.close();
+        }
+    }
+
+    @Test
     void didChangeSyncsWrittenFileAndRefreshesDiagnostics() throws Exception {
         Path ws = Files.createDirectory(tmp.resolve("ws4"));
         Path file = ws.resolve("A.java");

@@ -55,6 +55,8 @@ final class TurnState {
     final Set<String> modelsUsed = new LinkedHashSet<>();
     String pollutionBefore = null;
     int toolCallsThisTurn = 0;
+    /** 本轮检索类调用（SemanticSearch/Grep/Glob/SymbolSearch）累计，用于重检索不派子代理的提示。 */
+    int searchCallsThisTurn = 0;
     int lastProgressRev;
     int noProgressRounds = 0;
     boolean noProgressWarned = false;

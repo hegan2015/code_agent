@@ -135,6 +135,55 @@ public class CostAccountant {
         return promptTokens <= 0 ? 0d : Math.round(hitTokens * 10000d / promptTokens) / 10000d;
     }
 
+    /** 单轮预估：按当前占用、会话历史缓存命中率与近几轮输出均值估算，仅用于事前提示，不参与计费。 */
+    public record Estimate(boolean priced, String currency, double amount, double hitRate,
+                           int assumedOutputTokens, String warning) {
+    }
+
+    public Estimate estimateNextRound(AgentSession s, String model, int occupancyTokens) {
+        PricingTable.Lookup l = pricing.lookup(model);
+        if (l.price() == null) {
+            return new Estimate(false, l.currency(), 0, 0, 0, l.warning());
+        }
+        double hitRate = s.promptTokens > 0
+                ? Math.min(1d, (double) s.cacheHitTokens / s.promptTokens) : 0.8d;
+        int hit = (int) Math.round(occupancyTokens * hitRate);
+        int miss = Math.max(0, occupancyTokens - hit);
+        int out = avgCompletionTokens(s);
+        double amount = estimateCost(l.price(), hit, miss, out);
+        String currency = l.currency();
+        double display = amount;
+        if ("USD".equals(currency) && pricing.fxUsdCny() > 0) {
+            currency = "CNY≈";
+            display = amount * pricing.fxUsdCny();
+        }
+        return new Estimate(true, currency, display, Math.round(hitRate * 10000d) / 10000d, out, l.warning());
+    }
+
+    static double estimateCost(PricingTable.Price p, int hit, int miss, int out) {
+        return (miss * p.input() + hit * p.inputCacheHit() + out * p.output()) / 1_000_000d;
+    }
+
+    /** 近 5 轮主循环输出的均值：首轮无样本按 600 估。 */
+    private static int avgCompletionTokens(AgentSession s) {
+        Object raw = s.extra.get("cost_ledger");
+        if (!(raw instanceof List<?> ledger) || ledger.isEmpty()) {
+            return 600;
+        }
+        long sum = 0;
+        int n = 0;
+        synchronized (ledger) {
+            for (int i = ledger.size() - 1; i >= 0 && n < 5; i--) {
+                if (ledger.get(i) instanceof Map<?, ?> e && "turn".equals(e.get("kind"))
+                        && e.get("completion_tokens") instanceof Number c) {
+                    sum += c.longValue();
+                    n++;
+                }
+            }
+        }
+        return n == 0 ? 600 : (int) Math.max(1, sum / n);
+    }
+
     public Map<String, Object> summary(AgentSession s) {
         String lookupModel = s.lastModelUsed != null ? s.lastModelUsed : s.modelName;
         /* auto 是虚拟模型：首轮前没有具体模型可查价，不能据此报「无单价」吓人。 */

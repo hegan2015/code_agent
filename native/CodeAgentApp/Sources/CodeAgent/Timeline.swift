@@ -84,6 +84,24 @@ extension TimelineItem {
         case "cost_notice":
             icon = "¥"; title = "成本提醒"; level = .warn
             detail = p["message"].text.isEmpty ? p["note"].text : p["message"].text
+        case "cost_estimate":
+            // 开轮前预估：只作提示不阻断，warning 时升为警示行
+            let sym = p["currency"].text == "USD" ? "$" : "¥"
+            icon = "¥"
+            title = "本轮预估 · \(sym)\(String(format: "%.4f", p["amount"].doubleOr(0)))"
+            var bits: [String] = []
+            if p["priced"].exists, !p["priced"].boolOr(true) { bits.append("模型未定价，金额仅供参考") }
+            if let hit = p["hit_rate"].double, hit > 0 {
+                bits.append("缓存命中 \(String(format: "%.1f", hit * 100))%")
+            }
+            let occ = p["occupancy_tokens"].intOr(0)
+            if occ > 0 { bits.append("占用 \(occ) tokens") }
+            if let spent = p["spent"].double, spent > 0 {
+                bits.append("已花 \(sym)\(String(format: "%.4f", spent))")
+            }
+            let warn = p["warning"].text
+            if !warn.isEmpty { level = .warn; bits.append(warn) }
+            detail = bits.joined(separator: " · ")
         case "model_switch":
             icon = "⇄"; title = "模型切换"; level = .info
             let from = p["from"].text

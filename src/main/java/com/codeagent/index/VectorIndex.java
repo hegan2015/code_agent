@@ -229,6 +229,10 @@ public class VectorIndex {
     /** 索引状态：文件数/chunk 数/embedder 名/最近构建时间/降级说明。 */
     public Status status(Path workspace) {
         Ws ws = byHash.computeIfAbsent(wsHash(workspace), k -> new Ws());
+        // 重建（远端 embedding）期间 refresh 全程持锁，状态查询走 volatile 快照避免被长时间阻塞
+        if (ws.loaded) {
+            return toStatus(workspace, ws.snap);
+        }
         synchronized (ws.lock) {
             if (!ws.loaded) {
                 ws.snap = load(dir(workspace));
@@ -421,7 +425,12 @@ public class VectorIndex {
     }
 
     private static String cap(String body, int limit) {
-        return body.length() > limit ? body.substring(0, limit) : body;
+        if (body.length() <= limit) {
+            return body;
+        }
+        /* 截断点落在代理对中间会产生孤立代理字符，UTF-8 严格编码直接失败（索引落盘 Input length = 1） */
+        int cut = Character.isHighSurrogate(body.charAt(limit - 1)) ? limit - 1 : limit;
+        return body.substring(0, cut);
     }
 
     /** 从声明行起做括号配对，返回块结束行（0-based）；无花括号的声明按分号/文件尾收口。 */
@@ -533,7 +542,9 @@ public class VectorIndex {
 
     private static void atomicWrite(Path file, String content) throws Exception {
         Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-        Files.writeString(tmp, content, StandardCharsets.UTF_8);
+        /* 源码里可能存在孤立 UTF-16 代理字符（非法编码/半截多字节），
+           Files.writeString 的严格编码器会抛 "Input length = 1"；getBytes 用替换字符兜底。 */
+        Files.write(tmp, content.getBytes(StandardCharsets.UTF_8));
         try {
             Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } catch (AtomicMoveNotSupportedException e) {

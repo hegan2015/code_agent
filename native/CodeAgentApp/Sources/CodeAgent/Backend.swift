@@ -39,11 +39,20 @@ final class Backend {
 
     var token: String? { Keychain.load(account: Keychain.Account.token) }
 
+    /// 索引重建这类长请求走独立会话：默认 30s 请求超时会提前断开（服务端仍会跑完，但拿不到结果）。
+    private lazy var longSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 3600
+        config.timeoutIntervalForResource = 7200
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }()
+
     // MARK: - 通用请求
 
     @discardableResult
     func request(_ path: String, method: String = "GET", query: [String: String] = [:],
-                 body: [String: Any]? = nil) async throws -> J {
+                 body: [String: Any]? = nil, long: Bool = false) async throws -> J {
         var comps = URLComponents(url: base.appendingPathComponent(path), resolvingAgainstBaseURL: false)
             ?? URLComponents(string: base.absoluteString + "/" + path)!
         if !query.isEmpty {
@@ -63,7 +72,7 @@ final class Backend {
         let data: Data
         let resp: URLResponse
         do {
-            (data, resp) = try await urlSession.data(for: req)
+            (data, resp) = try await (long ? longSession : urlSession).data(for: req)
         } catch let e as URLError where e.code == .cannotConnectToHost || e.code == .networkConnectionLost
                                         || e.code == .notConnectedToInternet || e.code == .cannotFindHost {
             throw APIError.offline
@@ -174,7 +183,37 @@ final class Backend {
 
     // MARK: - 观测与配置
 
-    func models() async throws -> J { try await request("api/models") }
+    func models(_ sessionID: String? = nil) async throws -> J {
+        try await request("api/models", query: sessionQuery(sessionID))
+    }
+
+    /// 跨会话用量（近 N 天）：totals / top_tools / top_read_files / 各会话成本
+    func usage(days: Int = 30) async throws -> J {
+        try await request("api/usage", query: ["days": String(days)])
+    }
+
+    func indexStatus(_ sessionID: String? = nil) async throws -> J {
+        try await request("api/index/status", query: sessionQuery(sessionID))
+    }
+
+    /// 全量重建可能跑几十秒到几十分钟（远端 embedding 逐批请求），必须走长超时会话
+    func indexRefresh(_ sessionID: String? = nil) async throws -> J {
+        try await request("api/index/refresh", method: "POST",
+                          body: sessionID.map { ["session_id": $0] }, long: true)
+    }
+
+    func wikiStatus(_ sessionID: String? = nil) async throws -> J {
+        try await request("api/wiki", query: sessionQuery(sessionID))
+    }
+
+    func lspStatus(_ sessionID: String? = nil) async throws -> J {
+        try await request("api/lsp/status", query: sessionQuery(sessionID))
+    }
+
+    private func sessionQuery(_ id: String?) -> [String: String] {
+        guard let id, !id.isEmpty else { return [:] }
+        return ["session_id": id]
+    }
     func globalSettings() async throws -> J { try await request("api/settings") }
     func updateGlobalSettings(_ body: [String: Any]) async throws -> J {
         try await request("api/settings", method: "POST", body: body)

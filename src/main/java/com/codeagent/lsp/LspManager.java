@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -16,13 +17,26 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * LSP 服务进程池：按 settings.json 的 lsp.servers 懒启动，每个 (工作区, 服务) 复用一条连接。
- * 未配置时给出可操作的配置提示，不静默降级。
+ * 未配置 lsp.servers 时按 PATH 自动发现常见语言服务（jdtls/clangd/rust-analyzer/gopls/pyright/
+ * sourcekit-lsp/typescript-language-server）；显式配置了 servers（含空数组）则以配置为准，不自动补齐。
  */
 @Component
 public class LspManager {
 
     private static final Logger log = LoggerFactory.getLogger(LspManager.class);
     private static final long INIT_TIMEOUT_MS = envLong("CA_LSP_INIT_TIMEOUT_MS", 20_000);
+
+    /** PATH 自动发现的内置语言服务；顺序即同扩展名时的优先级。 */
+    private static final List<Server> DEFAULTS = List.of(
+            new Server("jdtls", List.of("jdtls"), Set.of("java")),
+            new Server("clangd", List.of("clangd"),
+                    Set.of("c", "h", "cc", "cpp", "cxx", "hpp", "m", "mm")),
+            new Server("rust-analyzer", List.of("rust-analyzer"), Set.of("rs")),
+            new Server("gopls", List.of("gopls"), Set.of("go")),
+            new Server("pyright", List.of("pyright-langserver", "--stdio"), Set.of("py", "pyi")),
+            new Server("sourcekit-lsp", List.of("sourcekit-lsp"), Set.of("swift")),
+            new Server("typescript", List.of("typescript-language-server", "--stdio"),
+                    Set.of("ts", "tsx", "js", "jsx", "mjs", "cjs")));
 
     public record Server(String name, List<String> command, Set<String> extensions) {
         boolean matches(Path file) {
@@ -43,6 +57,9 @@ public class LspManager {
     @SuppressWarnings("unchecked")
     public List<Server> servers(Path workspace) {
         Map<String, Object> lsp = settings.section(workspace, "lsp");
+        if (!lsp.containsKey("servers")) {
+            return detected();
+        }
         Object raw = lsp.get("servers");
         if (!(raw instanceof List<?> list)) {
             return List.of();
@@ -90,13 +107,70 @@ public class LspManager {
         return out;
     }
 
+    /** 状态面板用：生效服务 + 来源（config=settings 显式配置，detected=PATH 自动发现）。 */
+    public record Effective(String name, List<String> command, Set<String> extensions, String source) {
+    }
+
+    public List<Effective> effective(Path workspace) {
+        boolean configured = settings.section(workspace, "lsp").containsKey("servers");
+        List<Effective> out = new ArrayList<>();
+        for (Server s : servers(workspace)) {
+            out.add(new Effective(s.name(), s.command(), s.extensions(), configured ? "config" : "detected"));
+        }
+        return out;
+    }
+
+    /** 已建立的连接名（同服务多工作区各一条连接，这里去重）。 */
+    public List<String> runningNames() {
+        return clients.keySet().stream()
+                .map(k -> k.substring(k.lastIndexOf('|') + 1))
+                .distinct()
+                .toList();
+    }
+
+    private static List<Server> detected() {
+        return detectServers(LspManager::onPath);
+    }
+
+    /** 可注入的发现逻辑：给定「命令是否可用」判定，返回命中的内置语言服务（便于测试）。 */
+    static List<Server> detectServers(java.util.function.Predicate<String> onPath) {
+        List<Server> out = new ArrayList<>();
+        for (Server s : DEFAULTS) {
+            if (!s.command().isEmpty() && onPath.test(s.command().get(0))) {
+                out.add(s);
+            }
+        }
+        return out;
+    }
+
+    private static boolean onPath(String exe) {
+        if (exe.contains("/")) {
+            return Files.isExecutable(Path.of(exe));
+        }
+        String path = System.getenv("PATH");
+        if (path == null || path.isBlank()) {
+            return false;
+        }
+        for (String dir : path.split(java.io.File.pathSeparator)) {
+            if (dir.isBlank()) {
+                continue;
+            }
+            Path p = Path.of(dir, exe);
+            if (Files.isRegularFile(p) && Files.isExecutable(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 为文件找匹配服务并返回连接；未配置/不匹配/启动失败都抛 IOException 带可执行提示。 */
     public LspClient clientFor(Path workspace, Path file) throws Exception {
         List<Server> all = servers(workspace);
         if (all.isEmpty()) {
-            throw new java.io.IOException("未配置 LSP 服务。在 settings.json 增加 "
-                    + "\"lsp\": {\"servers\": [{\"name\": \"jdtls\", \"command\": [\"jdtls\"], "
-                    + "\"extensions\": [\"java\"]}]} 后重试。");
+            throw new java.io.IOException("未配置 LSP 服务，且 PATH 未发现可自动使用的语言服务"
+                    + "（jdtls/clangd/rust-analyzer/gopls/pyright-langserver/sourcekit-lsp/typescript-language-server）。"
+                    + "在 settings.json 增加 \"lsp\": {\"servers\": [{\"name\": \"jdtls\", \"command\": [\"jdtls\"], "
+                    + "\"extensions\": [\"java\"]}]}，或把上述服务加入 PATH 后重试。");
         }
         Server picked = null;
         for (Server s : all) {

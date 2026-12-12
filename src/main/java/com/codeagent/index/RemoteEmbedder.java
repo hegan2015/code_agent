@@ -22,18 +22,25 @@ public final class RemoteEmbedder implements Embedder {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RemoteEmbedder.class);
 
     private static final int MAX_INPUT_CHARS = 8000;
-    private static final int BATCH_SIZE = 64;
+    /** 默认批量；部分服务端（如 DashScope text-embedding-v4）上限 10，可在 embedding.batch_size 调整。 */
+    private static final int DEFAULT_BATCH_SIZE = 64;
 
     private final String model;
     private final String baseUrl;
     private final String apiKey;
+    private final int batchSize;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
     private volatile int dim;
 
     public RemoteEmbedder(String model, String baseUrl, String apiKey) {
+        this(model, baseUrl, apiKey, DEFAULT_BATCH_SIZE);
+    }
+
+    public RemoteEmbedder(String model, String baseUrl, String apiKey, int batchSize) {
         this.model = model;
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         this.apiKey = apiKey;
+        this.batchSize = Math.max(1, Math.min(256, batchSize));
     }
 
     /** 未配置 embedding 段返回 null；配置了但不完整/缺密钥抛 IllegalStateException（调用方决定回退）。 */
@@ -59,7 +66,8 @@ public final class RemoteEmbedder implements Embedder {
             throw new IllegalStateException("embedding 未取到密钥：设置环境变量 " + env + " 或写入 "
                     + keyFile(model) + "（仓库外，chmod 600）。密钥不入仓库、不回显。");
         }
-        return new RemoteEmbedder(model, baseUrl, key);
+        int batch = def.get("batch_size") instanceof Number n ? n.intValue() : DEFAULT_BATCH_SIZE;
+        return new RemoteEmbedder(model, baseUrl, key, batch);
     }
 
     static Path keyFile(String model) {
@@ -95,7 +103,7 @@ public final class RemoteEmbedder implements Embedder {
 
     /** 配置指纹（密钥只取 hash，不落盘不回显），供调用方缓存实例。 */
     public String configSig() {
-        return model + "|" + baseUrl + "|" + apiKey.hashCode();
+        return model + "|" + baseUrl + "|" + batchSize + "|" + apiKey.hashCode();
     }
 
     @Override
@@ -103,15 +111,36 @@ public final class RemoteEmbedder implements Embedder {
         return embedBatch(List.of(text)).get(0);
     }
 
-    /** 批量向量化（每批 ≤64 条），返回向量已 L2 归一，余弦即点积。 */
+    /** 批量向量化（每批 ≤ batch_size，默认 64），返回向量已 L2 归一，余弦即点积。 */
     public List<float[]> embedBatch(List<String> texts) {
         List<float[]> out = new ArrayList<>();
-        for (int from = 0; from < texts.size(); from += BATCH_SIZE) {
-            List<String> batch = texts.subList(from, Math.min(texts.size(), from + BATCH_SIZE))
+        for (int from = 0; from < texts.size(); from += batchSize) {
+            List<String> batch = texts.subList(from, Math.min(texts.size(), from + batchSize))
                     .stream().map(t -> t.length() > MAX_INPUT_CHARS ? t.substring(0, MAX_INPUT_CHARS) : t).toList();
-            out.addAll(call(batch));
+            out.addAll(callAdaptive(batch, 0));
         }
         return out;
+    }
+
+    /**
+     * 服务端批量上限各不同（OpenAI 大、DashScope 10）：批量被 4xx 拒绝时对半拆分重试，
+     * 网络/鉴权错误不拆分，避免放大请求。
+     */
+    private List<float[]> callAdaptive(List<String> batch, int depth) {
+        try {
+            return call(batch);
+        } catch (IllegalStateException e) {
+            String m = e.getMessage() == null ? "" : e.getMessage();
+            boolean sizeish = m.contains("HTTP 400") || m.contains("HTTP 422")
+                    || m.contains("条数不符") || m.contains("index 不连续");
+            if (batch.size() > 1 && sizeish && depth < 8) {
+                int mid = batch.size() / 2;
+                List<float[]> out = new ArrayList<>(callAdaptive(batch.subList(0, mid), depth + 1));
+                out.addAll(callAdaptive(batch.subList(mid, batch.size()), depth + 1));
+                return out;
+            }
+            throw e;
+        }
     }
 
     @SuppressWarnings("unchecked")

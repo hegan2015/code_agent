@@ -415,6 +415,9 @@ public class AgentLoop {
         /* 窗口过滤要拿当前占用做分母，所以先算一次预算再定模型 */
         int occupancy = context.budget(s, system, schemas, skillMeta, mem).total();
         ChatModel model = models.get(modelSelector.resolveModel(s, t.out, occupancy));
+        if (s.extra.get("reasoning_effort") instanceof String eff && !eff.isBlank()) {
+            model = model.withReasoningEffort(eff);
+        }
         t.modelsUsed.add(model.name());
         ChatModel aux = modelSelector.compactionModel(s, model, occupancy);
 
@@ -438,6 +441,7 @@ public class AgentLoop {
         log.debug("round session={} round={}/{} tools={} ctx_tokens={}",
                 s.id, t.turnRounds + 1, t.maxRounds, schemas.size(), b.total());
         emitBudgetEvent(t, b);
+        emitCostEstimate(t, model, b.total());
 
         t.turnRounds++;
         s.rounds.incrementAndGet();
@@ -456,6 +460,29 @@ public class AgentLoop {
         budgetPayload.put("turn_start_round", s.turnStartRound);
         budgetPayload.put("round_warning", t.roundWarnAt > 0 && t.turnRounds >= t.roundWarnAt);
         bus.emit(s.id, "budget", budgetPayload);
+    }
+
+    /** 开轮前成本预估：按当前占用、历史缓存命中率与近几轮输出估算本轮金额，只作提示不阻断。 */
+    private void emitCostEstimate(TurnState t, ChatModel model, int occupancy) {
+        AgentSession s = t.s;
+        CostAccountant.Estimate est = cost.estimateNextRound(s, model.name(), occupancy);
+        Map<String, Object> ep = new LinkedHashMap<>();
+        ep.put("round", t.turnRounds);
+        ep.put("priced", est.priced());
+        ep.put("amount", Math.round(est.amount() * 1_000_000d) / 1_000_000d);
+        ep.put("currency", est.currency());
+        ep.put("hit_rate", est.hitRate());
+        ep.put("assumed_output_tokens", est.assumedOutputTokens());
+        ep.put("occupancy_tokens", occupancy);
+        ep.put("spent", cost.gateAmount(s));
+        double hard = s.hardCost > 0 ? s.hardCost : props.getSessionHardCost();
+        if (hard > 0) {
+            ep.put("hard", hard);
+        }
+        if (est.warning() != null) {
+            ep.put("warning", est.warning());
+        }
+        bus.emit(s.id, "cost_estimate", ep);
     }
 
     /** 有实际节省、产生摘要或带告警才发压缩卡；零节省的淘汰不进时间线，避免每轮刷屏。 */
@@ -594,6 +621,11 @@ public class AgentLoop {
                 s.extra.put("explore_nudged", true);
                 bus.emit(s.id, "explore_nudge", Map.of("round", t.turnRounds,
                         "mode", broad ? "parallel" : "single"));
+            } else if (shouldNudgeHeavySearch(s, t)) {
+                wire.add(ChatMessage.user(SystemPrompts.HEAVY_SEARCH_NUDGE));
+                s.extra.put("heavy_search_nudged", true);
+                bus.emit(s.id, "heavy_search_nudge", Map.of("round", t.turnRounds,
+                        "search_calls", t.searchCallsThisTurn));
             }
         }
         return wire;
@@ -907,6 +939,11 @@ public class AgentLoop {
     private boolean analyzeProgress(TurnState t, ChatMessage assistant, List<ToolResult> results) {
         AgentSession s = t.s;
         t.toolCallsThisTurn += assistant.toolCalls.size();
+        for (ToolCall call : assistant.toolCalls) {
+            if (SEARCH_TOOLS.contains(call.name)) {
+                t.searchCallsThisTurn++;
+            }
+        }
         int ledgerRevNow = TaskLedger.load(s.workspace, s.id).rev();
         t.ledgerProgress = ledgerRevNow != t.lastProgressRev;
         if (t.ledgerProgress) {
@@ -1455,6 +1492,24 @@ public class AgentLoop {
             }
         }
         return false;
+    }
+
+    /** 检索类工具：重检索不派子代理是本项要治的「上下文堆满、子代理闲置」。 */
+    private static final Set<String> SEARCH_TOOLS = Set.of("SemanticSearch", "Grep", "Glob", "SymbolSearch");
+    /** 检索次数阈值：一轮里散点式检索到这个量级，通常已超出主循环该自己扛的范围。 */
+    private static final int HEAVY_SEARCH_CALLS = 8;
+
+    /**
+     * 重检索委派提示：主循环在一个轮次里自己检索了 8 次以上、且还没有派过 explore，
+     * 说明在做本可交给子代理的一次性取证；只提示一次，不阻断，不重复注入。
+     */
+    private boolean shouldNudgeHeavySearch(AgentSession s, TurnState t) {
+        return t.turnRounds >= 4 && s.depth == 0 && !s.toolsWithdrawn
+                && !s.extra.containsKey("heavy_search_nudged") && !answerKind(s)
+                && !"report".equals(t.turnKind) && !"commit".equals(t.turnKind)
+                && t.searchCallsThisTurn >= HEAVY_SEARCH_CALLS
+                && !exploreDispatched(s)
+                && registry.find(t.ctx, "Agent") != null;
     }
 
     private static boolean looksMultiStep(String text) {

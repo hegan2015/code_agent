@@ -49,6 +49,9 @@ public class AgentSession {
     public volatile boolean waitingWorkspaceLock = false;
 
     public final Map<String, ReadState> readState = new ConcurrentHashMap<>();
+    /** 已读文件台账：压缩丢弃正文后仍能提示「读过什么、是否已变」，减少盲目重读。 */
+    public final Map<String, ReadLedger> readLedger = new ConcurrentHashMap<>();
+    public static final int READ_LEDGER_CAP = 40;
     public final Map<String, String> sessionAllows = new ConcurrentHashMap<>();
     public final Map<String, String> sessionDirAllows = new ConcurrentHashMap<>();
     /** 会话级「按工具名」放行：MCP 工具参数每次不同，按签名记会反复询问。 */
@@ -217,6 +220,23 @@ public class AgentSession {
 
     /** full 表示上次是否整篇读完；只有整篇读过才能对重复整读回「未变更」。 */
     public record ReadState(long mtime, String hash, boolean full) {
+    }
+
+    /** 已读台账条目：内容前缀哈希 + 行数 + 读取轮次，供宿主尾注提示，避免模型凭记忆猜文件现状。 */
+    public record ReadLedger(String hash8, int lines, int round, boolean full, long at) {
+    }
+
+    public void recordReadLedger(String path, String hash, int lines, boolean full) {
+        if (path == null || path.isBlank() || hash == null) {
+            return;
+        }
+        readLedger.put(path, new ReadLedger(hash.length() > 8 ? hash.substring(0, 8) : hash,
+                lines, rounds.get(), full, System.currentTimeMillis()));
+        if (readLedger.size() > READ_LEDGER_CAP) {
+            readLedger.entrySet().stream()
+                    .min(java.util.Comparator.comparingLong(e -> e.getValue().at()))
+                    .ifPresent(e -> readLedger.remove(e.getKey(), e.getValue()));
+        }
     }
 
     public static final class UserInput {

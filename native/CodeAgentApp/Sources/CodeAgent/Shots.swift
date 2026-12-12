@@ -568,6 +568,85 @@ enum ShotData {
         case "management":
             s.ui.settingsTab = 2
             shot(SettingsSheet(state: s), "ca_management", 720, 640)
+        case "management-emb":
+            s.ui.settingsTab = 2
+            s.ui.embModel = "text-embedding-v4"
+            s.ui.embBaseURL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+            s.ui.embKeyEnv = "DASHSCOPE_API_KEY"
+            s.ui.embBatchSize = "10"
+            shot(SettingsSheet(state: s), "ca_management_emb", 720, 760)
+        case "diag":
+            s.ui.diagUsage = J([
+                "days": 30,
+                "totals": ["sessions": 12, "rounds": 5_402, "cost": 101.24,
+                           "prompt_tokens": 372_100_000, "completion_tokens": 4_610_000,
+                           "cache_hit_rate": 0.892, "tool_calls": 7_210,
+                           "tool_result_chars": 7_124_800],
+                "top_tools": [["name": "Bash", "calls": 3_749], ["name": "ReadFile", "calls": 993],
+                              ["name": "EditFile", "calls": 947]],
+                "top_read_files": [["path": "src/main/java/com/codeagent/agent/AgentLoop.java", "reads": 41],
+                                   ["path": "src/main/java/com/codeagent/context/ContextManager.java", "reads": 33]],
+                "sessions": [["id": "s_0a24b826", "rounds": 2_746, "cost": 46.21],
+                             ["id": "s_3ce71b90", "rounds": 1_438, "cost": 27.65],
+                             ["id": "s_77e0c421", "rounds": 799, "cost": 12.08]],
+            ])
+            s.ui.diagAuto = J([
+                "strong": "qwen4-max", "default": "deepseek-flash",
+                "work": ["model": "qwen3.8-flash", "reason": "实测成本低于阈值，降档执行"],
+                "plan": ["model": "qwen4-max", "reason": "计划任务需要强模型"],
+                "light": ["model": "qwen3.8-flash", "reason": "轻量检索"],
+            ])
+            s.ui.diagIndex = J([
+                "enabled": true, "embedder": "remote:text-embedding-v4",
+                "files": 4_000, "chunks": 43_973,
+                "built_at": "2026-12-12T14:20:00Z",
+                "dir": "/Users/hegan/.codeagent/index/308e0a4368c8", "note": "文件数达上限 4000",
+            ])
+            s.ui.diagWiki = J([
+                "exists": true, "bytes": 48_213, "modified_at": "2026-12-12T08:00:00Z",
+                "age_hours": 14, "plan_exists": true, "hint": "百科较新，可直接作为参考；结构大改后再刷新",
+            ])
+            s.ui.diagLsp = J([
+                "servers": [["name": "jdtls", "extensions": ["java"], "source": "config", "running": true],
+                            ["name": "clangd", "extensions": ["c", "h", "cpp"], "source": "detected", "running": false],
+                            ["name": "gopls", "extensions": ["go"], "source": "detected", "running": false]],
+            ])
+            s.ui.tab = 6
+            shot(SessionDetailView(state: s), "ca_diag", 1180, 900)
+        case "diag-pane":
+            s.ui.diagUsage = J([
+                "days": 30,
+                "totals": ["sessions": 12, "rounds": 5_402, "cost": 101.24,
+                           "prompt_tokens": 372_100_000, "completion_tokens": 4_610_000,
+                           "cache_hit_rate": 0.892, "tool_calls": 7_210,
+                           "tool_result_chars": 7_124_800],
+                "top_tools": [["name": "Bash", "calls": 3_749], ["name": "ReadFile", "calls": 993],
+                              ["name": "EditFile", "calls": 947]],
+                "top_read_files": [["path": "src/main/java/com/codeagent/agent/AgentLoop.java", "reads": 41]],
+                "sessions": [["id": "s_0a24b826", "rounds": 2_746, "cost": 46.21]],
+            ])
+            s.ui.diagAuto = J([
+                "strong": "qwen4-max", "default": "deepseek-flash",
+                "work": ["model": "qwen3.8-flash", "reason": "实测成本低于阈值，降档执行"],
+                "plan": ["model": "qwen4-max", "reason": "计划任务需要强模型"],
+                "light": ["model": "qwen3.8-flash", "reason": "轻量检索"],
+            ])
+            s.ui.diagIndex = J([
+                "enabled": true, "embedder": "remote:text-embedding-v4",
+                "files": 4_000, "chunks": 43_973,
+                "built_at": "2026-12-12T14:20:00Z",
+                "dir": "/Users/hegan/.codeagent/index/308e0a4368c8", "note": "文件数达上限 4000",
+            ])
+            s.ui.diagWiki = J([
+                "exists": true, "bytes": 48_213, "modified_at": "2026-12-12T08:00:00Z",
+                "age_hours": 14, "plan_exists": true, "hint": "百科较新，可直接作为参考；结构大改后再刷新",
+            ])
+            s.ui.diagLsp = J([
+                "servers": [["name": "jdtls", "extensions": ["java"], "source": "config", "running": true],
+                            ["name": "clangd", "extensions": ["c", "h", "cpp"], "source": "detected", "running": false],
+                            ["name": "gopls", "extensions": ["go"], "source": "detected", "running": false]],
+            ])
+            shot(DiagnosticsPane(state: s), "ca_diag_pane", 430, 1500)
         case "menubar":
             shot(MenuBarView(state: s, onOpen: {}, onQuit: {}), "ca_menubar", 320, 440)
         case "symbols":

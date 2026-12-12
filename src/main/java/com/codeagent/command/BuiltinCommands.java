@@ -92,6 +92,8 @@ public class BuiltinCommands {
         out.add(Command.control("mcp", "MCP server 状态与重连", "[reconnect <server>]", true, false, this::mcpCmd));
         out.add(Command.control("resume", "列出或恢复历史会话", "[会话id]", false, true, this::resume));
         out.add(Command.control("cost", "本会话 token/金额/时长/磁盘全口径账单", "", true, false, this::costCmd));
+        out.add(Command.control("effort", "思考强度：auto / off / low / medium / high（下一轮生效）",
+                "[档位]", true, false, this::effortCmd));
         out.add(Command.control("todo", "渲染本轮执行步骤", "", true, false, this::todo));
         out.add(Command.control("tasks", "渲染会话任务台账", "", true, false, this::tasksCmd));
         out.add(Command.control("export", "导出会话轨迹", "[md|jsonl]", true, false, this::export));
@@ -484,6 +486,22 @@ public class BuiltinCommands {
     }
 
     @SuppressWarnings("unchecked")
+    private Command.Result effortCmd(AgentSession s, String args, boolean confirmed) {
+        String cur = s.extra.get("reasoning_effort") instanceof String e ? e : "auto（跟随模型/全局设置）";
+        String want = args == null ? "" : args.trim().toLowerCase();
+        if (want.isBlank()) {
+            return Command.Result.ok("当前思考强度：" + cur
+                    + "。可选 auto / off / low / medium / high；off=不发送该参数，auto=跟随模型设置。",
+                    Map.of("effort", cur));
+        }
+        if (!List.of("auto", "off", "low", "medium", "high").contains(want)) {
+            return Command.Result.fail("档位只能是 auto / off / low / medium / high，收到 " + want);
+        }
+        s.extra.put("reasoning_effort", want);
+        return Command.Result.ok("已把思考强度设为 " + want + "（下一轮生效；仅对支持 reasoning_effort 的服务端有效）。",
+                Map.of("effort", want));
+    }
+
     private Command.Result costCmd(AgentSession s, String args, boolean confirmed) {
         ToolContext ctx = sessions.context(s);
         String system = SystemPrompts.main(s, ctx, skills.l1(s), memory.inject(s));

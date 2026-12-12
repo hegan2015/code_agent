@@ -1990,6 +1990,8 @@ function paintSnapshot(s) {
       + (s.cost.warning ? ' · ' + s.cost.warning : '');
     const hit = s.cost.cache_hit_rate;
     $('cacheText').textContent = hit == null ? '' : '缓存 ' + (Number(hit) * 100).toFixed(1) + '%';
+    const est = estimateNote();
+    if (est) $('costText').title += ' · ' + est;
   }
   $('timeText').textContent = '活跃 ' + Math.round((s.active_ms || 0) / 1000) + 's';
   $('roundText').textContent = S.turnRounds == null
@@ -2639,6 +2641,7 @@ function handle(name, p) {
       applyQuestionResult(p);
       break;
     case 'cost_notice': compactLine('warn', '¥', String(p.message || '')); break;
+    case 'cost_estimate': S.costEstimate = p; break;
     case 'failure_hint':
       compactLine('warn', '!', '同一错误连续出现 · ' + String(p.tool || '工具')
         + (p.round ? ' · 第 ' + p.round + ' 轮' : ''));
@@ -3748,6 +3751,7 @@ function toggleMonitor() {
   closeMenus();
   if (willOpen) {
     closeExplorer();
+    closeUsage();
     m.classList.remove('hidden');
     document.body.classList.add('monitor-open');
     syncPanelWidth();
@@ -3757,9 +3761,99 @@ function toggleMonitor() {
     closeMonitor();
   }
 }
+/* ── 用量面板：跨会话聚合，数据来自 /api/usage ── */
+function estimateNote() {
+  const p = S.costEstimate;
+  if (!p || p.priced === false) return '';
+  const amt = Number(p.amount || 0);
+  const cur = String(p.currency || 'CNY');
+  const shown = cur.startsWith('CNY') ? '≈¥' + amt.toFixed(4)
+    : cur.startsWith('USD') ? '$' + amt.toFixed(4) : amt.toFixed(4) + ' ' + cur;
+  return '本轮预计 ' + shown + '（缓存命中 ' + Math.round(Number(p.hit_rate || 0) * 100)
+    + '%，输出按 ' + Number(p.assumed_output_tokens || 0) + ' tokens 估）';
+}
+function closeUsage() {
+  const p = $('usage');
+  if (!p) return;
+  p.classList.add('hidden');
+  document.body.classList.remove('monitor-open');
+  syncPanelWidth();
+}
+function toggleUsage() {
+  const p = $('usage');
+  const willOpen = p.classList.contains('hidden');
+  closeMenus();
+  if (willOpen) {
+    closeMonitor();
+    closeExplorer();
+    p.classList.remove('hidden');
+    document.body.classList.add('monitor-open');
+    syncPanelWidth();
+    loadUsage();
+  } else {
+    closeUsage();
+  }
+}
+async function loadUsage() {
+  const body = $('usageBody');
+  body.textContent = '加载中…';
+  let u;
+  try { u = await api('/usage?days=30'); }
+  catch (e) { body.textContent = '加载失败：' + e.message; return; }
+  body.textContent = '';
+  const t = u.totals || {};
+  const fmtM = (n) => (Number(n || 0) / 1e6).toFixed(2) + 'M';
+  const row = (label, value) => {
+    const r = el('div', 'mon-row');
+    const head = el('div', 'mon-head');
+    head.appendChild(el('div', 'mon-title', label));
+    head.appendChild(el('div', 'mon-sub', value));
+    r.appendChild(head);
+    return r;
+  };
+  const sec = (label) => {
+    const s = el('div', 'mon-sec');
+    s.appendChild(el('div', 'mon-label', label));
+    body.appendChild(s);
+    return s;
+  };
+
+  const sum = sec('总计 · ' + (u.days || 30) + ' 天 · ' + (t.sessions || 0) + ' 个会话');
+  sum.appendChild(row('轮次 / 对话', (t.rounds || 0) + ' 轮 · ' + (t.turns || 0) + ' 次提交'));
+  sum.appendChild(row('输入 / 输出', fmtM(t.prompt_tokens) + ' / ' + fmtM(t.completion_tokens)
+    + (t.in_out_ratio ? ' · 比 ' + t.in_out_ratio + ':1' : '')));
+  sum.appendChild(row('缓存命中', t.cache_hit_rate == null ? '-' : (Number(t.cache_hit_rate) * 100).toFixed(1) + '%'));
+  sum.appendChild(row('金额', '¥' + Number(t.cost || 0).toFixed(4) + '（各会话累计值之和）'));
+  sum.appendChild(row('工具调用 / 结果字符', (t.tool_calls || 0) + ' 次 · '
+    + fmtM(t.tool_result_chars) + ' 字符'));
+  if (t.cost_basis) sum.appendChild(el('div', 'mon-sub', t.cost_basis));
+
+  const top = sec('工具用量 TOP');
+  (u.top_tools || []).forEach((x) => top.appendChild(row(x.name, x.calls + ' 次')));
+  const reads = sec('重复读取 TOP（读得越多越值得做摘要/台账）');
+  (u.top_read_files || []).forEach((x) => reads.appendChild(row(x.path, x.reads + ' 次')));
+
+  const list = sec('会话明细（按金额降序）');
+  (u.sessions || []).forEach((s) => {
+    const r = el('div', 'mon-row');
+    const head = el('div', 'mon-head');
+    head.appendChild(el('div', 'mon-title', s.id));
+    head.appendChild(el('div', 'mon-sub', '¥' + Number(s.cost || 0).toFixed(4)));
+    r.appendChild(head);
+    r.appendChild(el('div', 'mon-sub', [
+      s.rounds + ' 轮', s.turns + ' 提交',
+      'in ' + fmtM(s.prompt_tokens), 'out ' + fmtM(s.completion_tokens),
+      s.cache_hit_rate == null ? null : '缓存 ' + (Number(s.cache_hit_rate) * 100).toFixed(1) + '%',
+      s.tool_calls + ' 工具', s.compressions + ' 压缩',
+      s.subagents ? s.subagents + ' 子代理' : null
+    ].filter(Boolean).join(' · ')));
+    if (s.last_active) r.appendChild(el('div', 'mon-sub', String(s.last_active)));
+    list.appendChild(r);
+  });
+}
+
 async function refreshMonitor() {
-  const body = $('monitorBody');
-  let data;
+  const body = $('monitorBody');  let data;
   try { data = await api('/sessions'); }
   catch (e) { body.textContent = '加载失败：' + e.message; return; }
   S.sessData = { live: data.live || [], persisted: data.persisted || [], archived: data.archived || [] };
@@ -4435,8 +4529,21 @@ async function modelSection(g) {
   const sec = el('div', 'gear-sec');
   sec.appendChild(el('div', 'gear-label', '模型配置（自定义 OpenAI 兼容模型）'));
   let data;
-  try { data = await api('/models'); S.models = data.models || []; }
+  try { data = await api('/models' + (S.id ? '?session_id=' + encodeURIComponent(S.id) : '')); S.models = data.models || []; }
   catch (e) { sec.appendChild(el('div', 'gear-mini', '模型加载失败：' + e.message)); g.appendChild(sec); return; }
+  if (data.auto) {
+    const a = data.auto;
+    sec.appendChild(el('div', 'gear-mini', 'auto 路由：能力档=' + (a.strong || 'local-stub')
+      + ' · 默认=' + (a.default || 'local-stub')
+      + (a.spent != null ? ' · 已花 ' + Number(a.spent).toFixed(4) : '')));
+    const work = a.work || a.plan;
+    if (work) {
+      sec.appendChild(el('div', 'gear-mini', '当前选择：' + (work.model || '默认') + ' — ' + (work.reason || '')
+        + (work.fallbacks && work.fallbacks.length ? ' · 备选 ' + work.fallbacks.join(' → ') : '')));
+    } else if (a.note) {
+      sec.appendChild(el('div', 'gear-mini', a.note));
+    }
+  }
 
   const listBox = el('div', 'model-list');
   const form = el('div', 'model-form hidden');
@@ -4687,9 +4794,12 @@ async function tuningSection(g, gs) {
   eu.value = embedding.base_url || '';
   const ek = el('input', 'gear-input'); ek.placeholder = 'api_key_env（默认 OPENAI_API_KEY）';
   ek.value = embedding.api_key_env || '';
+  const eb = el('input', 'gear-input'); eb.placeholder = 'batch_size（默认 64；DashScope 上限 10）';
+  eb.value = embedding.batch_size == null ? '' : String(embedding.batch_size);
   sec2.appendChild(mkRow2('model', em));
   sec2.appendChild(mkRow2('base_url', eu));
   sec2.appendChild(mkRow2('key env', ek));
+  sec2.appendChild(mkRow2('batch_size', eb));
   const saveI = el('button', 'ghost mini', '保存索引设置');
   saveI.onclick = async () => {
     const body = { index: { enabled: ien.checked, embedder: emb.value } };
@@ -4697,15 +4807,65 @@ async function tuningSection(g, gs) {
     if (em.value.trim()) e.model = em.value.trim();
     if (eu.value.trim()) e.base_url = eu.value.trim();
     if (ek.value.trim()) e.api_key_env = ek.value.trim();
+    const bn = Number(eb.value.trim());
+    if (eb.value.trim() && Number.isFinite(bn) && bn >= 1) e.batch_size = Math.min(256, Math.round(bn));
     if (Object.keys(e).length) body.embedding = e;
     try {
       await api('/settings', { method: 'POST', body: JSON.stringify(body) });
       row('system', '设置', '索引设置已更新（下次检索生效）');
+      loadIdx();
     } catch (e2) { row('error', '设置失败', e2.message); }
   };
   sec2.appendChild(saveI);
+  const idxLine = el('div', 'gear-mini', '索引状态：读取中…');
+  const rebuild = el('button', 'ghost mini', '立即重建索引');
+  const idxRow = el('div', 'gear-row');
+  idxRow.appendChild(rebuild);
+  sec2.appendChild(idxRow);
+  sec2.appendChild(idxLine);
+  const wsQuery = () => (S.id ? '?session_id=' + encodeURIComponent(S.id) : '');
+  const idxText = (r, prefix) => prefix + (r.enabled ? '启用' : '关闭')
+    + ' · embedder=' + (r.embedder || '未建')
+    + ' · ' + (r.files || 0) + ' 文件 / ' + (r.chunks || 0) + ' chunks'
+    + (r.built_at ? ' · 构建 ' + r.built_at : '')
+    + (r.note ? ' · ' + r.note : '');
+  async function loadIdx() {
+    try { idxLine.textContent = idxText(await api('/index/status' + wsQuery()), '索引状态：'); }
+    catch (e) { idxLine.textContent = '索引状态读取失败：' + e.message; }
+  }
+  rebuild.onclick = async () => {
+    rebuild.disabled = true;
+    idxLine.textContent = '重建中…（大仓库可能需要几十秒）';
+    try {
+      const r = await api('/index/refresh', { method: 'POST', body: JSON.stringify(S.id ? { session_id: S.id } : {}) });
+      idxLine.textContent = idxText(r, '索引已刷新：');
+    } catch (e) { idxLine.textContent = '重建失败：' + e.message; }
+    rebuild.disabled = false;
+  };
+  loadIdx();
   sec2.appendChild(el('div', 'gear-mini', '未配远程端点时自动本地 TF-IDF 兜底；检索为向量+字面混合召回。'));
   g.appendChild(sec2);
+
+  const secWiki = el('div', 'gear-sec');
+  secWiki.appendChild(el('div', 'gear-label', '代码库百科 / LSP'));
+  const wikiLine = el('div', 'gear-mini', '百科：读取中…');
+  const lspLine = el('div', 'gear-mini', 'LSP：读取中…');
+  secWiki.append(wikiLine, lspLine);
+  g.appendChild(secWiki);
+  (async () => {
+    try {
+      const w = await api('/wiki' + wsQuery());
+      wikiLine.textContent = '百科：' + (w.exists
+        ? '已生成 · ' + (w.bytes || 0) + ' 字节 · ' + (w.age_hours != null ? w.age_hours + ' 小时前' : '')
+        : '未生成') + (w.plan_exists ? ' · 有 wiki-plan' : '') + (w.hint ? ' · ' + w.hint : '');
+    } catch (e) { wikiLine.textContent = '百科状态读取失败：' + e.message; }
+    try {
+      const l = await api('/lsp/status' + wsQuery());
+      lspLine.textContent = 'LSP：' + ((l.servers || []).length
+        ? l.servers.map((s) => s.name + '(' + s.source + (s.running ? '·运行中' : '') + ')').join('、')
+        : (l.hint || '无可用服务'));
+    } catch (e) { lspLine.textContent = 'LSP 状态读取失败：' + e.message; }
+  })();
 }
 function mkRow2(label, node) {
   const r = el('div', 'gear-row');
@@ -5041,6 +5201,9 @@ $('fileSearch').addEventListener('input', () => {
   fileSearchTimer = setTimeout(runFileSearch, 250);
 });
 $('btnMonitor').onclick = (ev) => { ev.stopPropagation(); toggleMonitor(); };
+$('btnUsage').onclick = (ev) => { ev.stopPropagation(); toggleUsage(); };
+$('btnUsageRefresh').onclick = loadUsage;
+$('btnUsageClose').onclick = closeUsage;
 $('btnMonitorRefresh').onclick = refreshMonitor;
 $('btnMonitorClose').onclick = closeMonitor;
 $('turnSummaryToggle').onclick = toggleTurnSummary;

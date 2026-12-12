@@ -127,6 +127,12 @@ public class ToolExecutor {
             result = ToolResult.fail("工具未返回结果：" + tool.name());
         }
 
+        if ("Bash".equals(tool.name()) && result.ok && result.text != null) {
+            boolean failed = result.text.contains("exit_code=") && !result.text.contains("exit_code=0");
+            if (!failed) {
+                result.text = ResultDigest.bash(result.text);
+            }
+        }
         Integer seen = session.signatureCounts.merge(call.signature(), 1, Integer::sum);
         if (seen != null && seen > 1) {
             result.text = result.text + "\n[提醒：同工具同参数已第 " + seen + " 次调用，若结果未变请换方案，不要原地打转]";

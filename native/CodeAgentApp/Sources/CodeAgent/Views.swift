@@ -855,6 +855,7 @@ struct SessionDetailView: View {
             case 2: CheckpointsPane(state: state)
             case 3: ChangesPane(state: state)
             case 4: ShotsPane(state: state)
+            case 6: DiagnosticsPane(state: state)
             default: MonitorPane(state: state)
             }
         }
@@ -867,6 +868,7 @@ struct SessionDetailView: View {
         case 2: return "检查点 · \(state.checkpoints.count)"
         case 3: return "改动 · \(state.ui.changes.count)"
         case 4: return "截图 · \(state.ui.shots.count)"
+        case 6: return "诊断 · 用量/索引/百科/LSP"
         default: return "任务监控"
         }
     }
@@ -883,6 +885,7 @@ struct SessionDetailView: View {
                 tabButton(5, "监控", "waveform.path.ecg", count: state.ui.monitorTasks.filter {
                     ["running", "queued"].contains($0["status"].text)
                 }.count)
+                tabButton(6, "诊断", "stethoscope", count: 0)
             }
             .background(DS.bg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(DS.line2, lineWidth: 1))
@@ -921,7 +924,7 @@ struct SessionDetailView: View {
             .padding(.horizontal, 11).padding(.vertical, 5)
             .background(on ? DS.accent.opacity(0.16) : Color.clear)
             .overlay(alignment: .trailing) {
-                if idx < 5 { Rectangle().fill(DS.line2).frame(width: 1) }
+                if idx < 6 { Rectangle().fill(DS.line2).frame(width: 1) }
             }
             .contentShape(Rectangle())
         }
@@ -1820,7 +1823,7 @@ struct TimelinePane: View {
     /// 用户消息与 hello/queue_changed 等全程性事件留在卡外。
     private var groups: [TimelineGroup] {
         let turnBody: Set<String> = ["thinking", "message", "tool_call",
-                                     "cost_notice", "model_switch", "error", "permission_result",
+                                     "cost_notice", "cost_estimate", "model_switch", "error", "permission_result",
                                      "subagent_start", "subagent_progress",
                                      "subagent_done", "plan_approved"]
         var out: [TimelineGroup] = []
@@ -3066,6 +3069,7 @@ struct TimelineRow: View {
         case "tool_result": return item.level == .error ? "exclamationmark.triangle" : "checkmark.circle"
         case "permission_result": return item.payload["decision"].text == "allow" ? "checkmark.shield" : "xmark.shield"
         case "cost_notice": return "yensign.circle"
+        case "cost_estimate": return "yensign.circle"
         case "model_switch": return "arrow.triangle.swap"
         case "compacting", "compressed": return "archivebox"
         case "error": return "exclamationmark.octagon"
@@ -3666,6 +3670,234 @@ struct MonitorPane: View {
                 .font(DS.mono(10)).foregroundStyle(DS.dim2)
         }
         .padding(.vertical, 2)
+    }
+}
+
+// MARK: - 诊断（用量 / auto 路由 / 索引 / 百科 / LSP）
+
+/// 对应 Web 设置面板里的新入口：跨会话用量、auto 路由透明化、embedding 索引状态与重建、百科新鲜度、LSP 生效服务。
+struct DiagnosticsPane: View {
+    let state: AppState
+
+    private var usage: J { state.ui.diagUsage }
+    private var totals: J { usage["totals"] }
+    private var idx: J { state.ui.diagIndex }
+    private var wiki: J { state.ui.diagWiki }
+    private var lsp: J { state.ui.diagLsp }
+    private var auto: J { state.ui.diagAuto }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: DS.gapS) {
+                IconChip(symbol: "stethoscope", color: DS.accent2, size: 20)
+                Text("用量 · 路由 · 索引 · 百科 · LSP")
+                    .font(.system(size: 11)).foregroundStyle(DS.sub)
+                Spacer()
+                if state.ui.diagRebuilding { ProgressView().controlSize(.mini) }
+                Button {
+                    Task { await state.loadDiagnostics() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.webGhost)
+                .disabled(state.ui.diagLoading)
+            }
+            .padding(.horizontal, DS.gapL).padding(.vertical, DS.gapS)
+            .background(DS.panel)
+            Rectangle().fill(DS.line).frame(height: 1)
+            ScrollView {
+                VStack(alignment: .leading, spacing: DS.gapM) {
+                    usageSection
+                    autoSection
+                    indexSection
+                    wikiSection
+                    lspSection
+                    if !state.ui.diagNote.isEmpty {
+                        Text(state.ui.diagNote).font(.system(size: 11)).foregroundStyle(DS.err)
+                    }
+                }
+                .padding(DS.gapL)
+            }
+            .background(DS.bg)
+        }
+        .task(id: state.selectedID) { await state.loadDiagnostics() }
+    }
+
+    private func section<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SectionLabel(text: label)
+            VStack(alignment: .leading, spacing: 6) { content() }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(DS.panel, in: RoundedRectangle(cornerRadius: DS.rMD, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: DS.rMD, style: .continuous)
+                    .stroke(DS.line, lineWidth: 1))
+        }
+    }
+
+    private func empty(_ text: String) -> some View {
+        Text(text).font(.system(size: 11)).foregroundStyle(DS.faint)
+    }
+
+    private var usageSection: some View {
+        section("用量 · 近 \(usage["days"].int ?? 30) 天") {
+            if !totals.exists {
+                empty(state.ui.diagLoading ? "读取中…" : "暂无用量数据")
+            } else {
+                Text("会话 \(totals["sessions"].intOr(0)) · 轮次 \(totals["rounds"].intOr(0))"
+                     + " · 金额 ¥\(String(format: "%.2f", totals["cost"].doubleOr(0)))")
+                    .font(DS.mono(11, .semibold)).foregroundStyle(DS.fg)
+                Text("输入 \(fmtTokens(totals["prompt_tokens"].intOr(0)))"
+                     + " / 输出 \(fmtTokens(totals["completion_tokens"].intOr(0)))"
+                     + hitText(totals["cache_hit_rate"].double)
+                     + " · 工具 \(totals["tool_calls"].intOr(0)) 次 / \(fmtTokens(totals["tool_result_chars"].intOr(0))) 字符")
+                    .font(DS.mono(10)).foregroundStyle(DS.dim2)
+                let tools = usage["top_tools"].array.prefix(6)
+                    .map { "\($0["name"].text) \($0["calls"].intOr(0))" }
+                    .joined(separator: " · ")
+                if !tools.isEmpty {
+                    Text("工具 TOP：\(tools)").font(DS.mono(10)).foregroundStyle(DS.dim2)
+                        .lineLimit(2).truncationMode(.tail)
+                }
+                let reads = usage["top_read_files"].array.prefix(4)
+                    .map { "\($0["path"].text) ×\($0["reads"].intOr(0))" }
+                    .joined(separator: " · ")
+                if !reads.isEmpty {
+                    Text("重复读取：\(reads)").font(DS.mono(10)).foregroundStyle(DS.dim2)
+                        .lineLimit(2).truncationMode(.tail)
+                }
+                ForEach(Array(usage["sessions"].array.prefix(5).enumerated()), id: \.offset) { _, s in
+                    Text("\(s["id"].text) · 轮 \(s["rounds"].intOr(0))"
+                         + " · ¥\(String(format: "%.4f", s["cost"].doubleOr(0)))")
+                        .font(DS.mono(10)).foregroundStyle(DS.sub)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+            }
+        }
+    }
+
+    private var autoSection: some View {
+        section("模型路由 auto" + (state.selectedID == nil ? " · 进入会话看实际选择" : " · 当前会话")) {
+            if !auto.exists {
+                empty(state.ui.diagLoading ? "读取中…" : "暂无路由信息")
+            } else {
+                Text("强模型 \(auto["strong"].text.isEmpty ? "-" : auto["strong"].text)"
+                     + " · 默认 \(auto["default"].text.isEmpty ? "-" : auto["default"].text)")
+                    .font(DS.mono(11, .semibold)).foregroundStyle(DS.fg)
+                ForEach(Array(routeRows.enumerated()), id: \.offset) { _, r in
+                    HStack(spacing: 6) {
+                        Text(r.0).font(DS.mono(10)).foregroundStyle(DS.dim)
+                            .frame(width: 44, alignment: .leading)
+                        Text(r.1).font(DS.mono(10, .semibold)).foregroundStyle(DS.accent2)
+                        Text(r.2).font(DS.mono(10)).foregroundStyle(DS.dim2)
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                }
+                let note = auto["note"].text
+                if !note.isEmpty {
+                    Text(note).font(.system(size: 10)).foregroundStyle(DS.faint)
+                }
+            }
+        }
+    }
+
+    /// 工作/计划/轻量三档的实际选择（后端按当前会话实测成本算出，无会话时为空）
+    private var routeRows: [(String, String, String)] {
+        [("工作", "work"), ("计划", "plan"), ("轻量", "light")].compactMap { label, key in
+            let d = auto[key]
+            guard d["model"].exists else { return nil }
+            return (label, d["model"].text, d["reason"].text)
+        }
+    }
+
+    private var indexSection: some View {
+        section("向量索引 / 语义检索") {
+            if !idx.exists {
+                empty(state.ui.diagLoading ? "读取中…" : "暂无索引状态")
+            } else {
+                Text((idx["enabled"].boolOr(true) ? "启用" : "关闭")
+                     + " · embedder \(idx["embedder"].text.isEmpty ? "未建" : idx["embedder"].text)"
+                     + " · \(idx["files"].intOr(0)) 文件 / \(idx["chunks"].intOr(0)) chunks")
+                    .font(DS.mono(11, .semibold)).foregroundStyle(DS.fg)
+                if !idx["built_at"].text.isEmpty {
+                    Text("构建 \(idx["built_at"].text)").font(DS.mono(10)).foregroundStyle(DS.dim2)
+                }
+                if !idx["note"].text.isEmpty {
+                    Text(idx["note"].text).font(.system(size: 10)).foregroundStyle(DS.warn)
+                }
+                HStack(spacing: 8) {
+                    Button(state.ui.diagRebuilding ? "重建中…" : "重建索引") {
+                        Task { await state.rebuildIndex() }
+                    }
+                    .buttonStyle(.webGhost).controlSize(.small)
+                    .disabled(state.ui.diagRebuilding)
+                    if !idx["dir"].text.isEmpty {
+                        Text(idx["dir"].text).font(DS.mono(9)).foregroundStyle(DS.faint)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+            }
+        }
+    }
+
+    private var wikiSection: some View {
+        section("代码库百科") {
+            if !wiki.exists {
+                empty(state.ui.diagLoading ? "读取中…" : "尚未读取百科状态")
+            } else if wiki["exists"].boolOr() {
+                Text("\(fmtBytes(wiki["bytes"].intOr(0))) · 更新于 \(wiki["modified_at"].text)")
+                    .font(DS.mono(11, .semibold)).foregroundStyle(DS.fg)
+                    .lineLimit(1).truncationMode(.tail)
+                if wiki["plan_exists"].boolOr() {
+                    Badge(text: "wiki-plan 已配置", color: DS.ok)
+                }
+                if !wiki["hint"].text.isEmpty {
+                    Text(wiki["hint"].text).font(.system(size: 10)).foregroundStyle(DS.dim2)
+                }
+            } else {
+                Text(wiki["hint"].text.isEmpty ? "尚未生成" : wiki["hint"].text)
+                    .font(.system(size: 10)).foregroundStyle(DS.dim2)
+            }
+        }
+    }
+
+    private var lspSection: some View {
+        section("LSP 生效服务" + (lsp["servers"].array.isEmpty ? "" : " · \(lsp["servers"].array.count)")) {
+            if !lsp.exists {
+                empty(state.ui.diagLoading ? "读取中…" : "暂无 LSP 状态")
+            } else if lsp["servers"].array.isEmpty {
+                empty(lsp["hint"].text.isEmpty ? "未配置且 PATH 未发现语言服务" : lsp["hint"].text)
+            } else {
+                ForEach(Array(lsp["servers"].array.enumerated()), id: \.offset) { _, sv in
+                    HStack(spacing: 6) {
+                        Circle().fill(sv["running"].boolOr() ? DS.ok : DS.dim2).frame(width: 6, height: 6)
+                        Text(sv["name"].text).font(DS.mono(11, .semibold)).foregroundStyle(DS.fg)
+                        Text(sv["extensions"].array.map { $0.text }.joined(separator: ","))
+                            .font(DS.mono(10)).foregroundStyle(DS.dim2)
+                            .lineLimit(1).truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Badge(text: sv["source"].text == "detected" ? "PATH 发现" : "配置", color: DS.sub)
+                    }
+                }
+            }
+        }
+    }
+
+    private func fmtTokens(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
+        return "\(n)"
+    }
+
+    private func fmtBytes(_ n: Int) -> String {
+        if n >= 1_048_576 { return String(format: "%.1f MB", Double(n) / 1_048_576) }
+        if n >= 1024 { return String(format: "%.1f KB", Double(n) / 1024) }
+        return "\(n) B"
+    }
+
+    private func hitText(_ hit: Double?) -> String {
+        guard let hit, hit > 0 else { return "" }
+        return " · 缓存命中 \(String(format: "%.1f", hit * 100))%"
     }
 }
 
@@ -4905,6 +5137,22 @@ struct SettingsSheet: View {
                     Button("+ 添加模型") { openModelForm(nil) }
                         .buttonStyle(.webGhost).controlSize(.small)
                     Text("密钥不入界面：写入 \(state.ui.mgKeyDir.isEmpty ? "~/.config/code-agent" : state.ui.mgKeyDir)/<名称>.key（chmod 600）或设置对应环境变量。")
+                        .font(.system(size: 10)).foregroundStyle(DS.faint)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    SectionLabel(text: "语义检索 embedding（OpenAI 兼容 /embeddings，可空）")
+                    formRow("model", TextField("如 text-embedding-v4", text: state.binding(\.ui.embModel))
+                        .textFieldStyle(.roundedBorder))
+                    formRow("base_url", TextField("https://…/compatible-mode/v1", text: state.binding(\.ui.embBaseURL))
+                        .textFieldStyle(.roundedBorder))
+                    formRow("Key env", TextField("如 DASHSCOPE_API_KEY（默认 DASHSCOPE_API_KEY）",
+                                                 text: state.binding(\.ui.embKeyEnv))
+                        .textFieldStyle(.roundedBorder))
+                    formRow("batch", TextField("默认 64；DashScope 上限 10", text: state.binding(\.ui.embBatchSize))
+                        .textFieldStyle(.roundedBorder))
+                    Button("保存 embedding") { Task { await state.saveEmbeddingDraft() } }
+                        .buttonStyle(.webGhost).controlSize(.small)
+                    Text("不配则用本地 TF-IDF；批量被服务端拒绝会自动对半拆分。保存后到「诊断」面板重建索引生效；Key 同样只从环境变量或 ~/.config/code-agent/<model>.key 读取。")
                         .font(.system(size: 10)).foregroundStyle(DS.faint)
                 }
                 VStack(alignment: .leading, spacing: 6) {

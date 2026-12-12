@@ -237,6 +237,16 @@ public final class SystemPrompts {
             自包含（目标、已知线索、期望产出），并要求返回 file:line 与 touch_points。两轮以上串行探索通常
             只会更慢。拿到两份结论后用证据对齐目标/验收/不做，再建台账动手。""";
 
+    /**
+     * 重检索委派提示：主循环已自己检索多次仍没派子代理时注入一次。
+     * 一次性取证交给 explore 子代理，主循环上下文只留结论，避免检索结果把窗口堆满。
+     */
+    public static final String HEAVY_SEARCH_NUDGE = """
+            [宿主指令] 本轮已执行多次检索，但还没派过 Agent(explore)。接下来的取证请改用委派：
+            把「以检索/阅读为主、结论可用 file:line 交付」的部分交给 1~2 个 explore 子代理（prompt 自包含：
+            目标、已知线索、期望产出），主循环只接收结论并继续动手，不再自己逐条撒网检索。
+            仍在主循环做的应只是与下一步编辑直接相关的少量精确定位。""";
+
     /** 首轮计划自述：由模型判定本轮语义，宿主只按声明配预算与收口口径。 */
     public static final String TURN_PLAN_NUDGE = """
             [宿主指令] 先用 TurnPlan 声明本轮计划，再开始调工具：

@@ -96,6 +96,25 @@ class ContextTokenSavingTest {
     }
 
     @Test
+    void evictDigestKeepsHeadTailAndSavesMostTokens() {
+        StringBuilder body = new StringBuilder("1\tclass A {\n");
+        for (int i = 0; i < 200; i++) {
+            body.append(i).append("\tint field").append(i).append(" = ").append(i).append(";\n");
+        }
+        body.append("202\t}\n");
+        String digest = ContextManager.evictDigest("ReadFile", body.toString());
+        assertTrue(digest.startsWith("[已读取摘要]"), digest);
+        assertTrue(digest.contains("…已省略 "), "长结果必须标注省略行数");
+        assertTrue(digest.contains("class A {"), "头部保留");
+        assertTrue(digest.contains("}\n"), "尾部保留");
+        assertTrue(digest.length() < body.length() / 3, "摘要应显著小于原文");
+
+        String shortBody = "1\tl1\n2\tl2\n";
+        String keep = ContextManager.evictDigest("Grep", shortBody);
+        assertTrue(keep.contains("1\tl1") && keep.contains("2\tl2"));
+    }
+
+    @Test
     void evictingReadFileResultInvalidatesReadState() throws Exception {
         Path ws = Files.createDirectories(temp.resolve("ws3"));
         Files.writeString(ws.resolve("a.txt"), "l1\nl2\n");
@@ -246,5 +265,20 @@ class ContextTokenSavingTest {
         // 实测 1524 tokens = 500 文本 + 1024 图片：扣除图片后 observed=0.5，EMA 后应为 0.29
         cm.calibrate(s, 500 + ContextManager.IMAGE_TOKEN_ESTIMATE);
         assertEquals(0.3 * 0.5 + 0.7 * 0.2, s.charToTokenRatio, 1e-9);
+    }
+
+    @Test
+    void hostTailInjectsReadLedgerWithoutBodies() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws"));
+        AgentSession s = new AgentSession("s", ws, "local-stub");
+        s.recordReadLedger("src/A.java", "abcdef1234567890", 120, true);
+        s.recordReadLedger("src/B.java", "ffeedd0011223344", 8, false);
+
+        String tail = ContextManager.hostTail(s);
+        assertTrue(tail.contains("[已读文件台账]"), tail);
+        assertTrue(tail.contains("src/A.java"));
+        assertTrue(tail.contains("#abcdef12"), "只展示 8 位哈希前缀");
+        assertTrue(tail.contains("部分"), "分段读必须标注部分");
+        assertFalse(tail.contains("body"), "台账不得携带文件正文");
     }
 }
