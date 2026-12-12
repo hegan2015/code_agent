@@ -302,7 +302,7 @@ struct PickPill: View {
     var body: some View {
         HStack(spacing: 6) {
             Text(label).font(DS.mono(11)).foregroundStyle(DS.dim)
-            Text(value).font(DS.mono(11, .semibold)).foregroundStyle(warn ? DS.warn : DS.fg).lineLimit(1)
+            Text(value).font(DS.mono(10, .semibold)).foregroundStyle(warn ? DS.warn : DS.fg).lineLimit(1)
             Text("▾").font(DS.mono(9)).foregroundStyle(DS.dim2)
         }
         .padding(.horizontal, 12).padding(.vertical, 4)
@@ -3740,40 +3740,86 @@ struct DiagnosticsPane: View {
     }
 
     private var usageSection: some View {
-        section("用量 · 近 \(usage["days"].int ?? 30) 天") {
+        section("用量 · 近 \(usage["days"].int ?? 30) 天"
+                + (totals.exists ? " · \(totals["sessions"].intOr(0)) 个会话" : "")) {
             if !totals.exists {
                 empty(state.ui.diagLoading ? "读取中…" : "暂无用量数据")
             } else {
-                Text("会话 \(totals["sessions"].intOr(0)) · 轮次 \(totals["rounds"].intOr(0))"
-                     + " · 金额 ¥\(String(format: "%.2f", totals["cost"].doubleOr(0)))")
-                    .font(DS.mono(11, .semibold)).foregroundStyle(DS.fg)
-                Text("输入 \(fmtTokens(totals["prompt_tokens"].intOr(0)))"
-                     + " / 输出 \(fmtTokens(totals["completion_tokens"].intOr(0)))"
-                     + hitText(totals["cache_hit_rate"].double)
-                     + " · 工具 \(totals["tool_calls"].intOr(0)) 次 / \(fmtTokens(totals["tool_result_chars"].intOr(0))) 字符")
-                    .font(DS.mono(10)).foregroundStyle(DS.dim2)
-                let tools = usage["top_tools"].array.prefix(6)
-                    .map { "\($0["name"].text) \($0["calls"].intOr(0))" }
-                    .joined(separator: " · ")
+                usageRow("轮次 / 对话", "\(totals["rounds"].intOr(0)) 轮 · \(totals["turns"].intOr(0)) 次提交")
+                usageRow("输入 / 输出", fmtM(totals["prompt_tokens"].intOr(0)) + " / " + fmtM(totals["completion_tokens"].intOr(0))
+                    + (totals["in_out_ratio"].double.map { " · 比 \(ratioText($0)):1" } ?? ""))
+                usageRow("缓存命中", pctText(totals["cache_hit_rate"].double))
+                usageRow("金额", "¥" + String(format: "%.4f", totals["cost"].doubleOr(0)) + "（各会话累计值之和）")
+                usageRow("工具调用 / 结果字符", "\(totals["tool_calls"].intOr(0)) 次 · \(fmtM(totals["tool_result_chars"].intOr(0))) 字符")
+                let basis = totals["cost_basis"].text
+                if !basis.isEmpty {
+                    Text(basis).font(.system(size: 10)).foregroundStyle(DS.faint)
+                }
+
+                let tools = usage["top_tools"].array
                 if !tools.isEmpty {
-                    Text("工具 TOP：\(tools)").font(DS.mono(10)).foregroundStyle(DS.dim2)
-                        .lineLimit(2).truncationMode(.tail)
+                    usageSubhead("工具用量 TOP")
+                    ForEach(Array(tools.enumerated()), id: \.offset) { _, x in
+                        usageRow(x["name"].text, "\(x["calls"].intOr(0)) 次")
+                    }
                 }
-                let reads = usage["top_read_files"].array.prefix(4)
-                    .map { "\($0["path"].text) ×\($0["reads"].intOr(0))" }
-                    .joined(separator: " · ")
+                let reads = usage["top_read_files"].array
                 if !reads.isEmpty {
-                    Text("重复读取：\(reads)").font(DS.mono(10)).foregroundStyle(DS.dim2)
-                        .lineLimit(2).truncationMode(.tail)
+                    usageSubhead("重复读取 TOP（读得越多越值得做摘要/台账）")
+                    ForEach(Array(reads.enumerated()), id: \.offset) { _, x in
+                        usageRow(x["path"].text, "\(x["reads"].intOr(0)) 次", truncateMiddle: true)
+                    }
                 }
-                ForEach(Array(usage["sessions"].array.prefix(5).enumerated()), id: \.offset) { _, s in
-                    Text("\(s["id"].text) · 轮 \(s["rounds"].intOr(0))"
-                         + " · ¥\(String(format: "%.4f", s["cost"].doubleOr(0)))")
-                        .font(DS.mono(10)).foregroundStyle(DS.sub)
-                        .lineLimit(1).truncationMode(.tail)
+                let sessions = usage["sessions"].array
+                if !sessions.isEmpty {
+                    usageSubhead("会话明细（按金额降序）")
+                    ForEach(Array(sessions.enumerated()), id: \.offset) { _, s in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text(s["id"].text).font(DS.mono(10, .semibold)).foregroundStyle(DS.sub)
+                                    .lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                Text("¥" + String(format: "%.4f", s["cost"].doubleOr(0)))
+                                    .font(DS.mono(10, .semibold)).foregroundStyle(DS.fg)
+                            }
+                            Text(sessionBits(s)).font(DS.mono(9)).foregroundStyle(DS.faint)
+                                .lineLimit(2).truncationMode(.tail)
+                            if !s["last_active"].text.isEmpty {
+                                Text(s["last_active"].text).font(DS.mono(9)).foregroundStyle(DS.faint)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private func usageRow(_ label: String, _ value: String, truncateMiddle: Bool = false) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label).font(DS.mono(10)).foregroundStyle(DS.dim)
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 8)
+            Text(value).font(DS.mono(10, .semibold)).foregroundStyle(DS.fg)
+                .lineLimit(1).truncationMode(truncateMiddle ? .middle : .tail)
+        }
+    }
+
+    private func usageSubhead(_ text: String) -> some View {
+        Text(text).font(DS.mono(10, .semibold)).foregroundStyle(DS.dim)
+            .padding(.top, 2)
+    }
+
+    private func sessionBits(_ s: J) -> String {
+        var bits = [
+            "\(s["rounds"].intOr(0)) 轮", "\(s["turns"].intOr(0)) 提交",
+            "in " + fmtM(s["prompt_tokens"].intOr(0)), "out " + fmtM(s["completion_tokens"].intOr(0))
+        ]
+        if let hit = s["cache_hit_rate"].double { bits.append("缓存 " + pctText(hit)) }
+        bits.append("\(s["tool_calls"].intOr(0)) 工具")
+        bits.append("\(s["compressions"].intOr(0)) 压缩")
+        if s["subagents"].intOr(0) > 0 { bits.append("\(s["subagents"].intOr(0)) 子代理") }
+        return bits.joined(separator: " · ")
     }
 
     private var autoSection: some View {
@@ -3883,21 +3929,24 @@ struct DiagnosticsPane: View {
         }
     }
 
-    private func fmtTokens(_ n: Int) -> String {
-        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
-        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000) }
-        return "\(n)"
+    /// 与 Web 用量面板同口径：token/字符一律按百万两位小数展示
+    private func fmtM(_ n: Int) -> String {
+        String(format: "%.2fM", Double(n) / 1_000_000)
+    }
+
+    private func pctText(_ hit: Double?) -> String {
+        guard let hit else { return "-" }
+        return String(format: "%.1f%%", hit * 100)
+    }
+
+    private func ratioText(_ v: Double) -> String {
+        String(format: "%g", v)
     }
 
     private func fmtBytes(_ n: Int) -> String {
         if n >= 1_048_576 { return String(format: "%.1f MB", Double(n) / 1_048_576) }
         if n >= 1024 { return String(format: "%.1f KB", Double(n) / 1024) }
         return "\(n) B"
-    }
-
-    private func hitText(_ hit: Double?) -> String {
-        guard let hit, hit > 0 else { return "" }
-        return " · 缓存命中 \(String(format: "%.1f", hit * 100))%"
     }
 }
 
