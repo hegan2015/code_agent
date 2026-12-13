@@ -90,4 +90,29 @@ class ReadFileToolTest {
         assertTrue(full.text.contains("3\tl3"),
                 "上次只读了部分，本次整读必须返回全文而不是未变更标记：" + full.text);
     }
+
+    @Test
+    void budgetTruncatedReadKeepsContinuationHintAndDoesNotClaimFull() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws"));
+        StringBuilder body = new StringBuilder();
+        for (int i = 1; i <= 400; i++) {
+            body.append("line-").append(i).append("-").append("x".repeat(60)).append('\n');
+        }
+        Files.writeString(ws.resolve("big.txt"), body.toString());
+        AgentSession s = new AgentSession("s", ws, "local-stub");
+        ReadFileTool tool = new ReadFileTool();
+        ToolContext c = ctx(s);
+
+        ToolResult first = tool.execute(c, Map.of("path", "big.txt"));
+        assertTrue(first.ok);
+        assertTrue(first.truncated, "超预算必须标截断");
+        assertTrue(first.text.length() <= tool.resultLimit(), "交付不得超过工具上限");
+        assertTrue(first.text.contains("用 offset="), "必须给出续读入口：" + first.text.substring(first.text.length() - 120));
+        assertFalse(first.text.contains("line-400-"), "预算外的行不应出现");
+        assertFalse(s.readState.get("big.txt").full(), "只交付了前半篇不得记 full=true");
+
+        ToolResult second = tool.execute(c, Map.of("path", "big.txt"));
+        assertTrue(second.text.contains("line-1-"),
+                "上次未整篇交付，本次整读必须重发正文而不是回「未变更」：" + second.text.substring(0, Math.min(80, second.text.length())));
+    }
 }

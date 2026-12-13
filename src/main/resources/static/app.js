@@ -3823,7 +3823,12 @@ async function loadUsage() {
   sum.appendChild(row('输入 / 输出', fmtM(t.prompt_tokens) + ' / ' + fmtM(t.completion_tokens)
     + (t.in_out_ratio ? ' · 比 ' + t.in_out_ratio + ':1' : '')));
   sum.appendChild(row('缓存命中', t.cache_hit_rate == null ? '-' : (Number(t.cache_hit_rate) * 100).toFixed(1) + '%'));
-  sum.appendChild(row('金额', '¥' + Number(t.cost || 0).toFixed(4) + '（各会话累计值之和）'));
+  sum.appendChild(row('金额', '¥' + Number(t.cost || 0).toFixed(4) + '（各会话累计值之和'
+    + (t.fx_usd_cny ? '，USD 按 ' + t.fx_usd_cny + ' 折算' : '') + '）'));
+  if (Number(t.cost_unconverted || 0) > 0) {
+    sum.appendChild(row('未折算金额', Number(t.cost_unconverted).toFixed(4)
+      + '（缺分币种明细，未计入上方总额）'));
+  }
   sum.appendChild(row('工具调用 / 结果字符', (t.tool_calls || 0) + ' 次 · '
     + fmtM(t.tool_result_chars) + ' 字符'));
   if (t.cost_basis) sum.appendChild(el('div', 'mon-sub', t.cost_basis));

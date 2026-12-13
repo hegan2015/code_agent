@@ -3749,7 +3749,14 @@ struct DiagnosticsPane: View {
                 usageRow("输入 / 输出", fmtM(totals["prompt_tokens"].intOr(0)) + " / " + fmtM(totals["completion_tokens"].intOr(0))
                     + (totals["in_out_ratio"].double.map { " · 比 \(ratioText($0)):1" } ?? ""))
                 usageRow("缓存命中", pctText(totals["cache_hit_rate"].double))
-                usageRow("金额", "¥" + String(format: "%.4f", totals["cost"].doubleOr(0)) + "（各会话累计值之和）")
+                usageRow("金额", "¥" + String(format: "%.4f", totals["cost"].doubleOr(0))
+                    + "（各会话累计值之和"
+                    + (totals["fx_usd_cny"].double.map { "，USD 按 \(ratioText($0)) 折算" } ?? "")
+                    + "）")
+                if totals["cost_unconverted"].doubleOr(0) > 0 {
+                    usageRow("未折算金额", String(format: "%.4f", totals["cost_unconverted"].doubleOr(0))
+                        + "（缺分币种明细，未计入上方总额）")
+                }
                 usageRow("工具调用 / 结果字符", "\(totals["tool_calls"].intOr(0)) 次 · \(fmtM(totals["tool_result_chars"].intOr(0))) 字符")
                 let basis = totals["cost_basis"].text
                 if !basis.isEmpty {

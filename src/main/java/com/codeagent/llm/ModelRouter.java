@@ -1,7 +1,6 @@
 package com.codeagent.llm;
 
 import com.codeagent.agent.AgentSession;
-import com.codeagent.config.AppProps;
 import com.codeagent.context.CostAccountant;
 import org.springframework.stereotype.Component;
 
@@ -16,7 +15,8 @@ import java.util.Set;
  * 规划/探索、只读定位、修复阶段按能力选（routeStrong/routeReadOnly/routeRepair），
  * 其余按成本选：先用「可用性 + 上下文窗口」筛掉跑不动的候选，再按成本排序
  * （有实测样本用实测，否则用挂牌单价估算）。干活轮与问答一样便宜档起步：
- * 调用失败换下一候选，验收失败下一轮走修复档升级。累计金额过降档线后，能力档也降到最便宜可用。
+ * 调用失败换下一候选，验收失败下一轮走修复档升级。能力档（规划/只读/修复/宽泛编辑）
+ * 不参与金额降档：这些调用的质量决定后续全部动作，降档省的钱不够返工。
  * 只读定位曾走最便宜档，评测显示便宜模型会拿 Bash 代替检索、编造引用，故改回能力优先。
  */
 @Component
@@ -29,15 +29,13 @@ public class ModelRouter {
 
     private final ModelCatalog catalog;
     private final CostAccountant cost;
-    private final AppProps props;
     private final ModelHealth health;
     private final ModelProfile profile;
 
-    public ModelRouter(ModelCatalog catalog, CostAccountant cost, AppProps props,
+    public ModelRouter(ModelCatalog catalog, CostAccountant cost,
                        ModelHealth health, ModelProfile profile) {
         this.catalog = catalog;
         this.cost = cost;
-        this.props = props;
         this.health = health;
         this.profile = profile;
     }
@@ -157,6 +155,11 @@ public class ModelRouter {
         return routeCapability(s, occupancyTokens, excluded, "只读定位", "locate");
     }
 
+    /** 多文件/宽泛编辑能力优先：便宜模型在大范围改动里更容易漏改、改坏调用点，返工成本高于差价。 */
+    public Decision routeEdit(AgentSession s, int occupancyTokens, Set<String> excluded) {
+        return routeCapability(s, occupancyTokens, excluded, "多文件编辑", "edit");
+    }
+
     /** 问答/汇报类纯文本请求：不追求强模型，窗口够用的最便宜候选即可。 */
     public Decision routeLight(AgentSession s, int occupancyTokens, Set<String> excluded) {
         List<Candidate> pool = candidates(s, occupancyTokens, excluded);
@@ -180,20 +183,6 @@ public class ModelRouter {
         if (pool.isEmpty()) {
             return new Decision(null, "无可用候选（缺 Key/单价，或窗口容不下当前占用），沿用默认强模型",
                     List.of());
-        }
-        double line = props.getAutoDowngradeCost();
-        double spent = cost.gateAmount(s);
-        if (line > 0 && spent >= line) {
-            Candidate cheap = pool.get(0);
-            List<String> fallbacks = new ArrayList<>();
-            for (Candidate c : pool) {
-                if (!c.name().equals(cheap.name()) && fallbacks.size() < 3) {
-                    fallbacks.add(c.name());
-                }
-            }
-            return new Decision(cheap.name(), "已花 " + round(spent) + " 达自动降档线 " + line
-                    + " → " + phase + "也取最便宜可用 " + cheap.name() + costBasis(cheap) + windowNote(cheap),
-                    fallbacks);
         }
         String preferred = catalog.strongModel();
         Candidate chosen = null;

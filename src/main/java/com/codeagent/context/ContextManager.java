@@ -52,6 +52,8 @@ public class ContextManager {
 
     static final String ARG_STUB = "[已省略：写入正文不在上下文，需要时 ReadFile 重读]";
     static final String BASH_TRUNC_MARK = "[中间省略 ";
+    /** 送进摘要模型的单条正文上限：摘要要的是决策与路径，不是逐字正文。 */
+    static final int SUMMARY_RENDER_CAP = 500;
 
     /** 证据锚点：压缩前从工具结果提取的 file:line，附内容前缀哈希，压缩后仍随宿主尾消息注入。 */
     static final String ANCHOR_KEY = "evidence_anchors";
@@ -67,6 +69,8 @@ public class ContextManager {
     private final HookBus hooks;
     private final CostAccountant cost;
     private final CompactEventBus bus;
+    /** 摘要压缩改用最便宜的已配模型；单测直接 new 时可为 null，此时沿用会话模型。 */
+    private final com.codeagent.llm.ModelCatalog models;
 
     /** toolSchemas 的全量序列化长度：同一轮预算算 3–4 次，按列表实例缓存。 */
     private record SchemaChars(List<Map<String, Object>> ref, int chars) {
@@ -88,12 +92,39 @@ public class ContextManager {
     }
 
     public ContextManager(AppProps props, SettingsStore settings, HookBus hooks, CostAccountant cost,
-                          CompactEventBus bus) {
+                          CompactEventBus bus, com.codeagent.llm.ModelCatalog models) {
         this.props = props;
         this.settings = settings;
         this.hooks = hooks;
         this.cost = cost;
         this.bus = bus;
+        this.models = models;
+    }
+
+    /** 摘要是机械归纳，不需要会话主力模型：有更便宜且窗口装得下的已配模型就换它，记账仍按实际模型。 */
+    private ChatModel summarizer(ChatModel session, int renderChars) {
+        if (models == null || session == null) {
+            return session;
+        }
+        String cheap = models.cheapModel();
+        if (cheap == null || cheap.equals(session.name()) || "local-stub".equals(cheap)) {
+            return session;
+        }
+        try {
+            ChatModel m = models.get(cheap);
+            if (m == null) {
+                return session;
+            }
+            int window = m.contextWindow() > 0 ? m.contextWindow() : props.getContextWindow();
+            // 粗估 2 字符/token，再留输出与提示余量：装不下就沿用会话模型，别让压缩整段失败
+            if (window < renderChars / 2 + 4000) {
+                return session;
+            }
+            return m;
+        } catch (RuntimeException e) {
+            log.debug("compact model fallback session={} cheap={} msg={}", session.name(), cheap, e.getMessage());
+            return session;
+        }
     }
 
     public BudgetBreakdown budget(AgentSession s, String systemPrompt, List<Map<String, Object>> toolSchemas,
@@ -251,8 +282,8 @@ public class ContextManager {
         for (int i = renderFrom; i < old.size(); i++) {
             ChatMessage m = old.get(i);
             String text = m.content == null ? "" : m.content;
-            if (text.length() > 1500) {
-                text = text.substring(0, 1500) + "…";
+            if (text.length() > SUMMARY_RENDER_CAP) {
+                text = text.substring(0, SUMMARY_RENDER_CAP) + "…";
             }
             render.append('[').append(m.role).append("] ").append(text).append('\n');
         }
@@ -271,11 +302,12 @@ public class ContextManager {
             }
         }
         String summary;
+        ChatModel summarizer = summarizer(model, render.length());
         try {
-            ChatResponse resp = model.complete(prompt, render.toString(), 800);
+            ChatResponse resp = summarizer.complete(prompt, render.toString(), 800);
             summary = resp.text;
             s.compactionCalls++;
-            cost.record(s, model.name(), resp.usage, "compaction");
+            cost.record(s, summarizer.name(), resp.usage, "compaction");
         } catch (Exception e) {
             log.warn("compact summary fail session={} before={} after_evict={} msg={}",
                     s.id, before, afterEvict.total(), e.getMessage());
@@ -288,6 +320,7 @@ public class ContextManager {
         }
         // 摘要后旧正文全部不在历史里：读状态随之失效，后续重读必须返回全文
         s.readState.clear();
+        s.downgradeReadLedger(null);
         BudgetBreakdown after = budget(s, systemPrompt, toolSchemas, skillMeta, memory, window);
         bus.markMerged(s.id, mergedPrevious);
         return new CompressResult(after.ratio() >= props.getCompactRejectRatio(), true, "summary",
@@ -310,11 +343,15 @@ public class ContextManager {
         String assumptions = com.codeagent.tool.builtin.Assumptions.render(s.workspace, s.id);
         List<String> anchorList = anchors(s);
         String readLedger = readLedgerBlock(s);
+        String focus = focusBlock(s);
         if (tasks.isBlank() && steps.isBlank() && requirements.isBlank() && assumptions.isBlank()
-                && anchorList.isEmpty() && readLedger.isBlank()) {
+                && anchorList.isEmpty() && readLedger.isBlank() && focus.isBlank()) {
             return "";
         }
         StringBuilder sb = new StringBuilder("[宿主注入] 以下内容由宿主回填，不受上下文压缩影响。\n");
+        if (!focus.isBlank()) {
+            sb.append(focus);
+        }
         if (!requirements.isBlank()) {
             sb.append("[用户原始需求逐字存档] 以下是用户本人的原话，仍然有效；以它为准，不得摘要或缩减：\n")
                     .append(requirements).append('\n');
@@ -351,6 +388,21 @@ public class ContextManager {
     private static final int READ_LEDGER_INJECT_CAP = 15;
 
     /**
+     * 会话焦点文件放尾注入而不是系统提示：焦点每次读写都在变，
+     * 放进系统提示等于每轮改写前缀，服务端前缀缓存整段失效、按未命中重计费。
+     */
+    private static String focusBlock(AgentSession s) {
+        if (s.focusFiles.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("[会话焦点文件] 用户说「它/这个文件」时优先指这些，最近的在最后：\n");
+        for (String f : s.focusFiles) {
+            sb.append("- ").append(f).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /**
      * 已读文件台账：只提示「读过哪些文件、当时哈希与行数」，不重发正文。
      * 模型据此判断是否需要重读；压缩丢弃正文后仍知道文件现状是否可信。
      */
@@ -368,8 +420,9 @@ public class ContextManager {
                 break;
             }
             AgentSession.ReadLedger r = e.getValue();
+            // 不渲染读取轮次：轮号每轮都变会让尾注入哈希永远「有变化」，去抖形同虚设
             sb.append("- ").append(e.getKey()).append("（").append(r.lines()).append(" 行，#")
-                    .append(r.hash8()).append("，第 ").append(r.round()).append(" 轮")
+                    .append(r.hash8())
                     .append(r.full() ? "" : "，部分").append("）\n");
         }
         return sb.toString();
@@ -516,10 +569,19 @@ public class ContextManager {
                             && tc.arguments.get("path") instanceof String p) {
                         // 正文已被摘要替代，读状态同步失效，否则重读会被误判为「未变更」
                         s.readState.remove(p);
+                        s.downgradeReadLedger(p);
                     }
                 } else if ("Bash".equals(toolName)) {
                     boolean failed = text.contains("exit_code=") && !text.contains("exit_code=0");
-                    if (!failed && text.length() > 1200 && !text.contains(BASH_TRUNC_MARK)) {
+                    if (failed && i < keepWindow && !text.contains("[输出摘要：")) {
+                        /* 保留窗口外的失败输出：错误行仍要留，但整段 stdout 不必每轮重发。
+                           ResultDigest 保首尾与关键错误行，比字符级截断更不容易丢根因。 */
+                        String digested = com.codeagent.tool.ResultDigest.bash(text);
+                        if (!digested.equals(m.content)) {
+                            m.content = digested;
+                            changed = true;
+                        }
+                    } else if (!failed && text.length() > 1200 && !text.contains(BASH_TRUNC_MARK)) {
                         String truncated = truncateBashOutput(text);
                         if (!truncated.equals(m.content)) {
                             m.content = truncated;

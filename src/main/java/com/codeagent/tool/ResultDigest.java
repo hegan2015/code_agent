@@ -75,4 +75,39 @@ public final class ResultDigest {
                 .append(" 行与关键错误行；完整输出请重跑并重定向到文件后分段读取]");
         return sb.toString();
     }
+
+    /** 检索类输出摘要阈值：命中行自带 file:line，留首尾即可继续定位。 */
+    static final int SEARCH_THRESHOLD = 8000;
+    static final int SEARCH_HEAD_LINES = 60;
+    static final int SEARCH_TAIL_LINES = 20;
+
+    /**
+     * 检索输出摘要：保留首尾命中行（每行自带 file:line，摘要后仍可直接引用），
+     * 中段只报省略数量。相比执行侧的字符级截断，尾部命中与收窄提示不会被切掉。
+     */
+    public static String search(String text) {
+        if (text == null || text.length() <= SEARCH_THRESHOLD) {
+            return text;
+        }
+        String[] raw = text.split("\n", -1);
+        int n = raw.length;
+        if (n > 0 && raw[n - 1].isEmpty()) {
+            n--;
+        }
+        if (n <= SEARCH_HEAD_LINES + SEARCH_TAIL_LINES) {
+            return text;
+        }
+        StringBuilder sb = new StringBuilder(text.length() / 2);
+        for (int i = 0; i < SEARCH_HEAD_LINES; i++) {
+            sb.append(raw[i]).append('\n');
+        }
+        sb.append("[… 省略 ").append(n - SEARCH_HEAD_LINES - SEARCH_TAIL_LINES).append(" 行命中 …]\n");
+        for (int i = n - SEARCH_TAIL_LINES; i < n; i++) {
+            sb.append(raw[i]).append('\n');
+        }
+        sb.append("[检索摘要：原 ").append(n).append(" 行 / ").append(text.length())
+                .append(" 字符，保留首 ").append(SEARCH_HEAD_LINES).append(" 行与尾 ").append(SEARCH_TAIL_LINES)
+                .append(" 行；命中过多请收窄 pattern/glob 或调低 head_limit]");
+        return sb.toString();
+    }
 }

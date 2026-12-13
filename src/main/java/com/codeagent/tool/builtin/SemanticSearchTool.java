@@ -35,6 +35,8 @@ public class SemanticSearchTool implements Tool {
     private static final int SNIPPET_CAP = 320;
     /** 字面召回每文件最多保留的行数：同文件多命中点各自成条，但不让单文件刷屏。 */
     private static final int LEXICAL_LINES_PER_FILE = 3;
+    /** 最终展示每文件上限：向量/字面/符号多路叠加后仍不让单文件垄断结果。 */
+    private static final int FILE_RESULT_CAP = 3;
 
     private final VectorIndex index;
     private final SymbolIndex symbols;
@@ -153,11 +155,12 @@ public class SemanticSearchTool implements Tool {
         for (VectorIndex.Hit h : vectorHits) {
             double v = Math.max(0, Math.min(1, h.score()));
             String key = Merged.key(h.path(), h.line());
-            int endLine = h.line() + Math.max(1, h.snippet().split("\n", -1).length) - 1;
+            // 行区间直接取 chunk 元数据（字符预算切块后与嵌入覆盖一致），不再靠 snippet 行数估算
+            int endLine = Math.max(h.line(), h.endLine());
             Merged prev = merged.get(key);
             if (prev == null) {
                 merged.put(key, new Merged(key, h.path(), h.line(), endLine,
-                        firstLine(h.snippet()), v, 0, 0));
+                        snippetOf(h.snippet()), v, 0, 0));
             } else if (v > prev.vector()) {
                 merged.put(key, new Merged(key, prev.path(), prev.line(), prev.endLine(),
                         prev.snippet(), v, prev.lexical(), prev.symbol()));
@@ -190,16 +193,27 @@ public class SemanticSearchTool implements Tool {
         if (ranked.isEmpty()) {
             return ToolResult.ok(head + "\n[无结果] query=" + query + "。可换关键词、放宽措辞，或用 Grep 做精确正则检索。");
         }
+        // 文件级多样性：多路召回叠加后每文件仍限 FILE_RESULT_CAP 条，单文件垄断时让位给其他文件
+        List<Merged> diverse = new ArrayList<>();
+        Map<String, Integer> perFile = new LinkedHashMap<>();
+        for (Merged m : ranked) {
+            int c = perFile.getOrDefault(m.path(), 0);
+            if (c >= FILE_RESULT_CAP) {
+                continue;
+            }
+            perFile.put(m.path(), c + 1);
+            diverse.add(m);
+        }
         StringBuilder body = new StringBuilder(head.toString());
-        int shown = Math.min(k, ranked.size());
+        int shown = Math.min(k, diverse.size());
         for (int i = 0; i < shown; i++) {
-            Merged m = ranked.get(i);
+            Merged m = diverse.get(i);
             body.append('\n').append(i + 1).append(". ").append(m.location())
                     .append(" [").append(m.source()).append("] score=")
                     .append(String.format(Locale.ROOT, "%.2f", fusedScore(m, fused)))
                     .append(" | ").append(m.snippet());
         }
-        if (ranked.size() > shown) {
+        if (diverse.size() > shown) {
             body.append("\n[合并 ").append(ranked.size()).append(" 条，已显示 ").append(shown)
                     .append(" 条（max_results=").append(k).append("），可调高 max_results（≤20）或收窄 query]");
             return new ToolResult(true, body.toString()).truncated();
@@ -297,9 +311,16 @@ public class SemanticSearchTool implements Tool {
         return new ArrayList<>(out.values());
     }
 
+    private record Raw(String path, int line, String snippet, double raw) {
+    }
+
+    private record LineHit(int line, int hits, String text) {
+    }
+
     /**
      * 轻量字面召回：query 分词后做文件名/内容包含匹配，raw 分归一到 [0,1]。
-     * 每文件保留命中关键词最多的前几行（各自成条），不再只留全文件最高分一行。
+     * 优先用索引内 chunk 文本做内存匹配（避免每次检索全量重读数千文件），打分口径与文件扫描版一致；
+     * 索引未就绪/被禁用时回退全量扫描，保证降级路径仍有字面召回。
      */
     private List<Merged> lexicalRecall(Path ws, String query) {
         LinkedHashSet<String> kwSet = new LinkedHashSet<>();
@@ -312,10 +333,89 @@ public class SemanticSearchTool implements Tool {
             }
         }
         List<String> kws = kwSet.isEmpty() ? List.of(query.trim().toLowerCase(Locale.ROOT)) : new ArrayList<>(kwSet);
-        record Raw(String path, int line, String snippet, double raw) {
+        List<VectorIndex.Chunk> chunks = index.chunks(ws);
+        List<Raw> raws = chunks.isEmpty() ? scanRaws(ws, kws) : chunkRaws(chunks, kws);
+        double max = 0;
+        for (Raw r : raws) {
+            max = Math.max(max, r.raw());
+        }
+        List<Merged> out = new ArrayList<>();
+        if (max <= 0) {
+            return out;
+        }
+        for (Raw r : raws) {
+            String key = Merged.key(r.path(), r.line());
+            out.add(new Merged(key, r.path(), r.line(), r.line(), r.snippet(), 0, r.raw() / max, 0));
+        }
+        return out;
+    }
+
+    /** 内存版：按文件聚合索引 chunk 文本做关键词匹配，行号 = chunk 起始行 + 块内偏移（跳过 [sym] 头）。 */
+    private static List<Raw> chunkRaws(List<VectorIndex.Chunk> chunks, List<String> kws) {
+        Map<String, List<VectorIndex.Chunk>> byFile = new LinkedHashMap<>();
+        for (VectorIndex.Chunk c : chunks) {
+            byFile.computeIfAbsent(c.path(), k -> new ArrayList<>()).add(c);
         }
         List<Raw> raws = new ArrayList<>();
-        double max = 0;
+        for (Map.Entry<String, List<VectorIndex.Chunk>> e : byFile.entrySet()) {
+            String rel = e.getKey();
+            String name = rel.replace('\\', '/');
+            name = name.substring(name.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+            int nameHits = 0;
+            for (String kw : kws) {
+                if (name.contains(kw)) {
+                    nameHits++;
+                }
+            }
+            // 文件级关键词集合 = 各 chunk 命中的并集，与文件扫描版 lower.contains 口径一致
+            LinkedHashSet<String> contentKws = new LinkedHashSet<>();
+            for (VectorIndex.Chunk c : e.getValue()) {
+                String lower = c.text().toLowerCase(Locale.ROOT);
+                for (String kw : kws) {
+                    if (lower.contains(kw)) {
+                        contentKws.add(kw);
+                    }
+                }
+            }
+            if (nameHits == 0 && contentKws.isEmpty()) {
+                continue;
+            }
+            double raw = 0.5 * nameHits / kws.size() + 0.5 * contentKws.size() / kws.size();
+            List<LineHit> hits = new ArrayList<>();
+            for (VectorIndex.Chunk c : e.getValue()) {
+                String[] lines = c.text().split("\n", -1);
+                int skip = lines.length > 0 && lines[0].startsWith("[sym] ") ? 1 : 0;
+                for (int i = skip; i < lines.length; i++) {
+                    String ll = lines[i].toLowerCase(Locale.ROOT);
+                    int n = 0;
+                    for (String kw : contentKws) {
+                        if (ll.contains(kw)) {
+                            n++;
+                        }
+                    }
+                    if (n > 0) {
+                        // chunk 文本经 strip，起始空行被裁掉时行号为近似值（与旧版滑窗同口径）
+                        hits.add(new LineHit(c.line() + i - skip, n, lines[i].strip()));
+                    }
+                }
+            }
+            hits.sort((a, b) -> Integer.compare(b.hits(), a.hits()));
+            if (hits.isEmpty()) {
+                VectorIndex.Chunk first = e.getValue().get(0);
+                raws.add(new Raw(rel, first.line(), cap(snippetOf(first.text())), raw));
+                continue;
+            }
+            for (int i = 0; i < Math.min(LEXICAL_LINES_PER_FILE, hits.size()); i++) {
+                LineHit h = hits.get(i);
+                raws.add(new Raw(rel, h.line(), cap(h.text()), raw));
+            }
+        }
+        return raws;
+    }
+
+    /** 回退版（索引未就绪/禁用）：全量扫描文件做字面匹配，保持旧行为。 */
+    private static List<Raw> scanRaws(Path ws, List<String> kws) {
+        List<Raw> raws = new ArrayList<>();
         for (Path f : IndexFiles.collect(ws)) {
             String name = f.getFileName().toString().toLowerCase(Locale.ROOT);
             int nameHits = 0;
@@ -339,11 +439,8 @@ public class SemanticSearchTool implements Tool {
                 continue;
             }
             double raw = 0.5 * nameHits / kws.size() + 0.5 * contentKws.size() / kws.size();
-            max = Math.max(max, raw);
             String rel = ws.relativize(f).toString();
             String[] lines = text.split("\n", -1);
-            record LineHit(int line, int hits, String text) {
-            }
             List<LineHit> hits = new ArrayList<>();
             for (int i = 0; i < lines.length; i++) {
                 String ll = lines[i].toLowerCase(Locale.ROOT);
@@ -367,27 +464,33 @@ public class SemanticSearchTool implements Tool {
                 raws.add(new Raw(rel, h.line(), cap(h.text()), raw));
             }
         }
-        List<Merged> out = new ArrayList<>();
-        if (max <= 0) {
-            return out;
-        }
-        for (Raw r : raws) {
-            String key = Merged.key(r.path(), r.line());
-            out.add(new Merged(key, r.path(), r.line(), r.line(), r.snippet(), 0, r.raw() / max, 0));
-        }
-        return out;
+        return raws;
     }
 
-    private static String firstLine(String snippet) {
-        if (snippet == null || snippet.isBlank()) {
+    /** 保留符号头 + 首行代码：输出携带 Owner.method 上下文与行区间，模型不必整文件重读。 */
+    private static String snippetOf(String chunkText) {
+        if (chunkText == null || chunkText.isBlank()) {
             return "";
         }
-        for (String line : snippet.split("\n", -1)) {
-            if (!line.isBlank() && !line.startsWith("[sym] ")) {
-                return cap(line.strip());
+        String sym = "";
+        String code = "";
+        for (String line : chunkText.split("\n", -1)) {
+            if (line.isBlank()) {
+                continue;
             }
+            if (line.startsWith("[sym] ")) {
+                if (sym.isEmpty()) {
+                    sym = line.strip();
+                }
+                continue;
+            }
+            code = line.strip();
+            break;
         }
-        return "";
+        if (sym.isEmpty()) {
+            return cap(code);
+        }
+        return cap(code.isEmpty() ? sym : sym + " | " + code);
     }
 
     private static String cap(String s) {

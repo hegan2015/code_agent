@@ -43,6 +43,8 @@ public class ToolExecutor {
 
     /** 只有内容型写工具做写前快照；Bash 等副作用路径不在回退范围内。 */
     private static final Set<String> SNAPSHOT_TOOLS = Set.of("WriteFile", "EditFile");
+    /** 检索类输出走首尾摘要：命中行自带 file:line，摘要后仍可引用，尾部提示不被截掉。 */
+    private static final Set<String> DIGEST_SEARCH_TOOLS = Set.of("Grep", "Glob", "SymbolSearch", "SemanticSearch");
 
     public ToolExecutor(ToolRegistry registry, PermissionChain chain, ApprovalHost approvalHost, HookBus hooks,
                         CheckpointService checkpoints) {
@@ -132,6 +134,9 @@ public class ToolExecutor {
             if (!failed) {
                 result.text = ResultDigest.bash(result.text);
             }
+        }
+        if (DIGEST_SEARCH_TOOLS.contains(tool.name()) && result.ok && result.text != null) {
+            result.text = ResultDigest.search(result.text);
         }
         Integer seen = session.signatureCounts.merge(call.signature(), 1, Integer::sum);
         if (seen != null && seen > 1) {

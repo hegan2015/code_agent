@@ -72,16 +72,15 @@ public final class Evidence {
         }
     }
 
-    /** 该项最近一次验收是否通过，且验收命令与当前 acceptance 完全一致（改过验收命令即失效）。 */
+    /**
+     * 该项最近一次验收是否通过：验收命令与当前 acceptance 完全一致（改过验收命令即失效），
+     * 且工作区指纹与验收时一致——验收后改过代码，旧证据不再保证当前正确性，与 reusable 同一判定口径。
+     */
     public static boolean passed(Path workspace, String sessionId, String itemId, String command) {
         if (command == null || command.isBlank()) {
             return true;
         }
-        Map<String, Object> last = lastFor(workspace, sessionId, itemId);
-        if (last == null) {
-            return false;
-        }
-        return Boolean.TRUE.equals(last.get("ok")) && command.trim().equals(String.valueOf(last.get("command")).trim());
+        return reusable(workspace, sessionId, itemId, command) != null;
     }
 
     /** 证据复用：同一验收命令上次已跑通、且工作区内容此后未变更 → 返回该条证据；否则 null（须重跑）。 */

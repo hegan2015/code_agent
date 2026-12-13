@@ -240,9 +240,8 @@ public class BuiltinCommands {
             String auto = "\nauto 路由：候选先过「已配 Key + 有单价 + 窗口 ≥ 当前占用×1.2」，再按成本排序"
                     + "（该模型本会话有 ≥3 次实测样本时用实测均次成本，否则用挂牌单价估算）；"
                     + "干活与问答便宜档起步（调用失败换下一候选，验收失败下轮走修复档升 " + models.strongDefault()
-                    + "），规划/探索与只读定位取能力档（实测画像更优者优先，无样本时用 " + models.strongModel()
-                    + "），子代理跟随父层本轮实际模型，压缩摘要取最便宜可用；累计金额达 "
-                    + props.getAutoDowngradeCost() + " 后能力档也降到最便宜可用（0=不降档）；"
+                    + "），规划/探索、只读定位、修复与多文件编辑取能力档（实测画像更优者优先，无样本时用 "
+                    + models.strongModel() + "，不因累计金额降档），子代理跟随父层本轮实际模型，压缩摘要取最便宜可用；"
                     + "模型调用失败一次即剔出本轮候选换下一个。";
             Object reasonRaw = s.extra.get("auto_reason");
             String reason = reasonRaw == null ? null : String.valueOf(reasonRaw);
@@ -257,9 +256,8 @@ public class BuiltinCommands {
             s.lastModelUsed = null;
             s.extra.remove("auto_excluded");
             return Command.Result.ok("已切换为 auto 路由：干活与问答便宜档起步，验收失败下轮升修复档；"
-                    + "规划/探索与只读定位按能力档，子代理跟随本轮实际模型，压缩摘要用最便宜可用；累计金额达 "
-                    + props.getAutoDowngradeCost()
-                    + " 后能力档也降档。下一轮生效，当前轮流式不中断。",
+                    + "规划/探索、只读定位、修复与多文件编辑按能力档（不因累计金额降档），"
+                    + "子代理跟随本轮实际模型，压缩摘要用最便宜可用。下一轮生效，当前轮流式不中断。",
                     Map.of("model", name));
         }
         ChatModel target = models.get(name);
@@ -497,8 +495,15 @@ public class BuiltinCommands {
         if (!List.of("auto", "off", "low", "medium", "high").contains(want)) {
             return Command.Result.fail("档位只能是 auto / off / low / medium / high，收到 " + want);
         }
+        if ("auto".equals(want)) {
+            // auto=跟随模型/全局默认档：撤掉覆盖而不是把 "auto" 当显式值写入，否则会压掉模型配置好的默认档
+            s.extra.remove("reasoning_effort");
+            return Command.Result.ok("已把思考强度恢复为 auto＝跟随模型/全局默认档（不发送覆盖参数，下一轮生效）。",
+                    Map.of("effort", "auto"));
+        }
         s.extra.put("reasoning_effort", want);
-        return Command.Result.ok("已把思考强度设为 " + want + "（下一轮生效；仅对支持 reasoning_effort 的服务端有效）。",
+        return Command.Result.ok("已把思考强度设为 " + want + "（下一轮生效；仅对支持 reasoning_effort 的服务端有效"
+                        + ("off".equals(want) ? "；off=不发送该参数" : "") + "）。",
                 Map.of("effort", want));
     }
 

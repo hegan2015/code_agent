@@ -88,7 +88,7 @@ class ContextTokenSavingTest {
         s.history.add(call);
         s.history.add(ChatMessage.tool("tu_9", out.toString()));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
         java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
         ev.setAccessible(true);
         assertEquals(Boolean.TRUE, ev.invoke(cm, s), "首次淘汰应截断长 Bash 输出");
@@ -128,7 +128,7 @@ class ContextTokenSavingTest {
             s.history.add(ChatMessage.user("filler " + i));
         }
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
         java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
         ev.setAccessible(true);
         assertEquals(Boolean.TRUE, ev.invoke(cm, s));
@@ -147,7 +147,7 @@ class ContextTokenSavingTest {
         s.history.add(call);
         s.history.add(ChatMessage.tool("tu_a", "1\tclass A {}\n"));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
         java.lang.reflect.Method cap = ContextManager.class.getDeclaredMethod(
                 "captureAnchors", AgentSession.class, ToolContext.class);
         cap.setAccessible(true);
@@ -202,7 +202,7 @@ class ContextTokenSavingTest {
         AgentSession s = new AgentSession("s_img", ws, "local-stub");
         s.history.add(ChatMessage.user("看看这张图", List.of("data:image/png;base64," + "A".repeat(875_000))));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
         BudgetBreakdown b = cm.budget(s, "", java.util.List.of(), "", "");
 
         assertTrue(b.messages() >= ContextManager.IMAGE_TOKEN_ESTIMATE
@@ -219,7 +219,7 @@ class ContextTokenSavingTest {
         s.charToTokenRatio = 1.0;
         s.history.add(ChatMessage.user("x".repeat(60_000)));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
         BudgetBreakdown small = cm.budget(s, "", java.util.List.of(), "", "", 128_000);
         BudgetBreakdown large = cm.budget(s, "", java.util.List.of(), "", "", 1_000_000);
 
@@ -236,7 +236,7 @@ class ContextTokenSavingTest {
         s.history.add(ChatMessage.user("图二", java.util.List.of("data:image/png;base64,BBB")));
         s.history.add(ChatMessage.user("图三（最新）", java.util.List.of("data:image/png;base64,CCC")));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
         java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
         ev.setAccessible(true);
 
@@ -257,7 +257,7 @@ class ContextTokenSavingTest {
         s.history.add(ChatMessage.user("x".repeat(1_000),
                 java.util.List.of("data:image/png;base64," + "A".repeat(400_000))));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null);
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
         cm.budget(s, "", java.util.List.of(), "", "");
         assertEquals(1_000 + ContextManager.hostTail(s).length(), s.lastTotalChars,
                 "校准分母只统计文本字符，不把 base64 算进去");
@@ -280,5 +280,81 @@ class ContextTokenSavingTest {
         assertTrue(tail.contains("#abcdef12"), "只展示 8 位哈希前缀");
         assertTrue(tail.contains("部分"), "分段读必须标注部分");
         assertFalse(tail.contains("body"), "台账不得携带文件正文");
+    }
+
+    @Test
+    void focusFilesGoToHostTailNotSystemPrompt() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws-focus"));
+        AgentSession s = new AgentSession("s_focus", ws, "local-stub");
+        s.touchFocus("src/A.java");
+        ToolContext ctx = new ToolContext(s, ws, s.additionalDirectories);
+
+        String tail = ContextManager.hostTail(s);
+        assertTrue(tail.contains("[会话焦点文件]"), tail);
+        assertTrue(tail.contains("src/A.java"));
+        assertFalse(SystemPrompts.main(s, ctx, "", "").contains("src/A.java"),
+                "焦点每轮都在变，放系统提示等于每轮改写前缀、打断服务端缓存");
+    }
+
+    @Test
+    void readLedgerRenderingIsStableAcrossRounds() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws-ledger"));
+        AgentSession s = new AgentSession("s_ledger", ws, "local-stub");
+        s.recordReadLedger("src/A.java", "abcdef1234567890", 120, true);
+        String before = ContextManager.hostTail(s);
+        assertFalse(before.contains("轮"), "台账渲染不得带轮号，否则尾注入哈希每轮都变、去抖失效");
+        s.rounds.incrementAndGet();
+        s.rounds.incrementAndGet();
+        assertEquals(before, ContextManager.hostTail(s), "只推进轮次不应改变尾注入内容");
+    }
+
+    @Test
+    void evictDowngradesReadLedgerToPartial() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws-downgrade"));
+        Files.writeString(ws.resolve("a.txt"), "l1\nl2\n");
+        AgentSession s = new AgentSession("s_dg", ws, "local-stub");
+        s.recordReadLedger("a.txt", "abcdef1234567890", 2, true);
+        ChatMessage call = ChatMessage.assistant("");
+        call.toolCalls.add(new ToolCall("tu_dg", "ReadFile", new LinkedHashMap<>(Map.of("path", "a.txt"))));
+        s.history.add(call);
+        s.history.add(ChatMessage.tool("tu_dg", "1\tl1\n2\tl2\n"));
+        for (int i = 0; i < 8; i++) {
+            s.history.add(ChatMessage.user("filler " + i));
+        }
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
+        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ev.setAccessible(true);
+        assertEquals(Boolean.TRUE, ev.invoke(cm, s));
+        assertFalse(s.readLedger.get("a.txt").full(),
+                "正文被淘汰后台账不能再声称整篇读过，否则模型凭记忆复述");
+        assertTrue(ContextManager.hostTail(s).contains("部分"));
+    }
+
+    @Test
+    void oldFailedBashOutputIsDigestedAndIdempotent() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws-failbash"));
+        AgentSession s = new AgentSession("s_fb", ws, "local-stub");
+        ChatMessage call = ChatMessage.assistant("");
+        call.toolCalls.add(new ToolCall("tu_fb", "Bash", new LinkedHashMap<>(Map.of("command", "make"))));
+        StringBuilder out = new StringBuilder("exit_code=1\n");
+        for (int i = 0; i < 200; i++) {
+            out.append("step ").append(i).append(' ').append("x".repeat(80)).append('\n');
+        }
+        out.append("error: undefined reference to foo\n");
+        s.history.add(call);
+        s.history.add(ChatMessage.tool("tu_fb", out.toString()));
+        for (int i = 0; i < 8; i++) {
+            s.history.add(ChatMessage.user("filler " + i));
+        }
+
+        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
+        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ev.setAccessible(true);
+        assertEquals(Boolean.TRUE, ev.invoke(cm, s), "保留窗口外的失败输出也该摘要，不能每轮重发");
+        String kept = s.history.get(1).content;
+        assertTrue(kept.contains("error: undefined reference to foo"), "关键错误行必须保留");
+        assertTrue(kept.length() < out.length() / 2);
+        assertEquals(Boolean.FALSE, ev.invoke(cm, s), "摘要必须幂等");
     }
 }

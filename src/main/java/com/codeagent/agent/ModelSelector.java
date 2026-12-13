@@ -4,19 +4,29 @@ import com.codeagent.llm.ChatModel;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.llm.ModelRouter;
 import com.codeagent.permission.PermissionMode;
+import com.codeagent.tool.builtin.Requirements;
 
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * auto 路由的会话内决策：选模、压缩辅助模型、失败剔除。
  * 抽出来是为了让 AgentLoop 的轮次编排不必和成本/窗口排序细节缠在一起。
  */
 final class ModelSelector {
+
+    /** 宽泛改动措辞：与 AgentLoop 的 BROAD_CHANGE 同口径，但独立自带一份，避免反向依赖编排层。 */
+    private static final Pattern BROAD_CHANGE = Pattern.compile(
+            "所有|全部|统一|批量|全仓|整个项目|各处|各调用点");
+    private static final Pattern FILE_PATH = Pattern.compile(
+            "[\\w./-]+\\.[A-Za-z0-9]{1,8}\\b");
 
     private final ModelCatalog models;
     private final ModelRouter router;
@@ -28,8 +38,8 @@ final class ModelSelector {
 
     /**
      * auto 路由：先用窗口/Key/单价过滤候选，再按成本排序（有实测样本用实测均次）。
-     * 规划/探索、只读定位、修复阶段走能力档；问答/汇报与干活轮便宜档起步，
-     * 调用失败换下一候选，验收失败下一轮走修复档升级；累计金额过降档线后能力档也降档。
+     * 规划/探索、只读定位、修复与宽泛编辑走能力档（不参与金额降档）；问答/汇报与
+     * 单文件干活轮便宜档起步，调用失败换下一候选，验收失败下一轮走修复档升级。
      */
     String resolveModel(AgentSession s, AgentEventListener out, int occupancy) {
         if (!ModelCatalog.AUTO.equals(s.modelName)) {
@@ -81,6 +91,8 @@ final class ModelSelector {
     /**
      * 本轮选模的单一决策点。问答默认成本优先（便宜模型 + 宿主证据包足以作答），
      * 只有宿主判定证据不足（escalate_turn）才升到能力档；定位/验证/规划仍能力优先。
+     * 多文件/宽泛编辑也走能力优先：便宜模型在大范围改动里漏改、改坏调用点的返工成本高于差价；
+     * 单文件小改仍成本优先。
      */
     private ModelRouter.Decision decide(AgentSession s, int occupancy, Set<String> excluded) {
         String intentName = String.valueOf(s.extra.getOrDefault("turn_intent", ""));
@@ -93,7 +105,29 @@ final class ModelSelector {
                 : (locate || (question && escalated(s)))
                 ? router.routeReadOnly(s, occupancy, excluded)
                 : (question || light) ? router.routeLight(s, occupancy, excluded)
+                : broadEdit(s) ? router.routeEdit(s, occupancy, excluded)
                 : router.route(s, occupancy, excluded);
+    }
+
+    /**
+     * 多文件/宽泛改动判定：只用会话内拿得到的信号——改动文件快照、需求原文档案
+     * （压缩删历史后仍在）与模型自述目标。措辞命中或多个文件路径即视为宽泛改动。
+     */
+    private static boolean broadEdit(AgentSession s) {
+        if (s.turnFiles != null && s.turnFiles.size() >= 2) {
+            return true;
+        }
+        String text = Requirements.since(s.workspace, s.id, s.turnStartRound)
+                + "\n" + s.extra.getOrDefault(TurnPlan.GOAL, "");
+        if (BROAD_CHANGE.matcher(text).find()) {
+            return true;
+        }
+        Matcher m = FILE_PATH.matcher(text);
+        Set<String> paths = new HashSet<>();
+        while (m.find()) {
+            paths.add(m.group());
+        }
+        return paths.size() >= 2;
     }
 
     /** 宿主在本轮内判定证据不足/回答含糊时的升级标记：只影响本轮剩余选模。 */

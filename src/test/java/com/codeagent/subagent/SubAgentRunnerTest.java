@@ -78,11 +78,15 @@ class SubAgentRunnerTest {
     @Test
     void childProgressIsVisibleOnParentWithToolAndRoundDetails() {
         Fixture f = new Fixture();
+        // explore 回执核对不过会重试一次：只在首次运行发进度，断言才只针对「进度转发」本身
+        java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
         when(f.loop.run(any(), anyString())).thenAnswer(call -> {
             AgentSession child = call.getArgument(0);
-            f.bus.emit(child.id, "budget", Map.of("turn_rounds", 2, "max_rounds", 30));
-            f.bus.emit(child.id, "tool_call", Map.of("round", 2, "name", "ReadFile", "args", Map.of()));
-            f.bus.emit(child.id, "tool_result", Map.of("tool_use_id", "t1", "ok", true));
+            if (runs.getAndIncrement() == 0) {
+                f.bus.emit(child.id, "budget", Map.of("turn_rounds", 2, "max_rounds", 30));
+                f.bus.emit(child.id, "tool_call", Map.of("round", 2, "name", "ReadFile", "args", Map.of()));
+                f.bus.emit(child.id, "tool_result", Map.of("tool_use_id", "t1", "ok", true));
+            }
             return new AgentLoop.Turn(StopReason.completed, "done", 2);
         });
 
@@ -144,12 +148,14 @@ class SubAgentRunnerTest {
     }
 
     @Test
-    void receiptRetryOnlyForWritableTypeWithIssues() {
+    void receiptRetryCoversWritableAndReadOnlyTypesWithIssues() {
         Map<String, Object> failed = new LinkedHashMap<>();
         failed.put("receipt_check", Map.of("ok", false,
                 "issues", List.of("声明改动但文件不存在：A.java")));
         assertTrue(SubAgentRunner.shouldRetryReceipt("general-purpose", failed));
-        assertFalse(SubAgentRunner.shouldRetryReceipt("explore", failed));
+        assertTrue(SubAgentRunner.shouldRetryReceipt("explore", failed), "只读探索的结论/引用不实也要重述一次");
+        assertTrue(SubAgentRunner.shouldRetryReceipt("verify", failed));
+        assertFalse(SubAgentRunner.shouldRetryReceipt("plan", failed), "未列入的类型不重试");
         assertFalse(SubAgentRunner.shouldRetryReceipt("general-purpose",
                 Map.of("receipt_check", Map.of("ok", true, "issues", List.of()))));
         assertFalse(SubAgentRunner.shouldRetryReceipt("general-purpose", Map.of()));

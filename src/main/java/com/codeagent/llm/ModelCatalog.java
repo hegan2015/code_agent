@@ -97,6 +97,19 @@ public class ModelCatalog {
     }
 
     /**
+     * 机械任务（摘要压缩）用的最便宜已配 Key 模型；没有可选项时返回 null，调用方保持原模型。
+     * describe() 已按输入+输出单价升序排列，取第一个可用的即可。
+     */
+    public String cheapModel() {
+        for (Map<String, Object> d : describe()) {
+            if (Boolean.TRUE.equals(d.get("key_configured"))) {
+                return String.valueOf(d.get("name"));
+            }
+        }
+        return null;
+    }
+
+    /**
      * 规划/探索用能力档模型：显式 strong-model 配置优先；否则取已配 Key 的最高单价模型。
      * 单价只作能力代理（贵的一般更强），显式配置可覆盖；都没配时退回默认模型。
      */

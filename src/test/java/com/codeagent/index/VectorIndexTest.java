@@ -52,7 +52,7 @@ class VectorIndexTest {
         assertTrue(hits.stream().anyMatch(h -> h.snippet().startsWith("[sym] ")));
 
         String meta = Files.readString(home.resolve("index").resolve(VectorIndex.wsHash(ws)).resolve("meta.json"));
-        assertTrue(meta.contains("\"format\":\"v3\""));
+        assertTrue(meta.contains("\"format\":\"v4\""));
         assertTrue(meta.contains("\"embedder\""));
     }
 
@@ -75,11 +75,19 @@ class VectorIndexTest {
         index.refresh(ws);
         List<VectorIndex.Hit> hits = index.search(ws, "second second", 5);
         assertFalse(hits.isEmpty());
-        assertTrue(hits.stream().anyMatch(h -> h.line() == 6 && h.snippet().startsWith("[sym] Demo.second")),
-                "方法体应单独成块并落在声明行，而不是混进类级滑窗：" + hits);
+        assertTrue(hits.stream().anyMatch(h -> h.snippet().startsWith("[sym] Demo.second")),
+                "方法体应单独成块并带符号头，而不是混进类级滑窗：" + hits);
         assertTrue(hits.stream().noneMatch(h -> h.snippet().contains("String first()")
                         && h.snippet().contains("String second()")),
                 "两个方法不应被同一滑窗合并：" + hits);
+
+        // 超长方法按字符预算切段：首段仍落在声明行，中段行号覆盖不丢（旧实现 cap 500 会整段丢行）
+        assertTrue(index.search(ws, "String second", 5).stream()
+                        .anyMatch(h -> h.line() == 6 && h.snippet().contains("String second()")),
+                "首段必须从方法声明行起：" + index.search(ws, "String second", 5));
+        assertTrue(index.search(ws, "println 25", 5).stream()
+                        .anyMatch(h -> h.line() <= 32 && h.endLine() >= 32 && h.snippet().contains("println(\"25\")")),
+                "方法中段的行必须被某个 chunk 覆盖：" + index.search(ws, "println 25", 5));
     }
 
     @Test
@@ -106,7 +114,7 @@ class VectorIndexTest {
 
         Path dir = home.resolve("index").resolve(VectorIndex.wsHash(ws));
         String meta = Files.readString(dir.resolve("meta.json"));
-        Files.writeString(dir.resolve("meta.json"), meta.replace("\"format\":\"v3\"", "\"format\":\"v1\""));
+        Files.writeString(dir.resolve("meta.json"), meta.replace("\"format\":\"v4\"", "\"format\":\"v1\""));
 
         VectorIndex second = index(home);
         VectorIndex.Status loaded = second.status(ws);

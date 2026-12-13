@@ -239,6 +239,22 @@ public class AgentSession {
         }
     }
 
+    /**
+     * 正文被压缩/淘汰后，台账不能再声称「整篇读过」：降级为部分，提示模型重读。
+     * path 为 null 表示全部条目（摘要压缩把整段历史都换掉了）。
+     */
+    public void downgradeReadLedger(String path) {
+        if (path == null) {
+            readLedger.replaceAll((k, v) -> v.full()
+                    ? new ReadLedger(v.hash8(), v.lines(), v.round(), false, v.at()) : v);
+            return;
+        }
+        ReadLedger v = readLedger.get(path);
+        if (v != null && v.full()) {
+            readLedger.put(path, new ReadLedger(v.hash8(), v.lines(), v.round(), false, v.at()));
+        }
+    }
+
     public static final class UserInput {
         public final String id;
         public volatile String text;

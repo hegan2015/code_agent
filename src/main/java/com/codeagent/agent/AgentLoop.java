@@ -78,6 +78,11 @@ public class AgentLoop {
     /** 汇报/提交等收尾闸门的轮次口径；工具预算按模型自述的 TurnPlan 取（TurnPlan.budget）。 */
     static final int NO_PROGRESS_WARN = 6;
     static final int NO_PROGRESS_BLOCK = 9;
+    /** 硬约束单条保留长度与条数上限：截断不丢句，超出按最旧淘汰。 */
+    static final int CONSTRAINT_MAX_CHARS = 200;
+    static final int CONSTRAINT_MAX_ITEMS = 12;
+    /** 施工轮开局允许「只有新证据」的轮数：超过后必须有台账/文件/验收进展。 */
+    static final int EVIDENCE_ONLY_GRACE = 4;
     static final long TURN_ACTIVE_CAP_MS = 1_800_000L;
     /** 每轮自动验证上限：首次 + 修复后最多重跑 2 次，防止「验证-失败-再验证」空转。 */
     static final int AUTO_VERIFY_MAX_RUNS = 3;
@@ -219,7 +224,12 @@ public class AgentLoop {
     }
 
     public Turn run(AgentSession s, String userText, List<String> images) {
-        TurnState t = new TurnState(s, userText, images, bus.listener(s.id), props.getMaxRounds());
+        return run(s, userText, images, false);
+    }
+
+    /** internal=true 用于系统注入开轮（子代理回执）：不入需求原文档案、不捕获硬约束。 */
+    public Turn run(AgentSession s, String userText, List<String> images, boolean internal) {
+        TurnState t = new TurnState(s, userText, images, bus.listener(s.id), props.getMaxRounds(), internal);
         prepareTurn(t);
         try {
             beginTurn(t);
@@ -255,7 +265,9 @@ public class AgentLoop {
         s.reportOnlyTurn = TurnPlan.reportOnly(t.latchKind);
         s.turnToolBudget = TurnPlan.budget(t.latchKind);
         s.blockedReason = null;
-        captureConstraints(s, t.userText);
+        if (!t.internal) {
+            captureConstraints(s, t.userText);
+        }
     }
 
     /** 进入 RUNNING：清轮次残留、记录用户消息、只读轮取污染基线。 */
@@ -279,8 +291,10 @@ public class AgentLoop {
         ChatMessage user = ChatMessage.user(t.userText, t.images);
         s.history.add(user);
         store.recordMessage(s, user, "u_" + shortId());
-        // 逐字存档：摘要压缩会物理删历史，需求原文必须另有可靠通道
-        Requirements.record(s.workspace, s.id, s.turnStartRound, t.userText);
+        // 逐字存档：摘要压缩会物理删历史，需求原文必须另有可靠通道；系统注入（回执）不是用户原话
+        if (!t.internal) {
+            Requirements.record(s.workspace, s.id, s.turnStartRound, t.userText);
+        }
         prefetchEvidence(t);
     }
 
@@ -400,6 +414,19 @@ public class AgentLoop {
                                 ChatModel model, ContextManager.CompressResult compression) {
     }
 
+    /** 未显式 /effort 时按本轮难度给默认档：修复/升档要深想，问答/汇报不必烧思考 token。 */
+    static String autoEffort(TurnState t) {
+        AgentSession s = t.s;
+        if (s.extra.containsKey("escalate_turn") || s.extra.containsKey("verify_failed_turn")) {
+            return "high";
+        }
+        TurnPlan.Kind k = t.effectiveKind();
+        if (TurnPlan.reportOnly(k) || k == TurnPlan.Kind.QUESTION || k == TurnPlan.Kind.REPORT) {
+            return "low";
+        }
+        return null;
+    }
+
     /** 组好本轮上下文：系统提示、工具表、选模、压缩与预算事件。压缩被拒返回 null（本轮终止）。 */
     private RoundContext prepareRound(TurnState t) {
         AgentSession s = t.s;
@@ -407,15 +434,26 @@ public class AgentLoop {
         String skillMeta = skillMeta(s);
         String mem = memory.inject(s);
         String system = SystemPrompts.main(s, t.ctx, skillMeta, mem);
-        List<Map<String, Object>> schemas = s.toolsWithdrawn ? List.of() : registry.schemas(t.ctx);
-        if (!s.toolsWithdrawn) {
-            schemas = schemasForKind(t, schemas);
+        // 工具表按轮类型冻结：逐轮重排会打断服务端前缀缓存，整段上下文按未命中重计。
+        // 只有本轮意图发生变化（模型刚声明 TurnPlan）时才换一次表。
+        List<Map<String, Object>> schemas;
+        if (s.toolsWithdrawn) {
+            schemas = List.of();
+        } else {
+            TurnPlan.Kind kind = t.effectiveKind();
+            if (t.frozenSchemas == null || t.frozenKind != kind) {
+                t.frozenSchemas = schemasForKind(t, registry.schemas(t.ctx));
+                t.frozenKind = kind;
+            }
+            schemas = t.frozenSchemas;
         }
 
         /* 窗口过滤要拿当前占用做分母，所以先算一次预算再定模型 */
         int occupancy = context.budget(s, system, schemas, skillMeta, mem).total();
         ChatModel model = models.get(modelSelector.resolveModel(s, t.out, occupancy));
-        if (s.extra.get("reasoning_effort") instanceof String eff && !eff.isBlank()) {
+        String eff = s.extra.get("reasoning_effort") instanceof String e && !e.isBlank() ? e : autoEffort(t);
+        // auto=跟随模型/全局默认，不得当成显式档位覆盖；off=不发送参数
+        if (eff != null && !"auto".equalsIgnoreCase(eff) && !"off".equalsIgnoreCase(eff)) {
             model = model.withReasoningEffort(eff);
         }
         t.modelsUsed.add(model.name());
@@ -622,9 +660,12 @@ public class AgentLoop {
                 bus.emit(s.id, "explore_nudge", Map.of("round", t.turnRounds,
                         "mode", broad ? "parallel" : "single"));
             } else if (shouldNudgeHeavySearch(s, t)) {
-                wire.add(ChatMessage.user(SystemPrompts.HEAVY_SEARCH_NUDGE));
-                s.extra.put("heavy_search_nudged", true);
+                boolean escalate = t.heavySearchNudges > 0;
+                wire.add(ChatMessage.user(escalate
+                        ? SystemPrompts.HEAVY_SEARCH_ESCALATE : SystemPrompts.HEAVY_SEARCH_NUDGE));
+                t.heavySearchNudges++;
                 bus.emit(s.id, "heavy_search_nudge", Map.of("round", t.turnRounds,
+                        "level", escalate ? "escalate" : "hint",
                         "search_calls", t.searchCallsThisTurn));
             }
         }
@@ -823,6 +864,9 @@ public class AgentLoop {
         if (maybeRetryHedgedAnswer(t, resp)) {
             return true;
         }
+        if (maybeFixCitations(t, resp)) {
+            return true;
+        }
         if (!s.toolsWithdrawn) {
             // 汇报/提交轮是收尾，不因历史遗留项被拖回施工；纯问答/验证同理，台账不决定回答
             boolean ledgerGateApplies = t.workTurn() && !answerKind(s);
@@ -843,6 +887,29 @@ public class AgentLoop {
             }
         }
         return false;
+    }
+
+    /**
+     * 引用核对不通过时给一次纠正机会：此前只在结果里挂 citation_warning，
+     * 模型没有机会改口，用户拿到的仍是带错路径的答复。每轮只纠一次，纠完仍缺就照实标注。
+     */
+    private boolean maybeFixCitations(TurnState t, ChatResponse resp) {
+        AgentSession s = t.s;
+        if (t.citationNudged || s.toolsWithdrawn || t.turnRounds >= t.maxRounds || resp.text.isBlank()) {
+            return false;
+        }
+        Object missing = citationVerifier.summary(s, resp.text).get("missing");
+        if (!(missing instanceof List<?> list) || list.isEmpty()) {
+            return false;
+        }
+        t.citationNudged = true;
+        List<String> refs = new ArrayList<>();
+        for (Object o : list) {
+            refs.add(String.valueOf(o));
+        }
+        s.history.add(ChatMessage.user(SystemPrompts.citationFixNudge(refs)));
+        bus.emit(s.id, "citation_nudge", Map.of("round", t.turnRounds, "missing", refs));
+        return true;
     }
 
     private void emitToolCallEvents(TurnState t, ChatMessage assistant) {
@@ -970,7 +1037,16 @@ public class AgentLoop {
                 t.evidenceProgress = true;
             }
         }
-        if (t.ledgerProgress || t.fileProgress || t.verifyProgress || t.evidenceProgress) {
+        /* 施工轮的推进只认台账/文件/验收：读到一个新文件不算「在推进」，
+           否则一直换关键词检索就能无限续命。开局给几轮取证宽限，之后必须有硬进展。
+           只读轮没有硬进展可言，仍按「首次取得的证据」判定。 */
+        boolean hardProgress = t.ledgerProgress || t.fileProgress || t.verifyProgress;
+        boolean writeTurn = t.workTurn() && s.mode.writesAllowed();
+        if (hardProgress) {
+            t.evidenceOnlyRounds = 0;
+            t.noProgressRounds = 0;
+        } else if (t.evidenceProgress && (!writeTurn || t.evidenceOnlyRounds < EVIDENCE_ONLY_GRACE)) {
+            t.evidenceOnlyRounds++;
             t.noProgressRounds = 0;
         } else if (t.workTurn() && !s.toolsWithdrawn) {
             t.noProgressRounds++;
@@ -1053,7 +1129,7 @@ public class AgentLoop {
             if (!r.ok && isPermissionDenial(r.text)) {
                 permDenied = true;
             }
-            if (r.ok && "Bash".equals(c.name) && isVerificationCommand(c.arguments)) {
+            if (r.ok && "Bash".equals(c.name) && isVerificationRun(s, t, c.arguments, r.text)) {
                 verifiedNow = true;
             }
         }
@@ -1278,8 +1354,9 @@ public class AgentLoop {
     /** 轮末产物：自动记忆萃取、只读污染检测、蒸馏观察、未完成清单。 */
     private void applyEndArtifacts(TurnState t, Map<String, Object> rp, TaskLedger.Ledger finalLedger) {
         AgentSession s = t.s;
-        /* 自动记忆萃取：本轮用户新说的约束在成功轮后落项目记忆，下次会话直接继承 */
-        if (s.depth == 0 && t.reason.status() == ResultStatus.success) {
+        /* 自动记忆萃取：用户新说的约束落项目记忆，下次会话直接继承。
+           约束是用户意图而非本轮成果，失败/部分完成的轮次同样要落盘，否则重启即丢。 */
+        if (s.depth == 0 && !t.internal) {
             List<String> fresh = new ArrayList<>(s.pinnedConstraints);
             fresh.removeAll(t.constraintsBefore);
             if (!fresh.isEmpty()) {
@@ -1497,17 +1574,20 @@ public class AgentLoop {
     /** 检索类工具：重检索不派子代理是本项要治的「上下文堆满、子代理闲置」。 */
     private static final Set<String> SEARCH_TOOLS = Set.of("SemanticSearch", "Grep", "Glob", "SymbolSearch");
     /** 检索次数阈值：一轮里散点式检索到这个量级，通常已超出主循环该自己扛的范围。 */
-    private static final int HEAVY_SEARCH_CALLS = 8;
+    private static final int HEAVY_SEARCH_CALLS = 5;
+    /** 提示过一次仍继续自己检索：升级成明确要求，而不是同一句话说第二遍。 */
+    private static final int HEAVY_SEARCH_ESCALATE = 12;
 
     /**
-     * 重检索委派提示：主循环在一个轮次里自己检索了 8 次以上、且还没有派过 explore，
-     * 说明在做本可交给子代理的一次性取证；只提示一次，不阻断，不重复注入。
+     * 重检索委派提示：主循环在一个轮次里自己检索了 5 次以上、且还没有派过 explore，
+     * 说明在做本可交给子代理的一次性取证。按轮计数（换轮重新给机会），最多两级：提示、升级要求。
      */
     private boolean shouldNudgeHeavySearch(AgentSession s, TurnState t) {
-        return t.turnRounds >= 4 && s.depth == 0 && !s.toolsWithdrawn
-                && !s.extra.containsKey("heavy_search_nudged") && !answerKind(s)
+        int need = t.heavySearchNudges == 0 ? HEAVY_SEARCH_CALLS : HEAVY_SEARCH_ESCALATE;
+        return t.turnRounds >= 3 && s.depth == 0 && !s.toolsWithdrawn
+                && t.heavySearchNudges < 2 && !answerKind(s)
                 && !"report".equals(t.turnKind) && !"commit".equals(t.turnKind)
-                && t.searchCallsThisTurn >= HEAVY_SEARCH_CALLS
+                && t.searchCallsThisTurn >= need
                 && !exploreDispatched(s)
                 && registry.find(t.ctx, "Agent") != null;
     }
@@ -1785,14 +1865,52 @@ public class AgentLoop {
                 || text.contains("已被拒绝") || text.contains("权限链"));
     }
 
-    private static boolean isVerificationCommand(Map<String, Object> args) {
-        Object cmd = args == null ? null : args.get("command");
-        if (!(cmd instanceof String s)) {
+    /** 真正的测试/构建调用：`verify`、`lint` 这类词出现在任意命令里不算验证。 */
+    private static final Pattern TEST_RUNNER = Pattern.compile(
+            "(?s).*(\\bmvnw?\\b.*(test|verify|package|install)|\\bgradlew?\\b.*(test|build|check)"
+                    + "|\\bpytest\\b|\\bnpm (run )?test\\b|\\bpnpm (run )?test\\b|\\byarn test\\b"
+                    + "|\\bgo test\\b|\\bcargo test\\b|\\btsc\\b.*--noEmit).*");
+    /** 输出里能看出「真的跑了用例/编译」的证据，否则一条 exit 0 不能当验收通过。 */
+    private static final Pattern TEST_EVIDENCE = Pattern.compile(
+            "(?s).*(Tests run:|BUILD SUCCESS|BUILD FAILURE|test result:|\\d+ (passed|passing|failing|failed)"
+                    + "|\\bok\\s+\\S+\\s+\\d|PASS\\b|FAIL\\b|error TS\\d+|Found \\d+ error).*");
+
+    /**
+     * 验收判定：命令要么是台账/默认验收命令（含 TestMap 推出的那条），要么是可识别的测试调用
+     * 且输出里有运行证据。此前只要命令里带 mvn/verify/lint 就算「已验证」，
+     * `mvn -DskipTests package` 甚至 `cat verify.md` 都能把 dirtySinceVerify 洗白。
+     */
+    static boolean isVerificationRun(AgentSession s, TurnState t, Map<String, Object> args, String output) {
+        Object raw = args == null ? null : args.get("command");
+        if (!(raw instanceof String cmd) || cmd.isBlank()) {
             return false;
         }
-        String lower = s.toLowerCase(Locale.ROOT);
-        return lower.matches("(?s).*(mvn|gradle|javac|pytest|npm (run )?test|pnpm test|yarn test"
-                + "|go test|cargo test|verify|checkstyle|lint).*");
+        String norm = cmd.strip().replaceAll("\\s+", " ");
+        for (String acceptance : acceptanceCommands(s, t)) {
+            String a = acceptance.strip().replaceAll("\\s+", " ");
+            if (!a.isEmpty() && (norm.equals(a) || norm.contains(a) || a.contains(norm))) {
+                return true;
+            }
+        }
+        String lower = norm.toLowerCase(Locale.ROOT);
+        return TEST_RUNNER.matcher(lower).matches() && output != null && TEST_EVIDENCE.matcher(output).matches();
+    }
+
+    private static List<String> acceptanceCommands(AgentSession s, TurnState t) {
+        List<String> out = new ArrayList<>();
+        if (s.extra.get("default_acceptance") instanceof String d && !d.isBlank()) {
+            out.add(d);
+        }
+        for (Map<String, Object> task : TaskLedger.load(s.workspace, s.id).tasks()) {
+            if (task.get("acceptance") instanceof String a && !a.isBlank()) {
+                out.add(a);
+            }
+        }
+        String derived = TestMap.verifyCommand(s.workspace, changedPaths(List.copyOf(t.turnFiles.values())));
+        if (derived != null && !derived.isBlank()) {
+            out.add(derived);
+        }
+        return out;
     }
 
     private static String fingerprint(ToolCall c) {
@@ -1818,22 +1936,30 @@ public class AgentLoop {
         return Json.write(o);
     }
 
-    /** 用户原话里的硬约束逐句固化，跨轮重注入；只留最近 6 条，避免提示膨胀。 */
-    private static void captureConstraints(AgentSession s, String text) {
+    /**
+     * 用户原话里的硬约束逐句固化，跨轮重注入。
+     * 超长句截断保留而不是整条丢弃——「不要…」写在长句里正是最该记住的那类；上限 12 条。
+     */
+    static void captureConstraints(AgentSession s, String text) {
         if (text == null) {
             return;
         }
         for (String line : text.split("\\R")) {
             String l = line.strip();
-            if (l.isEmpty() || l.length() > 200) {
+            if (l.isEmpty()) {
                 continue;
             }
-            if (!l.matches("(?s).*(必须|不要|禁止|只能|不许|务必|千万|不得|严禁).*")
-                    || s.pinnedConstraints.contains(l)) {
+            if (!l.matches("(?s).*(必须|不要|禁止|只能|不许|务必|千万|不得|严禁).*")) {
+                continue;
+            }
+            if (l.length() > CONSTRAINT_MAX_CHARS) {
+                l = l.substring(0, CONSTRAINT_MAX_CHARS) + "…";
+            }
+            if (s.pinnedConstraints.contains(l)) {
                 continue;
             }
             s.pinnedConstraints.add(l);
-            while (s.pinnedConstraints.size() > 6) {
+            while (s.pinnedConstraints.size() > CONSTRAINT_MAX_ITEMS) {
                 s.pinnedConstraints.remove(0);
             }
         }
@@ -1849,7 +1975,6 @@ public class AgentLoop {
         return n;
     }
 
-    /** 汇报/分析轮的工具表：只读工具，外加只写 .tmp/scratch 的 ScratchRun——分析轮必须能跑探针。 */
     /**
      * 按轮类型裁剪工具表（Qoder 懒暴露式）：问答/定位只给检索与元工具，验证加探针与 Bash，
      * 提交只给 git 相关。省每轮固定 schema token，也防便宜模型拿无关工具绕路。

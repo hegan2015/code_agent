@@ -26,6 +26,8 @@ final class TurnState {
     final String userText;
     /** 本条用户输入携带的图片 dataURL（多模态），随用户消息进 wire。 */
     final List<String> images;
+    /** 系统注入（子代理回执等）开轮：不回显为用户气泡、不入需求原文档案。 */
+    final boolean internal;
     final AgentEventListener out;
     final ToolContext ctx;
     final int maxRounds;
@@ -59,6 +61,8 @@ final class TurnState {
     int searchCallsThisTurn = 0;
     int lastProgressRev;
     int noProgressRounds = 0;
+    /** 连续「只有新证据、没有硬进展」的轮数：施工轮据此取消取证宽限。 */
+    int evidenceOnlyRounds = 0;
     boolean noProgressWarned = false;
     int droppedAtStart;
     boolean dropWarned = false;
@@ -69,12 +73,20 @@ final class TurnState {
     int permissionDeniedStreak = 0;
     boolean dirtySinceVerify = false;
     boolean verifyNudged = false;
+    /** 引用纠正每轮只给一次机会。 */
+    boolean citationNudged = false;
     int autoVerifyRuns = 0;
     String lastAutoVerifySig = null;
     final Set<String> droppedSeen = new HashSet<>();
     int replanNudges = 0;
+    /** 重检索委派提示次数：每轮重新计数，5 次提示、12 次升级要求。 */
+    int heavySearchNudges = 0;
     /** 已交给蒸馏观察的 toolLog 前缀长度：压缩前增量沉淀，避免重复全量观察。 */
     int distillObserved = 0;
+    /** 首轮冻结的工具表：轮内保持字节级稳定，避免打断服务端前缀缓存。 */
+    List<Map<String, Object>> frozenSchemas;
+    /** 冻结时的轮类型：意图变化才允许换表。 */
+    TurnPlan.Kind frozenKind;
 
     /** 本轮工具结果分析结论：进度分析与收敛增强两个阶段共用。 */
     boolean ledgerProgress = false;
@@ -94,9 +106,15 @@ final class TurnState {
     }
 
     TurnState(AgentSession s, String userText, List<String> images, AgentEventListener out, int defaultMaxRounds) {
+        this(s, userText, images, out, defaultMaxRounds, false);
+    }
+
+    TurnState(AgentSession s, String userText, List<String> images, AgentEventListener out, int defaultMaxRounds,
+              boolean internal) {
         this.s = s;
         this.userText = userText;
         this.images = images == null ? List.of() : List.copyOf(images);
+        this.internal = internal;
         this.out = out;
         this.ctx = new ToolContext(s, s.root(), s.additionalDirectories);
         this.maxRounds = s.extra.get("max_rounds") instanceof Number n ? n.intValue() : defaultMaxRounds;

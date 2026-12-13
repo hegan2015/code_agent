@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -39,7 +40,7 @@ class ReceiptDeliveryTest {
     void idleSessionIsWokenByReceiptWithoutUserMessage() throws Exception {
         Fixture f = new Fixture();
         CountDownLatch ran = new CountDownLatch(1);
-        when(f.loop.run(any(), anyString(), any())).thenAnswer(call -> {
+        when(f.loop.run(any(), anyString(), any(), anyBoolean())).thenAnswer(call -> {
             ran.countDown();
             return new AgentLoop.Turn(StopReason.completed, "ok", 1);
         });

@@ -21,6 +21,11 @@ import java.util.Map;
 public class TeamLoader {
 
     private static final List<String> LEAD_FORBIDDEN = List.of("WriteFile", "EditFile", "Bash");
+    /**
+     * 团队金额硬闸默认正值（元）：缺省 -1 等于无闸，团队烧钱没有底线。
+     * 先用常量兜底，后续可配置化到 AppProps（配置文件不在本批改动范围）。
+     */
+    private static final double DEFAULT_TOTAL_COST_BUDGET = 5.0;
 
     private final AppProps props;
     private final ToolRegistry registry;
@@ -164,7 +169,7 @@ public class TeamLoader {
         }
         Limits limits = new Limits(maxMembers, intOf(lim.get("max_messages_per_member"), 50),
                 longOf(lim.get("total_token_budget"), 400_000L),
-                doubleOf(lim.get("total_cost_budget"), -1),
+                doubleOf(lim.get("total_cost_budget"), DEFAULT_TOTAL_COST_BUDGET),
                 longOf(lim.get("total_wall_clock_minutes"), -1));
         return new Loaded(new Team(name, lead, adjusted, limits, warnings), null);
     }

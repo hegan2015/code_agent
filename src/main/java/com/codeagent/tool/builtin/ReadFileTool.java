@@ -42,6 +42,12 @@ public class ReadFileTool implements Tool {
         return true;
     }
 
+    /** 单次读取上限：整文件正文进历史后每轮重发，12k 字符足够定位，余量用 offset 续读。 */
+    @Override
+    public int resultLimit() {
+        return 12_000;
+    }
+
     @Override
     public ToolResult execute(ToolContext ctx, Map<String, Object> args) {
         Object p = args.get("path");
@@ -91,18 +97,29 @@ public class ReadFileTool implements Tool {
                             + " 行，与上次完整读取内容一致，正文未重发；若上下文中已无该内容，传 force=true 重读）");
                 }
             }
-            recordRead(ctx.session, path, file, bytes, fullRead);
+            /* 按行装到预算为止，而不是让执行侧对整段正文做 substring：
+               截在半行会丢掉续读提示，模型既不知道少了什么也不知道怎么取余量。 */
             StringBuilder sb = new StringBuilder();
+            int budget = resultLimit() - 200;
+            int delivered = from;
             for (int i = from; i < to; i++) {
                 String line = lines[i];
                 if (line.length() > 2000) {
                     line = line.substring(0, 2000) + "[行内截断]";
                 }
-                sb.append(i + 1).append('\t').append(line).append('\n');
+                String row = (i + 1) + "\t" + line + "\n";
+                if (i > from && sb.length() + row.length() > budget) {
+                    break;
+                }
+                sb.append(row);
+                delivered = i + 1;
             }
-            if (to < lines.length) {
-                sb.append("[已读 ").append(from + 1).append('-').append(to).append(" 行，共 ").append(lines.length)
-                        .append(" 行，用 offset=").append(to + 1).append(" 继续]");
+            /* 「整篇读过」以实际交付为准：只交付了前半篇却记 full=true，
+               下次整读会回「[未变更]」，模型永远看不到后半篇。 */
+            recordRead(ctx.session, path, file, bytes, fullRead && delivered >= lines.length);
+            if (delivered < lines.length) {
+                sb.append("[已读 ").append(from + 1).append('-').append(delivered).append(" 行，共 ")
+                        .append(lines.length).append(" 行，用 offset=").append(delivered + 1).append(" 继续]");
                 return new ToolResult(true, sb.toString()).truncated();
             }
             return ToolResult.ok(sb.toString());

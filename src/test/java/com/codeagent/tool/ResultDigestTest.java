@@ -47,4 +47,24 @@ class ResultDigestTest {
         assertTrue(out.contains("省略 155 行"), "200-30-15=155 行省略：" + out);
         assertFalse(out.contains("l100-"), "中段普通行应被省略");
     }
+
+    @Test
+    void searchDigestKeepsHeadTailHitsAndLineNumbers() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i <= 300; i++) {
+            sb.append("src/F").append(i).append(".java:").append(i).append(":命中行 ").append("x".repeat(40)).append('\n');
+        }
+        String out = ResultDigest.search(sb.toString());
+        assertTrue(out.contains("src/F1.java:1:"), "首部命中必须保留");
+        assertTrue(out.contains("src/F300.java:300:"), "尾部命中必须保留，否则模型不知道还有哪些文件");
+        assertTrue(out.contains("省略 220 行命中"), "300-60-20=220：" + out.substring(out.length() - 200));
+        assertTrue(out.contains("收窄 pattern"), "必须给出取余量的办法");
+        assertTrue(out.length() < sb.length() / 2);
+    }
+
+    @Test
+    void smallSearchOutputIsUntouched() {
+        String small = "src/A.java:1:foo\nsrc/B.java:2:bar\n";
+        assertEquals(small, ResultDigest.search(small));
+    }
 }

@@ -12,26 +12,36 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** 每工作区一份向量索引，持久化在仓库外 {home}/index/&lt;ws-hash&gt;/；按 mtime+size 增量重建，线程安全。 */
+/** 每工作区一份向量索引，持久化在仓库外 {home}/index/&lt;ws-hash&gt;/；按 mtime+size+内容 hash 增量重建，线程安全。 */
 @Component
 public class VectorIndex {
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(VectorIndex.class);
 
+    /** 单 chunk 行数上限；实际切块以字符预算 TEXT_CAP 为准，行数只是兜底上限。 */
     private static final int WINDOW_LINES = 40;
-    private static final int STRIDE_LINES = 30;
     private static final int TEXT_CAP = 500;
-    /** 结构感知分块：方法体上限与超长切段，避免整个类挤进一个 chunk。 */
+    /** 结构感知分块：方法体行数上限与字符预算，超长方法按预算切段而不是截断丢行。 */
     private static final int STRUCT_SPLIT_LINES = 120;
     private static final int STRUCT_TEXT_CAP = 1400;
     private static final int STRUCT_MAX_CHUNKS = 400;
-    /** 索引格式版本：chunk 文本结构变化时递增，旧磁盘索引整体重建。 */
-    private static final String FORMAT = "v3";
+    /** 索引格式版本：chunk 文本结构变化时递增，旧磁盘索引整体重建。
+     *  v4：切块从「定长滑窗+截断」改为「字符预算连续切块」，chunk 文本与行覆盖变化，旧索引必须重建。 */
+    private static final String FORMAT = "v4";
+    /** refresh TTL 节流：检索/预取高频调用时 30s 内直接返回旧快照，避免每次全量重扫与锁竞争。 */
+    private static final long REFRESH_TTL_MS = 30_000;
+    /** 检索文件级多样性：每文件最多保留的 chunk 数，防止单文件垄断 topK。 */
+    private static final int PER_FILE_HITS = 3;
+    /** query→vector 进程内 LRU 容量：重复检索/查询改写/预取不再重复 embed。 */
+    private static final int QUERY_CACHE_CAP = 256;
 
     private final AppProps props;
     private final SettingsStore settings;
@@ -39,6 +49,14 @@ public class VectorIndex {
     private final ConcurrentHashMap<String, Ws> byHash = new ConcurrentHashMap<>();
     private volatile RemoteEmbedder cachedRemote;
     private volatile String cachedRemoteSig = "";
+    /** query 向量 LRU（线程安全）：键含 embedder 名与构建时间，语料/embedder 变化自动失效。 */
+    private final Map<String, float[]> queryCache = Collections.synchronizedMap(
+            new LinkedHashMap<String, float[]>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, float[]> eldest) {
+                    return size() > QUERY_CACHE_CAP;
+                }
+            });
 
     public VectorIndex(AppProps props, SettingsStore settings, SymbolIndex symbols) {
         this.props = props;
@@ -46,10 +64,12 @@ public class VectorIndex {
         this.symbols = symbols;
     }
 
-    public record Chunk(String path, long mtime, long size, int chunkId, int line, String text, float[] vec) {
+    /** chunk 携带行区间 [line,endLine] 与文件内容 hash：行区间供覆盖校验/去重，hash 供 touch 免重嵌。 */
+    public record Chunk(String path, long mtime, long size, int chunkId, int line, int endLine,
+                        String text, String hash, float[] vec) {
     }
 
-    public record Hit(String path, double score, String snippet, int line) {
+    public record Hit(String path, double score, String snippet, int line, int endLine) {
     }
 
     public record Status(boolean enabled, String embedder, int files, int chunks, long builtAt, String note) {
@@ -63,13 +83,17 @@ public class VectorIndex {
         }
     }
 
-    private record Resolved(Embedder embedder, String note) {
+    record Resolved(Embedder embedder, String note) {
     }
 
     private static final class Ws {
         final Object lock = new Object();
         volatile boolean loaded;
         volatile Snapshot snap = Snapshot.empty();
+        volatile long lastRefreshAt;
+        /** remote 临时不可用回退 local 期间保留的旧 remote 快照与配置指纹，恢复后增量复用。 */
+        volatile Snapshot remoteBackup;
+        volatile String remoteBackupSig = "";
     }
 
     /** 索引开关：用户/项目级 settings 的 index.enabled，默认 true。 */
@@ -106,6 +130,18 @@ public class VectorIndex {
     /** 增量刷新：变更/新增文件重建 chunk，删除文件清理 chunk；embedder 变更或失败信息见返回 Status。 */
     public Status refresh(Path workspace) {
         Ws ws = byHash.computeIfAbsent(wsHash(workspace), k -> new Ws());
+        // TTL 节流：30s 内重复调用直接返回旧快照，不重扫不抢锁；
+        // embedder 配置变化不受节流限制（解析开销小），保证 local/remote 切换及时生效
+        if (ws.loaded && ws.snap.engine() != null
+                && System.currentTimeMillis() - ws.lastRefreshAt < REFRESH_TTL_MS) {
+            try {
+                if (resolveEmbedder(workspace).embedder().name().equals(ws.snap.embedder())) {
+                    return toStatus(workspace, ws.snap);
+                }
+            } catch (Exception ignored) {
+                // 解析失败走慢路径，由慢路径统一抛错或给出回退说明
+            }
+        }
         Path dir = dir(workspace);
         synchronized (ws.lock) {
             if (!ws.loaded) {
@@ -115,8 +151,26 @@ public class VectorIndex {
             Snapshot old = ws.snap;
             Resolved r = resolveEmbedder(workspace);
             Embedder emb = r.embedder();
+            // 回退恢复：remote 曾临时不可用降级 local 时保留了旧 remote 快照；
+            // 恢复后配置指纹未变则基于旧 remote 快照增量补齐，而不是整库付费重嵌
+            if (isRemoteName(emb.name()) && ws.remoteBackup != null
+                    && ws.remoteBackup.embedder().equals(emb.name())
+                    && sigOf(emb).equals(ws.remoteBackupSig)) {
+                old = ws.remoteBackup;
+            }
             Map<String, long[]> files = scan(workspace);
             boolean rebuild = !emb.name().equals(old.embedder());
+            // 零变更跳过：文件清单+mtime+size 快照一致且引擎就绪 → 直接返回旧快照，不重嵌不重写盘
+            if (!rebuild && old == ws.snap && old.engine() != null && sameFiles(files, old.files())) {
+                ws.lastRefreshAt = System.currentTimeMillis();
+                return toStatus(workspace, old);
+            }
+            Map<String, List<Chunk>> oldByPath = new HashMap<>();
+            if (!rebuild) {
+                for (Chunk c : old.chunks()) {
+                    oldByPath.computeIfAbsent(c.path(), k -> new ArrayList<>()).add(c);
+                }
+            }
             List<Chunk> kept = new ArrayList<>();
             if (!rebuild) {
                 for (Chunk c : old.chunks()) {
@@ -134,10 +188,25 @@ public class VectorIndex {
                 if (!rebuild && prev != null && prev[0] == e.getValue()[0] && prev[1] == e.getValue()[1]) {
                     continue;
                 }
+                String text = IndexFiles.readTextOrNull(workspace.resolve(e.getKey()));
+                String hash = text == null ? "" : sha256Hex(text);
+                // mtime/size 变了但内容 hash 未变（touch/checkout 回滚）：复用旧向量只更新元数据，不重嵌
+                if (!rebuild && !hash.isEmpty()) {
+                    List<Chunk> prevChunks = oldByPath.getOrDefault(e.getKey(), List.of());
+                    if (!prevChunks.isEmpty() && prevChunks.stream().allMatch(c -> hash.equals(c.hash()))) {
+                        for (Chunk c : prevChunks) {
+                            kept.add(withMeta(c, e.getValue()));
+                        }
+                        continue;
+                    }
+                }
+                if (text == null || text.isBlank()) {
+                    continue;
+                }
                 if (symsByPath == null) {
                     symsByPath = symbols.byPath(workspace);
                 }
-                fresh.addAll(chunkFile(workspace.resolve(e.getKey()), e.getKey(), e.getValue(),
+                fresh.addAll(chunkText(text, e.getKey(), e.getValue(), hash,
                         symsByPath.getOrDefault(e.getKey(), List.of())));
             }
             List<Chunk> all = new ArrayList<>(kept.size() + fresh.size());
@@ -166,6 +235,14 @@ public class VectorIndex {
                     all.add(withVec(c, emb.embed(c.text())));
                 }
             }
+            // 回退期间保留旧 remote 快照与配置指纹；恢复 remote 后清空备份
+            if (isRemoteName(old.embedder()) && !isRemoteName(emb.name()) && !old.chunks().isEmpty()) {
+                ws.remoteBackup = old;
+                ws.remoteBackupSig = old.engine() != null ? sigOf(old.engine()) : old.embedder();
+            } else if (isRemoteName(emb.name())) {
+                ws.remoteBackup = null;
+                ws.remoteBackupSig = "";
+            }
             String note = r.note();
             if (files.size() >= IndexFiles.MAX_FILES) {
                 note = append(note, "文件数达上限 " + IndexFiles.MAX_FILES + "，超出部分未索引");
@@ -180,6 +257,7 @@ public class VectorIndex {
                         append(note, "索引落盘失败：" + e.getMessage() + "（内存索引仍可用）"));
             }
             ws.snap = snap;
+            ws.lastRefreshAt = System.currentTimeMillis();
             Status st = toStatus(workspace, snap);
             if (rebuild || !fresh.isEmpty()) {
                 log.info("index refresh workspace={} embedder={} files={} chunks={} rebuilt_chunks={} rebuild_all={} note={}",
@@ -193,14 +271,21 @@ public class VectorIndex {
         }
     }
 
-    /** 向量召回：embed query 后按余弦排序取 top-k；索引未就绪或 embed 失败抛 IllegalStateException。 */
+    /** 向量召回：embed query（带 LRU 缓存）后按余弦排序，做文件级多样性取 top-k；索引未就绪抛 IllegalStateException。 */
     public List<Hit> search(Path workspace, String query, int k) {
         Ws ws = byHash.get(wsHash(workspace));
         Snapshot snap = ws == null ? null : ws.snap;
         if (snap == null || snap.engine() == null) {
             throw new IllegalStateException("向量索引未就绪，请先 refresh(workspace)");
         }
-        float[] q = snap.engine().embed(query);
+        // query 向量缓存：同 query 重复检索（含预取/查询改写双发）不再重复 embed；
+        // 键含构建时间，语料重建后自动失效（本地 tfidf 词表随语料变化）
+        String cacheKey = snap.embedder() + "|" + snap.builtAt() + "|" + query;
+        float[] q = queryCache.get(cacheKey);
+        if (q == null) {
+            q = snap.engine().embed(query);
+            queryCache.put(cacheKey, q);
+        }
         double qn = 0;
         for (float x : q) {
             qn += (double) x * x;
@@ -209,7 +294,9 @@ public class VectorIndex {
         if (qn == 0) {
             return List.of();
         }
-        List<Hit> hits = new ArrayList<>();
+        record Scored(Chunk chunk, double score) {
+        }
+        List<Scored> scored = new ArrayList<>();
         for (Chunk c : snap.chunks()) {
             if (c.vec() == null || c.vec().length != q.length) {
                 continue;
@@ -219,11 +306,44 @@ public class VectorIndex {
                 dot += (double) q[i] / qn * c.vec()[i];
             }
             if (dot > 0) {
-                hits.add(new Hit(c.path(), Math.min(1.0, dot), c.text(), c.line()));
+                scored.add(new Scored(c, Math.min(1.0, dot)));
             }
         }
-        hits.sort((a, b) -> Double.compare(b.score(), a.score()));
-        return hits.size() > k ? new ArrayList<>(hits.subList(0, k)) : hits;
+        scored.sort((a, b) -> Double.compare(b.score(), a.score()));
+        // 文件级多样性：每文件 cap + 行区间重叠合并。 chunk 现在首尾相接不重叠，
+        // 不能再按向量相似度丢弃「看着像」的段——长方法里样板代码占多数时，
+        // 带方法签名的首段会被纯 println 尾段判为近重复而消失，行覆盖与引用锚点一起丢。
+        List<Hit> out = new ArrayList<>();
+        Map<String, List<Chunk>> picked = new HashMap<>();
+        for (Scored s : scored) {
+            if (out.size() >= k) {
+                break;
+            }
+            Chunk c = s.chunk();
+            List<Chunk> mine = picked.getOrDefault(c.path(), List.of());
+            if (mine.size() >= PER_FILE_HITS) {
+                continue;
+            }
+            boolean dup = false;
+            for (Chunk p : mine) {
+                if (c.line() <= p.endLine() && c.endLine() >= p.line()) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            out.add(new Hit(c.path(), s.score(), c.text(), c.line(), c.endLine()));
+            picked.computeIfAbsent(c.path(), x -> new ArrayList<>()).add(c);
+        }
+        return out;
+    }
+
+    /** 内存 chunk 快照：供字面召回做内存匹配，避免每次检索全量重读磁盘文件；未就绪返回空列表。 */
+    public List<Chunk> chunks(Path workspace) {
+        Ws ws = byHash.get(wsHash(workspace));
+        return ws == null ? List.of() : ws.snap.chunks();
     }
 
     /** 索引状态：文件数/chunk 数/embedder 名/最近构建时间/降级说明。 */
@@ -247,7 +367,7 @@ public class VectorIndex {
                 snap.builtAt(), snap.note());
     }
 
-    private Resolved resolveEmbedder(Path workspace) {
+    Resolved resolveEmbedder(Path workspace) {
         Object mode = settings.section(workspace, "index").get("embedder");
         String m = mode instanceof String s && !s.isBlank() ? s.trim() : "auto";
         switch (m) {
@@ -288,6 +408,42 @@ public class VectorIndex {
         return r;
     }
 
+    private static boolean isRemoteName(String name) {
+        return name != null && name.startsWith("remote:");
+    }
+
+    /** 配置指纹：remote 用 configSig（含模型/地址/批量/密钥 hash），其余用名字即可。 */
+    private static String sigOf(Embedder emb) {
+        return emb instanceof RemoteEmbedder r ? r.configSig() : emb.name();
+    }
+
+    private static boolean sameFiles(Map<String, long[]> a, Map<String, long[]> b) {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (Map.Entry<String, long[]> e : a.entrySet()) {
+            long[] o = b.get(e.getKey());
+            if (o == null || !Arrays.equals(e.getValue(), o)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String sha256Hex(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder();
+            for (byte b : d) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private Map<String, long[]> scan(Path workspace) {
         Map<String, long[]> files = new LinkedHashMap<>();
         for (Path f : IndexFiles.collect(workspace)) {
@@ -301,24 +457,23 @@ public class VectorIndex {
         return files;
     }
 
-    private List<Chunk> chunkFile(Path file, String rel, long[] meta, List<SymbolIndex.Symbol> fileSyms) {
-        String text = IndexFiles.readTextOrNull(file);
-        if (text == null || text.isBlank()) {
-            return List.of();
-        }
+    private List<Chunk> chunkText(String text, String rel, long[] meta, String hash,
+                                  List<SymbolIndex.Symbol> fileSyms) {
         String[] lines = text.split("\n", -1);
-        List<Chunk> structural = structuralChunks(rel, lines, fileSyms, meta);
+        List<Chunk> structural = structuralChunks(rel, lines, fileSyms, meta, hash);
         if (!structural.isEmpty()) {
             return structural;
         }
-        return windowChunks(rel, lines, fileSyms, meta);
+        return windowChunks(rel, lines, fileSyms, meta, hash);
     }
 
     /**
      * 结构感知分块（Java/JS/TS）：按方法/函数体切 chunk，头顶仍带 [sym]，让召回落在具体方法；
+     * 超长方法按字符预算切段（保留符号头与行区间）而不是截断丢行；
      * 类声明/字段/导入等未覆盖区域回退滑窗。括号不配对或没有可调用符号时整体回退滑窗。
      */
-    private List<Chunk> structuralChunks(String rel, String[] lines, List<SymbolIndex.Symbol> fileSyms, long[] meta) {
+    private List<Chunk> structuralChunks(String rel, String[] lines, List<SymbolIndex.Symbol> fileSyms,
+                                         long[] meta, String hash) {
         boolean java = rel.endsWith(".java");
         boolean js = rel.endsWith(".ts") || rel.endsWith(".tsx") || rel.endsWith(".js") || rel.endsWith(".jsx")
                 || rel.endsWith(".mjs") || rel.endsWith(".cjs");
@@ -343,15 +498,13 @@ public class VectorIndex {
             if (end < start) {
                 end = start;
             }
-            int len = end - start + 1;
-            for (int off = 0; off < len; off += STRUCT_SPLIT_LINES - 10) {
-                int to = Math.min(len, off + STRUCT_SPLIT_LINES);
-                String body = join(lines, start + off, start + to).strip();
+            for (int[] r : budgetRanges(lines, start, end + 1, STRUCT_SPLIT_LINES, STRUCT_TEXT_CAP)) {
+                String body = join(lines, r[0], r[1]).strip();
                 if (!body.isEmpty()) {
-                    out.add(new Chunk(rel, meta[0], meta[1], id++, start + off + 1,
-                            symHeaderOf(s) + cap(body, STRUCT_TEXT_CAP), null));
+                    out.add(new Chunk(rel, meta[0], meta[1], id++, r[0] + 1, r[1],
+                            symHeaderOf(s) + cap(body, STRUCT_TEXT_CAP), hash, null));
                 }
-                if (to >= len || out.size() >= STRUCT_MAX_CHUNKS) {
+                if (out.size() >= STRUCT_MAX_CHUNKS) {
                     break;
                 }
             }
@@ -372,14 +525,13 @@ public class VectorIndex {
             while (runEnd < lines.length && !hit[runEnd]) {
                 runEnd++;
             }
-            for (int st = i; st < runEnd; st += STRIDE_LINES) {
-                int en = Math.min(runEnd, st + WINDOW_LINES);
-                String body = join(lines, st, en).strip();
+            for (int[] r : budgetRanges(lines, i, runEnd, WINDOW_LINES, TEXT_CAP)) {
+                String body = join(lines, r[0], r[1]).strip();
                 if (meaningful(body)) {
-                    out.add(new Chunk(rel, meta[0], meta[1], id++, st + 1,
-                            symHeader(fileSyms, st + 1) + cap(body, TEXT_CAP), null));
+                    out.add(new Chunk(rel, meta[0], meta[1], id++, r[0] + 1, r[1],
+                            symHeader(fileSyms, r[0] + 1) + cap(body, TEXT_CAP), hash, null));
                 }
-                if (en == runEnd || out.size() >= STRUCT_MAX_CHUNKS) {
+                if (out.size() >= STRUCT_MAX_CHUNKS) {
                     break;
                 }
             }
@@ -388,19 +540,42 @@ public class VectorIndex {
         return out;
     }
 
-    private List<Chunk> windowChunks(String rel, String[] lines, List<SymbolIndex.Symbol> fileSyms, long[] meta) {
+    /**
+     * 滑窗分块：按「行数上限 + 字符预算」连续切块，区间首尾相接不留缝隙，
+     * 保证任意非空行至少落入一个 chunk（旧实现 join 40 行再 cap 500，第 13-30 行永远不被嵌入）。
+     * 纯空白段不成块（无检索价值）；单行超预算时该行独占一块，文本仍按 cap 截断但行号覆盖不丢。
+     */
+    private List<Chunk> windowChunks(String rel, String[] lines, List<SymbolIndex.Symbol> fileSyms,
+                                     long[] meta, String hash) {
         List<Chunk> out = new ArrayList<>();
         int id = 0;
-        for (int start = 0; start < lines.length; start += STRIDE_LINES) {
-            int end = Math.min(lines.length, start + WINDOW_LINES);
-            String body = join(lines, start, end).strip();
+        for (int[] r : budgetRanges(lines, 0, lines.length, WINDOW_LINES, TEXT_CAP)) {
+            String body = join(lines, r[0], r[1]).strip();
             if (!body.isEmpty()) {
-                out.add(new Chunk(rel, meta[0], meta[1], id++, start + 1,
-                        symHeader(fileSyms, start + 1) + cap(body, TEXT_CAP), null));
+                out.add(new Chunk(rel, meta[0], meta[1], id++, r[0] + 1, r[1],
+                        symHeader(fileSyms, r[0] + 1) + cap(body, TEXT_CAP), hash, null));
             }
-            if (end == lines.length) {
-                break;
+        }
+        return out;
+    }
+
+    /** 把 [from,to) 按「最大行数 + 字符预算」切成连续子区间：步长即上一块实际覆盖的终点，行覆盖无缝隙。 */
+    private static List<int[]> budgetRanges(String[] lines, int from, int to, int maxLines, int charCap) {
+        List<int[]> out = new ArrayList<>();
+        int start = from;
+        while (start < to) {
+            int end = start;
+            int chars = 0;
+            while (end < to && end - start < maxLines) {
+                int len = lines[end].length() + 1;
+                if (chars > 0 && chars + len > charCap) {
+                    break;
+                }
+                chars += len;
+                end++;
             }
+            out.add(new int[]{start, end});
+            start = end;
         }
         return out;
     }
@@ -421,7 +596,7 @@ public class VectorIndex {
     }
 
     private static String join(String[] lines, int from, int to) {
-        return String.join("\n", java.util.Arrays.asList(lines).subList(from, Math.min(to, lines.length)));
+        return String.join("\n", Arrays.asList(lines).subList(from, Math.min(to, lines.length)));
     }
 
     private static String cap(String body, int limit) {
@@ -506,7 +681,12 @@ public class VectorIndex {
     }
 
     private static Chunk withVec(Chunk c, float[] vec) {
-        return new Chunk(c.path(), c.mtime(), c.size(), c.chunkId(), c.line(), c.text(), vec);
+        return new Chunk(c.path(), c.mtime(), c.size(), c.chunkId(), c.line(), c.endLine(), c.text(), c.hash(), vec);
+    }
+
+    /** 内容 hash 未变时复用旧向量，仅刷新 mtime/size 元数据。 */
+    private static Chunk withMeta(Chunk c, long[] meta) {
+        return new Chunk(c.path(), meta[0], meta[1], c.chunkId(), c.line(), c.endLine(), c.text(), c.hash(), c.vec());
     }
 
     private static String append(String note, String more) {
@@ -523,7 +703,9 @@ public class VectorIndex {
             o.put("size", c.size());
             o.put("chunk_id", c.chunkId());
             o.put("line", c.line());
+            o.put("end_line", c.endLine());
             o.put("text", c.text());
+            o.put("hash", c.hash());
             List<Float> vec = new ArrayList<>(c.vec().length);
             for (float v : c.vec()) {
                 vec.add(v);
@@ -590,12 +772,15 @@ public class VectorIndex {
                 for (int i = 0; i < vl.size(); i++) {
                     vec[i] = vl.get(i) instanceof Number n ? n.floatValue() : 0f;
                 }
+                int lineNo = o.get("line") instanceof Number n ? n.intValue() : 1;
                 chunks.add(new Chunk(path,
                         o.get("mtime") instanceof Number n ? n.longValue() : 0L,
                         o.get("size") instanceof Number n ? n.longValue() : 0L,
                         o.get("chunk_id") instanceof Number n ? n.intValue() : 0,
-                        o.get("line") instanceof Number n ? n.intValue() : 1,
-                        o.get("text") instanceof String s ? s : "", vec));
+                        lineNo,
+                        o.get("end_line") instanceof Number n ? n.intValue() : lineNo,
+                        o.get("text") instanceof String s ? s : "",
+                        o.get("hash") instanceof String s ? s : "", vec));
             }
             return new Snapshot(List.copyOf(chunks), Map.copyOf(files), embedder, builtAt, null, "");
         } catch (Exception e) {

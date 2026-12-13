@@ -28,7 +28,8 @@ codeagent:
   # 仅当模型窗口未知时兜底；压缩/拒绝阈值与占用百分比都以当前模型 context_window 为准
   context-window: 128000
   keep-recent: 6
-  compact-evict-ratio: 0.70
+  # 0.55 起淘汰（原 0.70）：早一点把旧读取/检索结果摘要化，减少每轮重发的正文
+  compact-evict-ratio: 0.55
   compact-summary-ratio: 0.85
   compact-reject-ratio: 0.95
   approval-timeout-ms: 300000
@@ -38,10 +39,9 @@ codeagent:
   max-worktrees: 5
   max-subagents: 5
   max-subagent-depth: 2
-  # 金额不硬停；每跨一个整元只做提醒。hard-cost > 0 时才会摘工具强制收敛（0=关闭）
-  session-hard-cost: 0
-  # auto 模型路由：累计金额到该值后，能力档（规划/只读定位/修复）也改用窗口够用的最便宜模型（0=不降档）
-  auto-downgrade-cost: 5
+  # 金额兜底闸：每跨一个整元提醒；累计到该值（CNY 口径）才摘工具强制收敛。
+  # 100 是失控保护网，不是预算目标——正常长任务（实测单会话可达 ¥50+）不该被拦腰打断。
+  session-hard-cost: 100
   headless: false
   # 新建会话缺省权限模式：ASK=兜底询问 / AUTO=免兜底询问（deny 与高危仍生效）
   default-mode: ${CODEAGENT_DEFAULT_MODE:ASK}

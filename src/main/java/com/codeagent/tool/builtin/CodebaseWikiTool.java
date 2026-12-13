@@ -1,16 +1,21 @@
 package com.codeagent.tool.builtin;
 
+import com.codeagent.index.IndexFiles;
 import com.codeagent.index.ModuleIndex;
 import com.codeagent.index.WikiPlan;
 import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import com.codeagent.util.Json;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
@@ -21,6 +26,11 @@ import java.util.StringJoiner;
  */
 @Component
 public class CodebaseWikiTool implements Tool {
+
+    /** 事实过期标注：权威事实被每轮注入且优先于检索结论，源码变更后必须显式降级为线索。 */
+    private static final String STALE_MARK = "[过期·源码已变更，仅作线索] ";
+    /** 事实基线记录：{facts_sig, ws_sig}，落在 .codeagent 下（该目录不入索引，不影响指纹）。 */
+    private static final String BASELINE_FILE = "wiki-facts-baseline.json";
 
     private final ModuleIndex modules;
 
@@ -66,6 +76,8 @@ public class CodebaseWikiTool implements Tool {
             return ToolResult.ok("[CodebaseWiki] 未识别到模块（工作区可能为空或只有根级文件）。");
         }
         WikiPlan.Plan plan = WikiPlan.load(ws);
+        // 事实新鲜度：对比「事实定稿时的工作区指纹」与当前源码 mtime/size 摘要，过期则标注降级为线索
+        boolean stale = factsStale(ws, plan.facts());
         cards = WikiPlan.order(cards, plan);
         StringBuilder md = new StringBuilder();
         md.append("# 代码库百科\n\n");
@@ -77,7 +89,7 @@ public class CodebaseWikiTool implements Tool {
         if (!plan.facts().isEmpty()) {
             md.append("## 权威事实（用户维护，原样保留）\n\n");
             for (String f : plan.facts()) {
-                md.append("- ").append(f).append('\n');
+                md.append("- ").append(stale ? STALE_MARK + f : f).append('\n');
             }
             md.append('\n');
         }
@@ -119,9 +131,82 @@ public class CodebaseWikiTool implements Tool {
             path = file.toString();
         } catch (Exception e) {
             return ToolResult.ok("[CodebaseWiki] 百科内容已生成但落盘失败：" + e.getMessage() + "\n\n"
-                    + brief(cards));
+                    + brief(cards) + staleFactsSuffix(stale, plan));
         }
-        return ToolResult.ok("[CodebaseWiki] 已生成 " + path + "\n\n" + brief(cards));
+        return ToolResult.ok("[CodebaseWiki] 已生成 " + path + "\n\n" + brief(cards) + staleFactsSuffix(stale, plan));
+    }
+
+    /** 过期事实随工具返回文本带标注（不改 AgentLoop 注入链路，标注在工具侧完成）。 */
+    private static String staleFactsSuffix(boolean stale, WikiPlan.Plan plan) {
+        if (!stale || plan.facts().isEmpty()) {
+            return "";
+        }
+        return "\n\n" + STALE_MARK + "以下权威事实定稿后源码已变更，仅作线索，请以当前代码为准：\n- "
+                + String.join("\n- ", plan.facts());
+    }
+
+    /**
+     * 事实新鲜度判定：基线记录事实内容指纹 + 当时的工作区指纹。
+     * 事实被用户编辑过 → 重新定基线（不算过期）；事实未变但源码指纹变了 → 过期。
+     * 基线缺失/指纹不可算时按新鲜处理，避免误报。
+     */
+    private static boolean factsStale(Path ws, List<String> facts) {
+        if (facts.isEmpty()) {
+            return false;
+        }
+        String factsSig = sha256(String.join("\n", facts));
+        String wsSig = workspaceFingerprint(ws);
+        if (factsSig.isEmpty() || wsSig.isEmpty()) {
+            return false;
+        }
+        Path baseline = ws.resolve(".codeagent").resolve(BASELINE_FILE);
+        try {
+            if (Files.isRegularFile(baseline)) {
+                Map<String, Object> m = Json.readMap(Files.readString(baseline));
+                if (factsSig.equals(m.get("facts_sig")) && m.get("ws_sig") instanceof String oldWs) {
+                    return !wsSig.equals(oldWs);
+                }
+            }
+            Map<String, Object> rec = new LinkedHashMap<>();
+            rec.put("facts_sig", factsSig);
+            rec.put("ws_sig", wsSig);
+            Files.createDirectories(baseline.getParent());
+            Files.writeString(baseline, Json.write(rec));
+        } catch (Exception ignored) {
+            // 基线读写失败按新鲜处理，百科生成不受影响
+        }
+        return false;
+    }
+
+    /** 工作区指纹：可索引文件的 路径+mtime+size 摘要；源码任何改动都会改变指纹。 */
+    private static String workspaceFingerprint(Path ws) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (Path f : IndexFiles.collect(ws)) {
+                md.update(ws.relativize(f).toString().getBytes(StandardCharsets.UTF_8));
+                md.update((Files.getLastModifiedTime(f).toMillis() + ":" + Files.size(f))
+                        .getBytes(StandardCharsets.UTF_8));
+            }
+            return hex(md.digest());
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String sha256(String s) {
+        try {
+            return hex(MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String hex(byte[] d) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : d) {
+            sb.append(String.format("%02x", b));
+        }
+        return sb.toString();
     }
 
     /** 知识预干预入口：从当前模块索引起草计划模板；已有计划不覆盖，提示直接编辑。 */

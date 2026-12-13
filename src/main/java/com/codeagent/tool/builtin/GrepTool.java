@@ -41,13 +41,19 @@ public class GrepTool implements Tool {
                         "-n", Schemas.prop("boolean", "显示行号"),
                         "-C", Schemas.prop("integer", "上下文行数"),
                         "multiline", Schemas.prop("boolean", "跨行匹配，按整文件读入，限 2MB"),
-                        "head_limit", Schemas.prop("integer", "默认 250")),
+                        "head_limit", Schemas.prop("integer", "默认 100")),
                 List.of("pattern"));
     }
 
     @Override
     public boolean readOnly() {
         return true;
+    }
+
+    /** 检索结果上限：命中行原文进历史后每轮重发，12k 字符足够定位，余量靠收窄 pattern。 */
+    @Override
+    public int resultLimit() {
+        return 12_000;
     }
 
     @Override
@@ -84,7 +90,7 @@ public class GrepTool implements Tool {
                 return ToolResult.fail("glob 语法非法：" + globPattern + "，原因 " + e.getMessage());
             }
         }
-        int headLimit = ReadFileTool.intArg(args, "head_limit", 250);
+        int headLimit = ReadFileTool.intArg(args, "head_limit", 100);
         int context = ReadFileTool.intArg(args, "-C", 0);
         boolean lineNo = ReadFileTool.boolArg(args, "-n", true);
         if (!multiline) {

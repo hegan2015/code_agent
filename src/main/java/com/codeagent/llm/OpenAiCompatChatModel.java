@@ -313,6 +313,7 @@ public class OpenAiCompatChatModel implements ChatModel {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", name);
         body.put("messages", msgs);
+        // auto/off 一律不发送 reasoning_effort：auto 跟随模型/全局默认档，off 显式关闭，都不该覆盖服务端默认
         if (!reasoningEffort.isBlank() && !"auto".equalsIgnoreCase(reasoningEffort)
                 && !"off".equalsIgnoreCase(reasoningEffort)) {
             body.put("reasoning_effort", reasoningEffort.toLowerCase());

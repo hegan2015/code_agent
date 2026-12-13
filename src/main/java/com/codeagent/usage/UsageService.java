@@ -1,6 +1,7 @@
 package com.codeagent.usage;
 
 import com.codeagent.config.AppProps;
+import com.codeagent.context.PricingTable;
 import com.codeagent.util.Json;
 import org.springframework.stereotype.Component;
 
@@ -26,13 +27,15 @@ public class UsageService {
     private static final long CACHE_MS = 60_000L;
 
     private final AppProps props;
+    private final PricingTable pricing;
     private final Map<String, Cached> cache = new ConcurrentHashMap<>();
 
     private record Cached(long at, Map<String, Object> value) {
     }
 
-    public UsageService(AppProps props) {
+    public UsageService(AppProps props, PricingTable pricing) {
         this.props = props;
+        this.pricing = pricing;
     }
 
     public Map<String, Object> summary(int days) {
@@ -54,8 +57,12 @@ public class UsageService {
         Map<String, long[]> toolCalls = new LinkedHashMap<>();
         Map<String, long[]> toolChars = new LinkedHashMap<>();
         Map<String, Integer> reads = new LinkedHashMap<>();
+        Map<String, Double> costByCurrency = new LinkedHashMap<>();
         long[] totals = new long[8];
-        double totalCost = 0;
+        double totalCny = 0;
+        double unconverted = 0;
+        double fx = pricing == null ? 0 : pricing.fxUsdCny();
+        boolean anyConverted = false;
 
         for (Path f : jsonlFiles(root)) {
             try {
@@ -114,6 +121,9 @@ public class UsageService {
                         if (r.get("cost_total") instanceof Number cost) {
                             s.cost = Math.max(s.cost, cost.doubleValue());
                         }
+                        if (r.get("currency") instanceof String cur && !cur.isBlank()) {
+                            s.currency = cur;
+                        }
                     }
                     default -> {
                     }
@@ -122,7 +132,6 @@ public class UsageService {
             if (s.turns == 0 && s.toolCalls == 0) {
                 continue;
             }
-            sessions.add(s.row());
             totals[0]++;
             totals[1] += s.turns;
             totals[2] += s.rounds;
@@ -130,10 +139,31 @@ public class UsageService {
             totals[4] += s.completion;
             totals[6] += s.toolCalls;
             totals[7] += s.hit;
-            totalCost += s.cost;
+            String cur = s.currency != null ? s.currency
+                    : (pricing == null ? null : pricing.legacyCurrency());
+            s.currency = cur;
+            costByCurrency.merge(cur == null ? "UNKNOWN" : cur, s.cost, Double::sum);
+            /* 与 /cost 展示口径一致：USD 按 fx_usd_cny 折算后相加；
+               MIXED 缺少分币种明细时不硬凑，单列「未折算」而不是混进总额。 */
+            if ("USD".equals(cur) && fx > 0) {
+                s.displayCost = s.cost * fx;
+                anyConverted = true;
+            } else if ("CNY".equals(cur)) {
+                s.displayCost = s.cost;
+            } else {
+                s.displayCost = null;
+            }
+            if (s.displayCost == null) {
+                unconverted += s.cost;
+            } else {
+                totalCny += s.displayCost;
+            }
+            // row() 是快照：必须在币种与折算金额算完之后再取，否则 display_cost 永远不进结果
+            sessions.add(s.row());
         }
         sessions.sort(Comparator.comparingDouble((Map<String, Object> m) ->
-                ((Number) m.get("cost")).doubleValue()).reversed());
+                m.get("display_cost") instanceof Number n ? n.doubleValue()
+                        : ((Number) m.get("cost")).doubleValue()).reversed());
 
         long prompt = totals[3];
         long hit = totals[7];
@@ -149,11 +179,20 @@ public class UsageService {
         t.put("completion_tokens", totals[4]);
         t.put("in_out_ratio", totals[4] == 0 ? null : Math.round(prompt * 10.0 / totals[4]) / 10.0);
         t.put("cache_hit_rate", prompt == 0 ? null : Math.round((double) hit * 1000 / prompt) / 1000.0);
-        t.put("cost", Math.round(totalCost * 1_000_000d) / 1_000_000d);
+        t.put("cost", Math.round(totalCny * 1_000_000d) / 1_000_000d);
+        t.put("cost_currency", "CNY");
+        Map<String, Object> byCur = new LinkedHashMap<>();
+        costByCurrency.forEach((k, v) -> byCur.put(k, Math.round(v * 1_000_000d) / 1_000_000d));
+        t.put("cost_by_currency", byCur);
+        t.put("cost_unconverted", Math.round(unconverted * 1_000_000d) / 1_000_000d);
+        if (anyConverted) {
+            t.put("fx_usd_cny", fx);
+        }
         t.put("tool_calls", totals[6]);
         t.put("tool_result_chars", totals[5]);
-        t.put("cost_basis", "金额为各会话 /cost 累计值之和（会话计价币种，未跨币种折算）；"
-                + "token 与工具计数按轨迹事件求和");
+        t.put("cost_basis", "金额为各会话 /cost 累计值之和，USD 按 fx_usd_cny 折算为 CNY 后相加"
+                + "（与 /cost 展示口径一致，底层轨迹不回写）；无法折算的部分单列 cost_unconverted，"
+                + "cost_by_currency 为折算前的原币金额；token 与工具计数按轨迹事件求和");
         out.put("totals", t);
         out.put("top_tools", top(toolCalls, 10));
         out.put("top_read_files", reads.entrySet().stream()
@@ -177,16 +216,19 @@ public class UsageService {
                 .toList();
     }
 
+    /** args 在轨迹里可能是对象也可能是 JSON 字符串（不同版本写入形态），两种都要能取到 path。 */
     private static String arg(Object raw, String key) {
-        if (!(raw instanceof String s) || s.isBlank()) {
-            return null;
+        Object v = null;
+        if (raw instanceof Map<?, ?> m) {
+            v = m.get(key);
+        } else if (raw instanceof String s && !s.isBlank()) {
+            try {
+                v = Json.readMap(s).get(key);
+            } catch (Exception e) {
+                return null;
+            }
         }
-        try {
-            Object v = Json.readMap(s).get(key);
-            return v instanceof String str ? str : null;
-        } catch (Exception e) {
-            return null;
-        }
+        return v instanceof String str && !str.isBlank() ? str : null;
     }
 
     private static long num(Object o) {
@@ -221,6 +263,8 @@ public class UsageService {
         long toolChars;
         long subagents;
         double cost;
+        String currency;
+        Double displayCost;
 
         Session(String id) {
             this.id = id;
@@ -236,6 +280,8 @@ public class UsageService {
             m.put("completion_tokens", completion);
             m.put("cache_hit_rate", prompt == 0 ? null : Math.round((double) hit * 1000 / prompt) / 1000.0);
             m.put("cost", Math.round(cost * 1_000_000d) / 1_000_000d);
+            m.put("currency", currency);
+            m.put("display_cost", displayCost == null ? null : Math.round(displayCost * 1_000_000d) / 1_000_000d);
             m.put("compressions", compressions);
             m.put("tool_calls", toolCalls);
             m.put("tool_result_chars", toolChars);

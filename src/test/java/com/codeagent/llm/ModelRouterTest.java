@@ -42,7 +42,7 @@ class ModelRouterTest {
         cost = new CostAccountant(new PricingTable(props));
         catalog = mock(ModelCatalog.class);
         when(catalog.strongDefault()).thenReturn("strong");
-        router = new ModelRouter(catalog, cost, props, new ModelHealth(), new ModelProfile(props));
+        router = new ModelRouter(catalog, cost, new ModelHealth(), new ModelProfile(props));
     }
 
     private static ModelRouter.Candidate cand(String name, double est, Integer measured) {
@@ -250,19 +250,18 @@ class ModelRouterTest {
     }
 
     @Test
-    void capabilityRouteAlsoDowngradesAfterAutoDowngradeLine() {
+    void capabilityRouteIgnoresAccumulatedSpend() {
         AgentSession s = new AgentSession("s11", temp, ModelCatalog.AUTO);
         when(catalog.describe()).thenReturn(List.of(
                 model("cheap", 128000, true, 1, 2),
                 model("strong", 128000, true, 100, 300)));
         when(catalog.strongModel()).thenReturn("strong");
-        props.setAutoDowngradeCost(0.01);
         cost.record(s, "strong", new Usage(100000, 1000, 0, 100000, true), "turn");
 
         ModelRouter.Decision d = router.routeReadOnly(s, 1000, Set.of());
 
-        assertThat(d.model()).isEqualTo("cheap");
-        assertThat(d.reason()).contains("自动降档线").contains("只读定位");
+        assertThat(d.model()).isEqualTo("strong");
+        assertThat(d.reason()).contains("只读定位").doesNotContain("降档");
     }
 
     @Test

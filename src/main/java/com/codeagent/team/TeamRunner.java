@@ -1,5 +1,6 @@
 package com.codeagent.team;
 
+import com.codeagent.agent.AgentEventListener;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.agent.SessionManager;
@@ -41,6 +42,8 @@ public class TeamRunner {
     private final Map<String, Integer> sentCount = new ConcurrentHashMap<>();
     private final Map<String, Integer> fingerprints = new ConcurrentHashMap<>();
     private final Map<String, Boolean> terminated = new ConcurrentHashMap<>();
+    /** 每成员一个轮次边界查闸订阅；团队终止时摘除，避免泄漏与重复触发。 */
+    private final Map<String, Map<String, AgentEventListener>> budgetWatchers = new ConcurrentHashMap<>();
 
     public TeamRunner(TeamLoader loader, TeamOwnership ownership, SessionManager sessions,
                       SessionEventBus bus, ModelCatalog models,
@@ -83,6 +86,15 @@ public class TeamRunner {
             ms.extra.put("readonly_memory", true);
             ms.extra.put("max_rounds", 30);
             sessions.register(ms);
+            // 金额/token 闸每轮查：只在成员整轮结束后查，单个长轮就能在闸反应过来之前烧穿预算。
+            // budget 事件每轮组上下文时发出，超闸即 close 中断该成员（及其余成员）并向父层回执说明
+            AgentEventListener watcher = (event, payload) -> {
+                if ("budget".equals(event) || "result".equals(event)) {
+                    checkBudget(teamId);
+                }
+            };
+            budgetWatchers.computeIfAbsent(teamId, k -> new ConcurrentHashMap<>()).put(m.name(), watcher);
+            bus.subscribe(ms.id, watcher);
             roster.put(m.name(), ms);
             owns.put(m.name(), m.owns());
         }
@@ -213,12 +225,16 @@ public class TeamRunner {
             return out;
         }
         terminated.put(teamId, true);
+        Map<String, AgentEventListener> watchers = budgetWatchers.remove(teamId);
         List<Map<String, Object>> summary = new ArrayList<>();
         long tokens = 0;
         double money = 0;
         for (Map.Entry<String, AgentSession> e : members.get(teamId).entrySet()) {
             AgentSession s = e.getValue();
             s.interruptRequested.set(true);
+            if (watchers != null && watchers.get(e.getKey()) != null) {
+                bus.unsubscribe(s.id, watchers.get(e.getKey()));
+            }
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("member", e.getKey());
             row.put("rounds", s.rounds.get());

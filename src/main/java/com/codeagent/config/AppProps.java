@@ -13,7 +13,7 @@ public class AppProps {
     private int maxRounds = 1000;
     private int contextWindow = 128000;
     private int keepRecent = 6;
-    private double compactEvictRatio = 0.70;
+    private double compactEvictRatio = 0.55;
     private double compactSummaryRatio = 0.85;
     private double compactRejectRatio = 0.95;
     private long approvalTimeoutMs = 300_000;
@@ -32,8 +32,6 @@ public class AppProps {
     private int maxSubagents = 5;
     private int maxSubagentDepth = 2;
     private double sessionHardCost = -1;
-    /** auto 路由的降档线：会话累计金额达到该值后改用最便宜可用模型；0 = 不降档。 */
-    private double autoDowngradeCost = 0;
     private boolean headless = false;
     private String defaultMode = "ASK";
     /** ASK 模式下工作区内 L1 写入（可回滚的文件改动）是否免询问；false 恢复逐条询问。 */
@@ -238,14 +236,6 @@ public class AppProps {
 
     public void setSessionHardCost(double v) {
         this.sessionHardCost = v;
-    }
-
-    public double getAutoDowngradeCost() {
-        return autoDowngradeCost;
-    }
-
-    public void setAutoDowngradeCost(double v) {
-        this.autoDowngradeCost = v;
     }
 
     public boolean isHeadless() {

@@ -257,18 +257,26 @@ public class SessionManager {
         return ack;
     }
 
-    private void runTurns(AgentSession s, String first) {
-        runTurns(s, first, List.of());
+    private void runTurns(AgentSession s, String first, List<String> firstImages) {
+        runTurns(s, first, firstImages, false);
     }
 
-    private void runTurns(AgentSession s, String first, List<String> firstImages) {
+    /** internal=true 的首条输入是系统注入（回执）：以 internal 开轮，不进需求原文档案。 */
+    private void runTurns(AgentSession s, String first, List<String> firstImages, boolean firstInternal) {
         String next = first;
         List<String> nextImages = firstImages;
+        boolean nextInternal = firstInternal;
         while (next != null && !s.cancelled.get()) {
-            loop.getObject().run(s, next, nextImages);
+            if (nextInternal) {
+                loop.getObject().run(s, next, nextImages, true);
+            } else {
+                loop.getObject().run(s, next, nextImages);
+            }
             AgentSession.UserInput queued = s.queue.poll();
             next = queued == null ? null : queued.text();
             nextImages = queued == null ? List.of() : queued.images();
+            // 队列里用户消息与回执混排：逐条按自身 internal 语义开轮，回执不能记成用户原话
+            nextInternal = queued != null && queued.internal();
             if (queued != null) {
                 emitDequeued(s, queued);
             }
@@ -289,7 +297,8 @@ public class SessionManager {
             bus.emit(s.id, "user_message", Map.of("text", text, "queued", false, "internal", true));
             pool.submit(() -> {
                 try {
-                    runTurns(s, text);
+                    // 回执是系统注入不是用户原话：internal 开轮，Requirements 档案不收
+                    runTurns(s, text, List.of(), true);
                 } finally {
                     s.endLoop();
                     pumpQueue(s);
@@ -317,7 +326,11 @@ public class SessionManager {
                         break;
                     }
                     emitDequeued(s, queued);
-                    loop.getObject().run(s, queued.text(), queued.images());
+                    if (queued.internal()) {
+                        loop.getObject().run(s, queued.text(), queued.images(), true);
+                    } else {
+                        loop.getObject().run(s, queued.text(), queued.images());
+                    }
                 }
             } finally {
                 s.endLoop();

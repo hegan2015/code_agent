@@ -24,8 +24,10 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -41,8 +43,8 @@ public class SubAgentRunner {
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SubAgentRunner.class);
 
-    /** 子任务结果性质。与父轮次的 ResultStatus 是两套枚举，不得复用（§2.8）。 */
-    public enum SubAgentStatus {completed, failed, timeout, cancelled}
+    /** 子任务结果性质。与父轮次的 ResultStatus 是两套枚举，不得复用（§2.8）。partial=跑完但回执未核实。 */
+    public enum SubAgentStatus {completed, failed, timeout, cancelled, partial}
 
     private final AppProps props;
     private final ObjectProvider<AgentLoop> loop;
@@ -62,6 +64,11 @@ public class SubAgentRunner {
     private static final long PROGRESS_MIN_MS = Math.max(0, envLong("CA_SUBAGENT_PROGRESS_MS", 200));
     /** 回执核对失败的自动修复轮数上限（同一子会话续跑，不新建任务）。 */
     private static final int RECEIPT_RETRY_LIMIT = 1;
+    /**
+     * 父会话未配金额闸（<=0）时子会话的独立默认上限（元）：子代理不能裸奔烧钱。
+     * 先用常量兜底，后续可配置化到 AppProps（配置文件不在本批改动范围）。
+     */
+    private static final double DEFAULT_CHILD_HARD_COST = 2.0;
     private final Map<String, Long> lastProgressAt = new ConcurrentHashMap<>();
 
     private static long envLong(String key, long fallback) {
@@ -174,7 +181,8 @@ public class SubAgentRunner {
         child.denyRules.addAll(parent.denyRules);
         child.askRules.addAll(parent.askRules);
         child.additionalDirectories.addAll(parent.additionalDirectories);
-        child.hardCost = parent.hardCost;
+        // 父有闸随父；父无闸（默认 0/-1）时子会话用独立默认上限，不继承「无闸」
+        child.hardCost = parent.hardCost > 0 ? parent.hardCost : DEFAULT_CHILD_HARD_COST;
         child.extra.put("max_rounds", 30);
         child.extra.put("readonly_memory", true);
         child.extra.put("subagent_start_ms", System.currentTimeMillis());
@@ -368,7 +376,9 @@ public class SubAgentRunner {
         String terminal = String.valueOf(summary.get("status"));
         String conclusion = String.valueOf(summary.getOrDefault("conclusion", ""));
         String error = failure != null ? failure : summary.get("error") instanceof String s ? s : null;
-        task.finish(terminal, conclusion, error, summary.get("changed_files") instanceof List<?> files ? files : List.of());
+        // 任务快照只认四态（AgentSession.finish）：partial 按 failed 展示，回执里保留 partial 与未核注明细
+        task.finish("partial".equals(terminal) ? "failed" : terminal, conclusion, error,
+                summary.get("changed_files") instanceof List<?> files ? files : List.of());
         emitProgress(owner, task, "done");
         lastProgressAt.remove(task.taskId);
         Map<String, Object> done = new LinkedHashMap<>();
@@ -386,9 +396,9 @@ public class SubAgentRunner {
                 "[子任务 " + task.taskId + " 回执]\n" + Json.write(summary));
     }
 
-    /** 只对有写权限且会被硬判失败的类型自动修复一次：回执有问题但子会话还能继续跑。 */
+    /** 回执核对失败自动修复一次：可写类型就地修正；explore/verify 只读也要重试（重述结论/补真实引用），仍失败降级。 */
     static boolean shouldRetryReceipt(String type, Map<String, Object> summary) {
-        if (!"general-purpose".equals(type)) {
+        if (!List.of("general-purpose", "explore", "verify").contains(type)) {
             return false;
         }
         if (!(summary.get("receipt_check") instanceof Map<?, ?> check)
@@ -533,7 +543,7 @@ public class SubAgentRunner {
     }
 
     @SuppressWarnings("unchecked")
-    private static void applyReceiptCheck(AgentSession.SubAgentTask task, Map<String, Object> summary) {
+    static void applyReceiptCheck(AgentSession.SubAgentTask task, Map<String, Object> summary) {
         Object raw = summary.get("receipt_check");
         if (!(raw instanceof Map<?, ?> check) || Boolean.TRUE.equals(check.get("ok"))) {
             return;
@@ -547,16 +557,21 @@ public class SubAgentRunner {
         if (issues.isEmpty()) {
             return;
         }
+        boolean readonly = "explore".equals(task.type) || "verify".equals(task.type);
         if ("general-purpose".equals(task.type)) {
             summary.put("status", "failed");
             summary.put("error", "子 Agent 回执核对未通过：" + String.join("；", issues));
+        } else if (readonly) {
+            // 只读子任务无法就地修正：降 partial 并标未核实，父层不得把其结论当已核实证据使用
+            summary.put("status", SubAgentStatus.partial.name());
+            summary.put("error", "子 Agent 回执核对未通过（结论未核实）：" + String.join("；", issues));
         }
         List<Object> open = new ArrayList<>();
         if (summary.get("open_questions") instanceof List<?> l) {
             open.addAll(l);
         }
         for (String issue : issues) {
-            open.add("回执核对：" + issue);
+            open.add((readonly ? "回执核对（未核实）：" : "回执核对：") + issue);
         }
         summary.put("open_questions", open);
     }
@@ -656,11 +671,74 @@ public class SubAgentRunner {
         return out;
     }
 
-    private void attachReceipt(Map<String, Object> summary, AgentSession child) {
+    /**
+     * 回执核对 = 落盘实证 + 轨迹核对：模型二次复述的 changed_files/citations 不得超出
+     * 子会话真实轨迹（写快照/读取台账/焦点文件），差集一律标「未核实」并计入核对失败，
+     * 防止摘要模型凭正文想象出改动与引用。
+     */
+    @SuppressWarnings("unchecked")
+    void attachReceipt(Map<String, Object> summary, AgentSession child) {
         long startMs = child.extra.get("subagent_start_ms") instanceof Number n ? n.longValue() : 0L;
         List<?> changed = summary.get("changed_files") instanceof List<?> l ? l : List.of();
         List<?> citations = summary.get("citations") instanceof List<?> l ? l : List.of();
-        summary.put("receipt_check", receiptCheck(child.workspace, child.id, startMs, changed, citations));
+        Map<String, Object> check = receiptCheck(child.workspace, child.id, startMs, changed, citations);
+        Set<String> touched = trajectoryPaths(child);
+        List<String> issues = new ArrayList<>((List<String>) check.get("issues"));
+        for (Object o : changed) {
+            String path = declaredPath(o);
+            if (path != null && !path.isBlank() && !path.startsWith("http")
+                    && !touched.contains(normPath(child, path))) {
+                issues.add("未核实：声明改动不在子会话真实轨迹中：" + path);
+            }
+        }
+        for (Object o : citations) {
+            if (o instanceof Map<?, ?> m && m.get("file") != null) {
+                String file = String.valueOf(m.get("file")).trim();
+                if (!file.isBlank() && !touched.contains(normPath(child, file))) {
+                    issues.add("未核实：引用文件不在子会话真实轨迹中：" + file);
+                }
+            }
+        }
+        check.put("issues", issues);
+        check.put("ok", issues.isEmpty());
+        summary.put("receipt_check", check);
+    }
+
+    private static String declaredPath(Object o) {
+        if (o instanceof Map<?, ?> m) {
+            return m.get("path") == null ? null : String.valueOf(m.get("path")).trim();
+        }
+        return o instanceof String s ? s.trim() : null;
+    }
+
+    /** 子会话真实动过/读过的文件：本轮写快照 + 读取台账/焦点（工具调用留下的痕迹）。 */
+    private static Set<String> trajectoryPaths(AgentSession child) {
+        Set<String> out = new LinkedHashSet<>();
+        for (Map<String, Object> f : child.turnFiles) {
+            if (f.get("path") instanceof String p) {
+                out.add(normPath(child, p));
+            }
+        }
+        for (String p : child.readLedger.keySet()) {
+            out.add(normPath(child, p));
+        }
+        for (String p : child.focusFiles) {
+            out.add(normPath(child, p));
+        }
+        for (String p : child.readState.keySet()) {
+            out.add(normPath(child, p));
+        }
+        return out;
+    }
+
+    /** 轨迹与声明的路径统一成工作区相对口径，绝对路径/反斜杠/./ 前缀都不算差异。 */
+    private static String normPath(AgentSession child, String p) {
+        String t = p.replace('\\', '/');
+        String root = child.root().toString().replace('\\', '/');
+        if (t.startsWith(root + "/")) {
+            t = t.substring(root.length() + 1);
+        }
+        return t.replaceFirst("^\\./", "");
     }
 
     /** 收尾副作用只在全部尝试结束后做一次：worktree 结算、成本归集父层、token 单列。 */

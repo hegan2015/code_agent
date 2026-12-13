@@ -11,8 +11,11 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /** 可索引文件筛选：文本扩展名白名单 + 跳过构建目录 + 大小上限 + 二进制探测，向量与字面召回共用。 */
@@ -20,7 +23,8 @@ public final class IndexFiles {
 
     public static final Set<String> SKIP_DIRS = Set.of(".git", ".codeagent", "node_modules", "target", "build", "dist");
     public static final long MAX_FILE_BYTES = 200 * 1024L;
-    public static final int MAX_FILES = 4000;
+    /** 文件数上限：贴边时先按价值排序再截断，保留实现源码而不是遍历序碰运气的文件。 */
+    public static final int MAX_FILES = 8000;
 
     private static final Set<String> TEXT_EXT = Set.of(
             "java", "js", "jsx", "ts", "tsx", "py", "md", "json", "xml", "yml", "yaml",
@@ -40,6 +44,14 @@ public final class IndexFiles {
 
     /** 收集工作区内可索引文件（确定性顺序），超过 MAX_FILES 截断。 */
     public static List<Path> collect(Path root) {
+        return collect(root, MAX_FILES);
+    }
+
+    /**
+     * 先全量收集再「按价值排序后截断」：旧实现遍历序到 MAX_FILES 就 TERMINATE，
+     * 贴边时静默丢掉排在后面的高价值实现文件。优先级 src/main 实现 &gt; 其他源码 &gt; 测试 &gt; 文档。
+     */
+    static List<Path> collect(Path root, int maxFiles) {
         List<Path> out = new ArrayList<>();
         try {
             Files.walkFileTree(root, new SimpleFileVisitor<>() {
@@ -51,9 +63,6 @@ public final class IndexFiles {
 
                 @Override
                 public FileVisitResult visitFile(Path file, BasicFileAttributes a) {
-                    if (out.size() >= MAX_FILES) {
-                        return FileVisitResult.TERMINATE;
-                    }
                     if (a.size() <= MAX_FILE_BYTES && isTextName(file.getFileName().toString()) && !looksBinary(file)) {
                         out.add(file);
                     }
@@ -68,8 +77,34 @@ public final class IndexFiles {
         } catch (Exception ignored) {
             // 遍历失败按已收集部分处理，索引/检索尽力而为
         }
-        out.sort(Path::compareTo);
-        return out;
+        // 预计算优先级避免比较器里反复 relativize；同优先级内按路径排序保证确定性
+        Map<Path, Integer> pri = new HashMap<>();
+        for (Path p : out) {
+            pri.put(p, priority(root, p));
+        }
+        out.sort(Comparator.comparingInt((Path p) -> pri.get(p)).thenComparing(Path::compareTo));
+        return out.size() > maxFiles ? new ArrayList<>(out.subList(0, maxFiles)) : out;
+    }
+
+    /** 截断优先级：0=src/main 实现，1=其他源码，2=测试，3=文档。 */
+    static int priority(Path root, Path f) {
+        String rel = root.relativize(f).toString().replace('\\', '/').toLowerCase(Locale.ROOT);
+        String name = f.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (rel.startsWith("src/main/") || rel.contains("/src/main/")) {
+            return 0;
+        }
+        boolean test = rel.startsWith("src/test/") || rel.contains("/src/test/")
+                || rel.startsWith("test/") || rel.startsWith("tests/")
+                || rel.contains("/test/") || rel.contains("/tests/")
+                || name.endsWith("test.java") || name.endsWith("test.ts") || name.endsWith("test.tsx")
+                || name.endsWith("test.js") || name.endsWith("_test.go") || name.endsWith("_test.py")
+                || name.startsWith("test_");
+        if (test) {
+            return 2;
+        }
+        boolean doc = rel.startsWith("docs/") || rel.startsWith("doc/") || rel.contains("/docs/")
+                || name.endsWith(".md") || name.endsWith(".txt");
+        return doc ? 3 : 1;
     }
 
     public static boolean looksBinary(Path f) {

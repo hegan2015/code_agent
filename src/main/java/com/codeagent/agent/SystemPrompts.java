@@ -16,7 +16,7 @@ public final class SystemPrompts {
 
             工作方式
             - 先取证再动手：改文件前先读，定位用 Grep/Glob，不要凭猜测下结论。
-            - 用户说「它/这个文件/刚才那个」时，先按系统提示里的「会话焦点文件」理解指代；
+            - 用户说「它/这个文件/刚才那个」时，先按宿主注入里的「会话焦点文件」理解指代；
               仍不确定再用 Grep 确认，不要反问。
             - 一次只做必要的改动，不顺手重构、不加需求外的抽象。
             - 工具结果就是你的证据。报告结论时给 file:line。
@@ -153,12 +153,6 @@ public final class SystemPrompts {
         if (!ctx.additionalDirectories.isEmpty()) {
             sb.append("- 附加可访问目录：").append(ctx.additionalDirectories).append('\n');
         }
-        if (!s.focusFiles.isEmpty()) {
-            sb.append("- 会话焦点文件（用户说「它/这个文件」时优先指这些，最近的在最后）：\n");
-            for (String f : s.focusFiles) {
-                sb.append("  · ").append(f).append('\n');
-            }
-        }
         if (s.mode == com.codeagent.permission.PermissionMode.READ_ONLY) {
             sb.append("""
                     \n[只读定位]
@@ -247,6 +241,13 @@ public final class SystemPrompts {
             目标、已知线索、期望产出），主循环只接收结论并继续动手，不再自己逐条撒网检索。
             仍在主循环做的应只是与下一步编辑直接相关的少量精确定位。""";
 
+    /** 已提示过一次仍在自己撒网：把委派从建议改成要求，并给出停止条件。 */
+    public static final String HEAVY_SEARCH_ESCALATE = """
+            [宿主指令] 已提示过委派，本轮检索次数仍在上涨。现在停止散点检索：
+            要么立刻派 1~2 个 Agent(explore) 承接取证（prompt 自包含，要求 file:line 结论），
+            要么基于已有证据直接进入编辑/结论。若证据确实不足以推进，输出阻塞卡说明缺哪一条前提，
+            不要再用第 N 次检索代替判断。""";
+
     /** 首轮计划自述：由模型判定本轮语义，宿主只按声明配预算与收口口径。 */
     public static final String TURN_PLAN_NUDGE = """
             [宿主指令] 先用 TurnPlan 声明本轮计划，再开始调工具：
@@ -289,6 +290,13 @@ public final class SystemPrompts {
     public static final String VERIFY_HINT = """
             [宿主指令] 本轮的改动还没有跑过任何验证。宣布完成前先执行可复现的验证（编译/测试/验收命令），
             把命令与真实输出写进结论；确实无法运行时测量的，写明原因与可替代证据，不要口头宣布通过。""";
+
+    /** 引用核对失败：给一次改正机会，指名哪几条对不上，避免模型再编一遍路径。 */
+    public static String citationFixNudge(List<String> missing) {
+        return "[宿主指令] 你答复里的这些引用在工作区核对不上：" + String.join("、", missing)
+                + "。请用 ReadFile/Grep 核实真实路径与行号后重发结论；"
+                + "确实不存在的引用直接删掉或改成「未验证」，不要凭印象保留。";
+    }
 
     public static String repeatHint(String tool) {
         return "[宿主指令] 你已经用相同参数重复调用 " + tool
