@@ -1,4 +1,5 @@
 import { resolve } from './approvals.js';
+import { restoreBlocksCache } from './blocks.js';
 import { send } from './compose.js';
 import { mdBody, row } from './messages.js';
 import { openPersisted, switchLive } from './sessions.js';
@@ -53,6 +54,16 @@ export async function openSessionEvents() {
   let rec = null;
   try { rec = await cacheLoad(id); } catch (e) { rec = null; }
   if (tok !== RT.cacheEpoch || S.id !== id) return;
+  if (rec && rec.v === 2 && Array.isArray(rec.blocks) && rec.blocks.length) {
+    RT.cacheState.v2 = true;
+    RT.cacheState.painted = true;
+    if (rec.last) S.lastEventId = rec.last;
+    S.lastFileSeq = rec.seq || 0;
+    restoreBlocksCache(rec);
+    if (__PROBE) window.__stats.cacheLoadMs = Math.round(performance.now() - t0);
+    if (!S.es) connect();
+    return;
+  }
   if (rec && rec.v === 1 && Array.isArray(rec.events) && rec.events.length) {
     RT.cacheState.events = rec.events;
     RT.cacheState.painted = true;
@@ -112,7 +123,7 @@ export function connect() {
   es.addEventListener('session_gone', () => showSsePaused(S.id));
   const names = ['hello', 'replay_notice', 'session_start', 'phase', 'queue_changed', 'user_message', 'token', 'thinking',
     'message', 'budget', 'compacting', 'compressed', 'workspace_lock', 'tool_call', 'tool_result', 'permission_ask', 'permission_result',
-    'question_ask', 'question_result',
+    'question_ask', 'question_result', 'timeline', 'model_switch', 'cost_notice', 'cost_estimate',
     'error', 'result', 'command_result', 'subagent_start', 'subagent_progress', 'subagent_done',
     'failure_hint', 'spec_card', 'verify_run', 'verify_nudge', 'pollution', 'citation_warning',
     'todos', 'tasks', 'plan_approved', 'checkpoint_reverted', 'worktree'];

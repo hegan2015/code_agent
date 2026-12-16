@@ -2,7 +2,7 @@ import { api } from './api.js';
 import { changeStats, paintDiff } from './diff.js';
 import { mdBody, row } from './messages.js';
 import { jumpToPreview } from './panels.js';
-import { $, S, el, input, pageHidden } from './state.js';
+import { $, RT, S, el, input, pageHidden } from './state.js';
 import { push, uiNow } from './timeline.js';
 /* ── 执行与变更窗口 ───────────────────────────────── */
 export const CHG_LINE_CAP = 6000;
@@ -18,7 +18,72 @@ export function fmtElapsed(ms) {
   if (s < 60) return s + '秒';
   return Math.floor(s / 60) + '分' + String(s % 60).padStart(2, '0') + '秒';
 }
+function v2BlocksForTurn() {
+  const t = RT.tl;
+  if (!RT.v2 || !t.blocks || !t.order.length) return null;
+  const tid = t.currentTurnId;
+  const out = [];
+  for (const id of t.order) {
+    const b = t.blocks.get(id);
+    if (b && b.turn_id === tid) out.push(b);
+  }
+  return out;
+}
+function v2ToolBlocks() {
+  const blocks = v2BlocksForTurn();
+  return blocks ? blocks.filter((b) => b.type === 'tool') : null;
+}
+function toolChange(b) {
+  const path = (b.change && b.change.path) || b.path;
+  if (!path) return null;
+  let ch = b.change;
+  if (!ch && b.state === 'ok' && b.name === 'WriteFile' && b.args && b.args.content !== undefined) {
+    ch = { path, kind: 'created', before: '', after: String(b.args.content) };
+  }
+  if (!ch && b.state === 'ok' && b.name === 'EditFile' && b.args && b.args.old_string !== undefined) {
+    ch = { path, kind: 'modified', before: String(b.args.old_string), after: String(b.args.new_string || ''), snippet: true };
+  }
+  return ch ? { path: ch.path || path, change: ch, state: b.state } : null;
+}
+function collectV2Changes() {
+  const net = new Map();
+  const failed = [];
+  const failedAt = new Map();
+  const running = [];
+  v2ToolBlocks().forEach((b) => {
+    const tc = toolChange(b);
+    if (!tc) return;
+    if (b.state === 'running') {
+      if (!running.some((r) => r.path === tc.path)) running.push({ path: tc.path, round: 1 });
+      return;
+    }
+    if (b.state === 'failed' || b.state === 'error') {
+      failedAt.set(tc.path, (failedAt.get(tc.path) || 0) + 1);
+      if (!failed.some((f) => f.path === tc.path)) failed.push({ path: tc.path, round: 1 });
+      return;
+    }
+    const ch = Object.assign({ path: tc.path }, tc.change);
+    const prev = net.get(tc.path);
+    if (prev) {
+      prev.change.after = ch.after;
+      prev.change.after_truncated = ch.after_truncated;
+    } else {
+      net.set(tc.path, { path: tc.path, round: 1, change: ch });
+    }
+  });
+  const failedOnly = failed.filter((f) => !net.has(f.path));
+  const files = [...net.values()].map((f) => {
+    const attempts = failedAt.get(f.path) || 0;
+    const hasStat = f.change.before != null && f.change.after != null;
+    return Object.assign(f, changeStats(f.change.before, f.change.after), { hasStat: hasStat },
+      attempts ? { failedAttempts: attempts } : {});
+  });
+  const added = files.reduce((n, f) => n + f.added, 0);
+  const removed = files.reduce((n, f) => n + f.removed, 0);
+  return { files, failed: failedOnly, running, added, removed };
+}
 export function collectTurnChanges() {
+  if (RT.v2 && RT.tl.blocks && RT.tl.order.length) return collectV2Changes();
   const net = new Map();
   const failed = [];
   const failedAt = new Map();
@@ -59,7 +124,10 @@ export function collectTurnChanges() {
 }
 export function turnStatus() {
   const changes = collectTurnChanges();
-  const toolFail = [...S.turnTools].filter((card) => card.classList.contains('fail')).length;
+  const v2Tools = v2ToolBlocks();
+  const toolFail = v2Tools
+    ? v2Tools.filter((b) => b.state === 'failed' || b.state === 'error').length
+    : [...S.turnTools].filter((card) => card.classList.contains('fail')).length;
   const failed = changes.failed.length + toolFail;
   if (!S.hasTools && !S.turnFinished) return { key: 'idle', text: '待开始', failed };
   if (S.turnFinished) return { key: failed ? 'fail' : 'ok', text: failed ? '失败' : '已完成', failed };
@@ -72,18 +140,23 @@ export function snapshotCompletedTurn() {
   const changes = collectTurnChanges();
   if (!changes.files.length) return;
   const status = turnStatus();
+  const v2Blocks = v2BlocksForTurn();
   const rounds = S.stepList.map((step) => step._round).filter(Boolean);
   const from = rounds.length ? Math.min(...rounds) : 1;
   const to = S.turnTotal || Math.max(from, ...rounds, 1);
   const started = S.turnStartedAt ? new Date(S.turnStartedAt) : new Date();
   S.turnSeq += 1;
+  const v2Tools = v2ToolBlocks() || [];
+  const toolCount = v2Blocks
+    ? v2Tools.length
+    : S.turnTools.size + S.stepList.reduce((n, step) => n + step._list.querySelectorAll('.change-item').length, 0);
   S.turnChanges.push({
     id: 'turn-' + S.turnSeq,
     time: started.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }),
     rounds: from === to ? String(from) : from + '–' + to,
     files: changes.files,
     added: changes.added, removed: changes.removed,
-    toolCount: S.turnTools.size + S.stepList.reduce((n, step) => n + step._list.querySelectorAll('.change-item').length, 0),
+    toolCount: toolCount,
     failed: status.failed, status: status.key, statusText: status.text,
     elapsed: turnElapsedMs()
   });
@@ -139,8 +212,9 @@ export function renderChangesPanel() {
     head.appendChild(c);
   };
   /* 文件工具也计入工具数：change-item 与工具调用一一对应。 */
+  const v2Tools = v2ToolBlocks();
   const fileToolCalls = S.stepList.reduce((n, step) => n + step._list.querySelectorAll('.change-item').length, 0);
-  chip('工具', historical ? snap.toolCount : S.turnTools.size + fileToolCalls);
+  chip('工具', historical ? snap.toolCount : (v2Tools ? v2Tools.length : S.turnTools.size + fileToolCalls));
   chip('文件', changes.files.length);
   if (changes.files.some((f) => f.hasStat)) {
     const diffChip = el('span', 'chg-chip');

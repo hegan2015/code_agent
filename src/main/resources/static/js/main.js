@@ -11,6 +11,8 @@ import { toggleGear } from './settings.js';
 import { RT, $, S, autoGrow, closeMenus, el, flushCacheSave, hideWelcome, input, pageHidden, showWelcome } from './state.js';
 import { closeTurnSummary, toggleAllSteps, toggleTurnSummary } from './timeline.js';
 import { refresh } from './view.js';
+import { bindRefresh } from './blocks.js';
+bindRefresh(refresh);
 document.addEventListener('visibilitychange', () => {
   if (pageHidden()) { flushCacheSave(); return; }
   resumePageTimers();

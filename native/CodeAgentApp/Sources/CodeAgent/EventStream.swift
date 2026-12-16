@@ -90,7 +90,7 @@ final class EventStream {
             onState?(.closed("URL 拼接失败"))
             return
         }
-        if let id = lastEventID {
+        if let id = cacheResumeID {
             comps.queryItems = [URLQueryItem(name: "last_event_id", value: id)]
         }
         guard let url = comps.url else { return }
@@ -99,7 +99,7 @@ final class EventStream {
         // 界面会一直停在「连接中」五分钟。正常心跳 10s 一次，30s 足够宽松。
         req.timeoutInterval = 30
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        if let id = lastEventID { req.setValue(id, forHTTPHeaderField: "Last-Event-ID") }
+        if let id = cacheResumeID { req.setValue(id, forHTTPHeaderField: "Last-Event-ID") }
         if let t = backend.token, !t.isEmpty { req.setValue("Bearer " + t, forHTTPHeaderField: "Authorization") }
         onState?(.connecting)
         do {

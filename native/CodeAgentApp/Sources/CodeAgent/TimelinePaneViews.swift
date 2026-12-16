@@ -113,7 +113,7 @@ struct TimelinePane: View {
                 }
                 .help("SSE 事件流状态；断线会用 Last-Event-ID 补发")
                 Spacer()
-                Text("\(rows.count) 条")
+                Text("\(state.tlCount) 条")
                     .font(.system(size: 11)).foregroundStyle(DS.faint).monospacedDigit()
                 Button {
                     state.clearTimeline()
@@ -131,24 +131,34 @@ struct TimelinePane: View {
                     // scrollTo 到这种 id 会落空/错位（整片空白的主因）；外层 VStack 的子视图始终存在
                     VStack(alignment: .leading, spacing: 2) {
                         Color.clear.frame(height: 1).id(Self.topAnchorID)
-                        if groups.isEmpty {
-                            TimelinePlaceholder(state: state)
-                        }
-                        // 分组数在百级（事件已折叠进轮次卡），用普通 VStack 全量实例化：
-                        // LazyVStack 在整段替换/裁剪后可能停在未实例化空白带，这是空白的根源
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(groups) { g in
-                                switch g {
-                                case .plain(let item):
-                                    TimelineRow(state: state, item: item).id(item.id)
-                                case .turn(let turn):
-                                    TurnGroupView(state: state, turn: turn).id(turn.id)
+                        if state.tlV2 {
+                            // v2 统一对话块：扁平 Qoder 式渲染；思考/工具默认折叠，最终答复唯一
+                            if state.tlBlocks.isEmpty {
+                                TimelinePlaceholder(state: state)
+                            } else {
+                                BlockTimelineList(state: state)
+                                    .id("tlv2-\(state.ui.onlyImportant ? "imp" : "all")-\(state.ui.repaintEpoch)")
+                            }
+                        } else {
+                            if groups.isEmpty {
+                                TimelinePlaceholder(state: state)
+                            }
+                            // 分组数在百级（事件已折叠进轮次卡），用普通 VStack 全量实例化：
+                            // LazyVStack 在整段替换/裁剪后可能停在未实例化空白带，这是空白的根源
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(groups) { g in
+                                    switch g {
+                                    case .plain(let item):
+                                        TimelineRow(state: state, item: item).id(item.id)
+                                    case .turn(let turn):
+                                        TurnGroupView(state: state, turn: turn).id(turn.id)
+                                    }
                                 }
                             }
+                            // 过滤切换/结构缩行时换身份强制重建：LazyVStack 会复用旧的惰性布局
+                            // 缓存，行集合被整体替换后容易停在未实例化状态（整片空白）
+                            .id("tl-\(state.ui.onlyImportant ? "imp" : "all")-\(state.ui.repaintEpoch)")
                         }
-                        // 过滤切换/结构缩行时换身份强制重建：LazyVStack 会复用旧的惰性布局
-                        // 缓存，行集合被整体替换后容易停在未实例化状态（整片空白）
-                        .id("tl-\(state.ui.onlyImportant ? "imp" : "all")-\(state.ui.repaintEpoch)")
                         Color.clear.frame(height: 1).id(Self.bottomAnchorID)
                     }
                     .padding(.leading, DS.gapS).padding(.trailing, DS.gapM).padding(.vertical, DS.gapS)
@@ -173,26 +183,26 @@ struct TimelinePane: View {
                     // 切会话会整段替换内容；旧滚动偏移若比新内容还深，视口就停在空白背景上
                     // （占位提示在顶部，用户看不到）。内容还没到时先把视口拉回顶部，
                     // 回放到达后由跟随逻辑带到底部。
-                    guard groups.isEmpty else { return }
+                    guard state.tlCount == 0 else { return }
                     DispatchQueue.main.async { proxy.scrollTo(Self.topAnchorID, anchor: .top) }
                 }
-                .onChange(of: state.timeline.count) { old, new in
+                .onChange(of: state.tlCount) { old, new in
                     if new < old && new == 0 {
                         // 时间线被清空（切会话/后端重启后重建连接）：把视口拉回占位提示处
                         DispatchQueue.main.async { proxy.scrollTo(Self.topAnchorID, anchor: .top) }
                     }
-                    guard state.ui.tlFollow, !groups.isEmpty else { return }
+                    guard state.ui.tlFollow, state.tlCount > 0 else { return }
                     followScroll(proxy)
                 }
                 .onChange(of: state.turnSummaryVisible) { _, _ in
                     // 概览条出现/消失会改时间线高度，底部对齐随之失效，重新贴底
-                    guard state.ui.tlFollow, !groups.isEmpty else { return }
+                    guard state.ui.tlFollow, state.tlCount > 0 else { return }
                     DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
                 }
                 .onChange(of: state.ui.onlyImportant) { _, _ in
                     // 过滤开关会整体替换行集合：旧偏移比新内容深就会停在空白背景上。
                     // 立刻按当前视角重钉（跟随态贴底、上翻态回顶），布局落定后再校一次
-                    guard !groups.isEmpty else { return }
+                    guard state.tlCount > 0 else { return }
                     let target = state.ui.tlFollow ? Self.bottomAnchorID : Self.topAnchorID
                     let anchor: UnitPoint = state.ui.tlFollow ? .bottom : .top
                     DispatchQueue.main.async { proxy.scrollTo(target, anchor: anchor) }
@@ -201,22 +211,23 @@ struct TimelinePane: View {
                     }
                 }
                 .onChange(of: state.ui.repaintEpoch) { _, _ in
-                    guard !groups.isEmpty else { return }
+                    guard state.tlCount > 0 else { return }
                     let target = state.ui.tlFollow ? Self.bottomAnchorID : Self.topAnchorID
                     let anchor: UnitPoint = state.ui.tlFollow ? .bottom : .top
                     DispatchQueue.main.async { proxy.scrollTo(target, anchor: anchor) }
                 }
                 .onChange(of: groups.count) { old, new in
+                    if state.tlV2 { return }
                     Trace.log("groups \(old)->\(new) follow=\(state.ui.tlFollow) events=\(state.timeline.count)")
                     // 上下文压缩/历史裁剪会把一批行合并或删除：只有跟随态才重建并贴底，
                     // 上翻回看的用户不能被拽回底部
-                    guard new < old, !groups.isEmpty, state.ui.tlFollow else { return }
+                    guard new < old, state.tlCount > 0, state.ui.tlFollow else { return }
                     state.ui.repaintEpoch &+= 1
                     DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { _ in
                     // 窗口尺寸变化后 LazyVStack 偶发整片失配：跟随态下重新对齐底部锚点
-                    guard state.ui.tlFollow, !groups.isEmpty else { return }
+                    guard state.ui.tlFollow, state.tlCount > 0 else { return }
                     DispatchQueue.main.async { proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom) }
                 }
                 .task(id: state.selectedID) {
@@ -225,7 +236,7 @@ struct TimelinePane: View {
                     while !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
                         if Task.isCancelled { return }
-                        guard state.ui.tlFollow, !groups.isEmpty else { continue }
+                        guard state.ui.tlFollow, state.tlCount > 0 else { continue }
                         proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                     }
                 }
@@ -261,8 +272,8 @@ struct TimelinePane: View {
                     Text("事件流断开：\(msg)").font(.system(size: 12)).foregroundStyle(DS.err)
                     Text("正在重连，稍候会自动补发历史").font(.system(size: 11)).foregroundStyle(DS.faint)
                 case (_, .open):
-                    if state.ui.onlyImportant && !state.timeline.isEmpty {
-                        Text("当前筛选下没有重要消息（共 \(state.timeline.count) 条）")
+                    if state.ui.onlyImportant && state.tlCount > 0 {
+                        Text("当前筛选下没有重要消息（共 \(state.tlCount) 条）")
                             .font(.system(size: 12)).foregroundStyle(DS.dim)
                     } else {
                         Text("暂无消息，发送一条指令开始").font(.system(size: 12)).foregroundStyle(DS.dim)
@@ -475,9 +486,15 @@ struct TurnSummaryPopover: View {
                     withAnimation(.easeOut(duration: 0.12)) {
                         state.ui.allDetail = open
                         // 与 B/S 一致：只联动步骤卡/工具卡，不展开正文消息
-                        let ids = Set(state.turnItems.filter { $0.event == "tool_call" }.map(\.id))
-                        if open { state.ui.expanded.formUnion(ids) }
-                        else { state.ui.expanded.subtract(ids) }
+                        if state.tlV2 {
+                            let ids = Set(state.v2TurnBlocks.filter { $0.type == "tool" }.map(\.id))
+                            if open { state.ui.blockOpen.formUnion(ids) }
+                            else { state.ui.blockOpen.subtract(ids) }
+                        } else {
+                            let ids = Set(state.turnItems.filter { $0.event == "tool_call" }.map(\.id))
+                            if open { state.ui.expanded.formUnion(ids) }
+                            else { state.ui.expanded.subtract(ids) }
+                        }
                     }
                 }
             }

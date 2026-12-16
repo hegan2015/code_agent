@@ -10,6 +10,10 @@ extension AppState {
         timeline = []
         subIdx = [:]
         compactAggIndex = nil
+        tlV2 = false
+        tlBlocks = []
+        tlBlockIndex = [:]
+        tlSeq = 0
     }
 
     /// 切换会话时清空右栏的会话级数据，避免旧会话的文件预览/改动/截图/监控残留。
@@ -57,6 +61,10 @@ extension AppState {
             timeline = []
             subIdx = [:]
             compactAggIndex = nil
+            tlV2 = false
+            tlBlocks = []
+            tlBlockIndex = [:]
+            tlSeq = 0
             approvals = []
             pendingQuestionIDs = []
             askSubmitting = []
@@ -77,6 +85,12 @@ extension AppState {
         timeline = []
         subIdx = [:]
         compactAggIndex = nil
+        tlV2 = false
+        tlBlocks = []
+        tlBlockIndex = [:]
+        tlSeq = 0
+        ui.blockOpen = []
+        ui.blockTurnDetailsOpen = []
         approvals = []
         pendingQuestionIDs = []
         askSubmitting = []
@@ -109,8 +123,16 @@ extension AppState {
             Task { @MainActor in
                 guard let self, self.cacheToken == token, self.selectedID == id else { return }
                 if let snap {
-                    self.timeline = snap.items
-                    self.rebuildTimelineIndexes(compact: snap.compactAggIndex)
+                    if !snap.blocks.isEmpty {
+                        self.tlV2 = true
+                        self.tlBlocks = snap.blocks
+                        self.rebuildBlockIndex()
+                        self.tlSeq = snap.tlSeq
+                        self.timeline = []
+                    } else {
+                        self.timeline = snap.items
+                        self.rebuildTimelineIndexes(compact: snap.compactAggIndex)
+                    }
                     if let b = snap.budget { self.liveBudget = b }
                     self.liveCumRounds = snap.cumRounds
                     if let tr = snap.turnStartRound { self.turnStartRound = tr }
@@ -240,9 +262,10 @@ extension AppState {
                     replaySeen = 0
                     continue
                 }
-                // 服务端走整段回放：本地快照已不可续（轨迹被重写/缓存过期），丢弃缓存重建
+                // 服务端走整段回放：本地快照已不可续（轨迹被重写/缓存过期），丢弃缓存重建。
+                // v2 的块快照在 hello 之后已先到，完整覆盖历史，不能跟着 legacy 缓存一起清空
                 cacheToken = UUID()
-                if !timeline.isEmpty { clearTimeline() }
+                if tlV2 { timeline = [] } else if !timeline.isEmpty { clearTimeline() }
                 replayTotal = payload["total"].int ?? 0
                 replaySeen = 0
                 continue
@@ -358,7 +381,9 @@ extension AppState {
             pendingQuestionIDs = Set(pending.map { $0["request_id"].text }.filter { !$0.isEmpty })
             for r in pending {
                 let qid = r["request_id"].text
-                if let i = timeline.lastIndex(where: {
+                if tlV2 {
+                    syncQuestionBlock(qid, payload: r, result: nil)
+                } else if let i = timeline.lastIndex(where: {
                     $0.event == "question_ask" && $0.payload["request_id"].text == qid
                 }) {
                     timeline[i].payload = r
@@ -369,6 +394,10 @@ extension AppState {
                 let qid = r["request_id"].text
                 askSubmitting.remove(qid)
                 askSubmitted.remove(qid)
+                if tlV2 {
+                    syncQuestionBlock(qid, payload: r, result: r)
+                    continue
+                }
                 guard let i = timeline.lastIndex(where: {
                     $0.event == "question_ask" && $0.payload["request_id"].text == qid
                 }), timeline[i].askResult == nil else { continue }

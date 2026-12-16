@@ -19,12 +19,26 @@ export const RT = {
   replayIdleTimer: 0,
   summaryDirty: false,
   cacheEpoch: 0,
-  cacheState: { events: [], painted: false, overflow: false, timer: 0 },
+  cacheState: { events: [], painted: false, overflow: false, timer: 0, v2: false },
   cacheHold: null,
   pendingConfirm: null,
   followBottom: true,
   sseRetryTimer: 0,
-  fileSearchTimer: null
+  fileSearchTimer: null,
+  /* v2 统一块：服务端投影快照/增量，Web 与原生端同款消费 */
+  v2: false,
+  tl: {
+    blocks: null,
+    order: [],
+    seq: 0,
+    root: null,
+    nodes: new Map(),
+    dirty: new Set(),
+    raf: 0,
+    detailFolds: new Map(),
+    currentTurnId: '',
+    currentTurn: 0
+  }
 };
 
 export const S = {
@@ -144,11 +158,13 @@ export function cacheDrop(sid) {
 export function resetCacheState() {
   RT.cacheEpoch++;
   clearTimeout(RT.cacheState.timer);
-  RT.cacheState = { events: [], painted: false, overflow: false, timer: 0 };
+  RT.cacheState = { events: [], painted: false, overflow: false, timer: 0, v2: false };
 }
 export function cacheRecord(name, p) {
   if (!S.id || RT.cacheState.overflow) return;
-  if (name === 'hello' || name === 'replay_notice') return;
+  if (name === 'hello' || name === 'replay_notice' || name === 'timeline') return;
+  // v2 会话只存统一块快照（由 timeline 模块触发 flushCacheSave），不再存原始事件流
+  if (RT.cacheState.v2) return;
   RT.cacheState.events.push([name, p]);
   if (RT.cacheState.events.length > CACHE_MAX_EVENTS) {
     // 超量会话不落盘：截断的事件流重建不出正确历史，宁可不缓存
@@ -164,7 +180,24 @@ export function flushCacheSave() {
   const c = RT.cacheState;
   clearTimeout(c.timer);
   c.timer = 0;
-  if (!S.id || c.overflow || !c.events.length) return;
+  if (!S.id || c.overflow) return;
+  if (c.v2) {
+    const tl = RT.tl;
+    if (!tl.blocks || !tl.blocks.size || tl.blocks.size > 4000) {
+      if (tl.blocks && tl.blocks.size > 4000) {
+        c.overflow = true;
+        cacheDrop(S.id);
+      }
+      return;
+    }
+    const last = S.lastEventId ? String(S.lastEventId) : '';
+    cacheSave({
+      sid: S.id, v: 2, last, saved_at: Date.now(), seq: tl.seq || 0,
+      blocks: tl.order.map((id) => tl.blocks.get(id)).filter(Boolean)
+    });
+    return;
+  }
+  if (!c.events.length) return;
   cacheSave({ sid: S.id, v: 1, last: S.lastEventId ? String(S.lastEventId) : '', saved_at: Date.now(), events: c.events });
 }
 export function pageHidden() { return document.visibilityState === 'hidden'; }window.addEventListener('pagehide', flushCacheSave);

@@ -62,6 +62,7 @@ public class SseHub {
     private final Map<String, List<Client>> clients = new ConcurrentHashMap<>();
     private final Map<String, com.codeagent.agent.AgentEventListener> subscribed = new ConcurrentHashMap<>();
     private final Map<String, DeltaBatch> deltas = new ConcurrentHashMap<>();
+    private final Map<String, TimelineProjector> projectors = new ConcurrentHashMap<>();
     private final long deltaMs;
     private final ScheduledExecutorService ticker;
     private final ExecutorService senders = Executors.newVirtualThreadPerTaskExecutor();
@@ -148,7 +149,9 @@ public class SseHub {
                 return;
             }
             for (Delta d : list) {
-                publish(sessionId, d.event, Map.of("delta", d.text.toString(), "message_id", d.messageId));
+                Map<String, Object> payload = Map.of("delta", d.text.toString(), "message_id", d.messageId);
+                publish(sessionId, d.event, payload);
+                emitPatch(sessionId, d.event, payload, store.lastSeq(sessionId));
             }
             list.clear();
         }
@@ -209,6 +212,7 @@ public class SseHub {
             return;
         }
         buffers.computeIfAbsent(sessionId, k -> new ArrayDeque<>());
+        projectors.computeIfAbsent(sessionId, k -> seedProjector(sessionId));
         com.codeagent.agent.AgentEventListener listener = (event, payload) -> {
             if (seqs.get(sessionId) == null) {
                 return;
@@ -232,6 +236,7 @@ public class SseHub {
             } else {
                 publish(sessionId, event, payload);
             }
+            emitPatch(sessionId, event, payload, fseq);
         };
         subscribed.put(sessionId, listener);
         bus.subscribe(sessionId, listener);
@@ -252,7 +257,75 @@ public class SseHub {
         clients.remove(sessionId);
         buffers.remove(sessionId);
         seqs.remove(sessionId);
+        projectors.remove(sessionId);
         log.debug("sse detach session={}", sessionId);
+    }
+
+    /** 从既有轨迹恢复统一事件投影，保证实时补丁与历史快照的轮次/块 id 连续。 */
+    private TimelineProjector seedProjector(String sessionId) {
+        TimelineProjector p = new TimelineProjector();
+        try {
+            store.flush(sessionId);
+            Path f = store.file(sessionId);
+            if (f == null || !Files.exists(f)) {
+                return p;
+            }
+            try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.isBlank()) {
+                        continue;
+                    }
+                    try {
+                        p.applyRecord(Json.readMap(line));
+                    } catch (RuntimeException ignored) {
+                        // 单行损坏不影响其余投影
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("sse seed projector fail session={} msg={}", sessionId, e.getMessage());
+        }
+        return p;
+    }
+
+    private void emitPatch(String sessionId, String event, Map<String, Object> payload, long fseq) {
+        TimelineProjector projector = projectors.get(sessionId);
+        if (projector == null) {
+            return;
+        }
+        TimelineProjector.Patch patch;
+        synchronized (projector) {
+            patch = projector.apply(event, payload, System.currentTimeMillis(), fseq);
+        }
+        if (patch.isEmpty()) {
+            return;
+        }
+        Map<String, Object> msg = new LinkedHashMap<>();
+        msg.put("op", "patch");
+        msg.put("v", TimelineProjector.VERSION);
+        msg.put("at_seq", fseq);
+        msg.put("upserts", patch.upserts());
+        if (!patch.removes().isEmpty()) {
+            msg.put("removes", patch.removes());
+        }
+        publish(sessionId, "timeline", msg);
+    }
+
+    private Map<String, Object> buildTimelineSnapshot(String sessionId) {
+        TimelineProjector projector = projectors.computeIfAbsent(sessionId, this::seedProjector);
+        List<Map<String, Object>> blocks;
+        long seq;
+        synchronized (projector) {
+            blocks = projector.snapshotBlocks();
+            seq = Math.max(store.lastSeq(sessionId), projector.lastSeq());
+        }
+        Map<String, Object> snap = new LinkedHashMap<>();
+        snap.put("op", "snapshot");
+        snap.put("v", TimelineProjector.VERSION);
+        snap.put("seq", seq);
+        snap.put("blocks", blocks);
+        return snap;
     }
 
     private void flushDeltas(String sessionId) {
@@ -328,6 +401,8 @@ public class SseHub {
                     "session_id", sessionId, "last_event_id", from,
                     "pending_approvals", pendingApprovals,
                     "pending_questions", pendingQuestions))));
+            // 统一对话块快照：先于历史原始帧发出，客户端 v2 只渲染块，原始帧供旁路/诊断
+            emitter.send(SseEmitter.event().name("timeline").data(Json.write(buildTimelineSnapshot(sessionId))));
             if (afterFileSeq >= 0) {
                 replayFileTail(sessionId, afterFileSeq, emitter);
             } else {

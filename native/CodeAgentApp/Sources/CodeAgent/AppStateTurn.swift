@@ -11,9 +11,19 @@ extension AppState {
         guard let i = timeline.lastIndex(where: { $0.event == "user_message" }) else { return timeline }
         return Array(timeline[(i + 1)...])
     }
-    var turnHasTools: Bool { turnItems.contains { $0.event == "tool_call" } }
-    var turnFinished: Bool { turnItems.contains { $0.event == "result" } }
-    var turnFailureCount: Int { turnItems.filter { $0.event == "tool_result" && $0.okFlag == false }.count }
+    var v2TurnBlocks: [ConversationBlock] { tlV2 ? currentTurnBlocks : [] }
+    var turnHasTools: Bool {
+        tlV2 ? v2TurnBlocks.contains { $0.type == "tool" }
+             : turnItems.contains { $0.event == "tool_call" }
+    }
+    var turnFinished: Bool {
+        tlV2 ? v2TurnBlocks.contains { $0.type == "final" }
+             : turnItems.contains { $0.event == "result" }
+    }
+    var turnFailureCount: Int {
+        tlV2 ? v2TurnBlocks.filter { $0.type == "tool" && ($0.state == "failed" || $0.state == "error") }.count
+             : turnItems.filter { $0.event == "tool_result" && $0.okFlag == false }.count
+    }
     /// B/S：!hasTools && !tasks.length 时整条隐藏
     var turnSummaryVisible: Bool { turnHasTools || !turnTasks.isEmpty }
 

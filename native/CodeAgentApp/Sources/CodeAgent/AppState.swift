@@ -16,6 +16,12 @@ final class AppState {
     /// budget 事件带来的实时累计轮次（服务端在下发后才自增，payload.rounds 是即将执行的轮次）
     var liveCumRounds: Int?
     var timeline: [TimelineItem] = []
+    /// 统一对话块（服务端 timeline snapshot/patch）：v2 渲染以此为准
+    var tlV2 = false
+    var tlBlocks: [ConversationBlock] = []
+    var tlBlockIndex: [String: Int] = [:]
+    var tlSeq = 0
+    var tlCount: Int { tlV2 ? tlBlocks.count : timeline.count }
     /// 待办步骤（B/S S.todos，events:todos）
     var turnSteps: [TurnStep] = []
     /// 任务台账（B/S S.tasks，全量、跨轮持久化；events:tasks/快照）
@@ -126,7 +132,7 @@ final class AppState {
         stream?.stop()
         cacheSaveTask?.cancel()
         // 退出前同步落盘最后一次时间线，下次启动直接上屏
-        if let id = selectedID, !timeline.isEmpty {
+        if let id = selectedID, !timeline.isEmpty || !tlBlocks.isEmpty {
             TimelineCache.saveNow(makeCacheSnapshot(), sessionID: id)
         }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
@@ -137,12 +143,13 @@ final class AppState {
                                budget: liveBudget, cumRounds: liveCumRounds,
                                turnStartRound: turnStartRound, compactAggIndex: compactAggIndex,
                                savedAt: Date(), turnFiles: turnFiles, turnSteps: turnSteps,
-                               turnTasks: turnTasks, turnHistory: turnHistory)
+                               turnTasks: turnTasks, turnHistory: turnHistory,
+                               blocks: tlV2 ? tlBlocks : [], tlSeq: tlV2 ? tlSeq : 0)
     }
 
     /// 时间线变化后延迟落盘：回放/流式期间不反复写大文件，静止 1.5s 再写一次
     func scheduleCacheSave(_ id: String) {
-        guard !timeline.isEmpty else { return }
+        guard !timeline.isEmpty || !tlBlocks.isEmpty else { return }
         cacheSaveTask?.cancel()
         let token = cacheToken
         cacheSaveTask = Task { [weak self] in

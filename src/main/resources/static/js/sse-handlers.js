@@ -1,5 +1,6 @@
 import { modelDisplay, setChip } from './api.js';
 import { addApproval, addQuestion, applyQuestionResult, removeApproval, syncQuestions } from './approvals.js';
+import { applyTimeline } from './blocks.js';
 import { collectTurnChanges, renderChangesPanel, renderPlanCard, resultChangesBlock, shouldRenderPlanCard } from './changes.js';
 import { send } from './compose.js';
 import { addMsgActs, attachUserImages, clearCompacting, clipReceipt, compactLine, compactOutcomeLine, eventCard, eventDetails, eventMeta, eventMetrics, finalizeTurnSteps, fmtEventNumber, fmtTok, mdBody, row, rowWithImages, shapeResultSummary, toolCard, updateFileToolResult } from './messages.js';
@@ -19,6 +20,15 @@ export function registerHandler(name, fn) {
 }
 
 export function handle(name, p) {
+  if (name === 'timeline') {
+    applyTimeline(p);
+    return;
+  }
+  if (RT.v2) {
+    const side = v2Side[name];
+    if (side) side(p);
+    return;
+  }
   const fn = handlers[name];
   if (fn) fn(p);
 }
@@ -553,5 +563,82 @@ handlers['worktree'] = (p) => {
       row(p.ok === false ? 'warn' : 'ok', '隔离工作树', p.message + extra);
     }
     return;
+  }
+};
+
+/* v2：对话流由 timeline 块渲染，原始事件只驱动旁路状态（审批托盘/提问/预算/任务/变更/计划/通知） */
+export const v2Side = Object.create(null);
+
+v2Side.hello = handlers['hello'];
+v2Side.replay_notice = () => { /* 快照已是权威内容：整段/尾段回放的原始帧不再清屏重建 */ };
+v2Side.user_message = (p) => {
+  if (p.queued || p.steered) return;
+  hideWelcome();
+};
+v2Side.token = () => {};
+v2Side.thinking = () => {};
+v2Side.message = (p) => {
+  if (p.role === 'user' && Array.isArray(p.images) && p.images.length) {
+    // 旧轨迹的附图由块合并补齐；这里只兜底更新已渲染用户块
+  }
+};
+v2Side.model_switch = (p) => {
+  const to = String(p.to || p.next || '');
+  if (S.pendingModel === 'auto' && to) $('modelLabel').textContent = 'auto · ' + modelDisplay(to);
+};
+v2Side.budget = handlers['budget'];
+v2Side.compacting = () => {};
+v2Side.compressed = (p) => {
+  if (p.breakdown) paintBudget(p.breakdown);
+};
+v2Side.workspace_lock = (p) => {
+  if (p.state === 'waiting') paintState('WAITING_LOCK');
+  else if (p.state === 'acquired') paintState('RUNNING');
+};
+v2Side.tool_call = () => {};
+v2Side.tool_result = () => {};
+v2Side.permission_ask = handlers['permission_ask'];
+v2Side.permission_result = (p) => {
+  removeApproval(p.request_id);
+  S.pendingApprovals.delete(p.request_id);
+  refresh();
+};
+v2Side.question_ask = (p) => {
+  if (!p.replayed && p.request_id) S.pendingQuestions.add(p.request_id);
+};
+v2Side.question_result = (p) => {
+  applyQuestionResult(p);
+};
+v2Side.cost_notice = () => {};
+v2Side.cost_estimate = handlers['cost_estimate'];
+v2Side.failure_hint = () => {};
+v2Side.verify_nudge = () => {};
+v2Side.verify_run = () => {};
+v2Side.spec_card = () => {};
+v2Side.error = () => { clearCompacting(); };
+v2Side.result = (p) => {
+  clearCompacting();
+  refresh();
+};
+v2Side.command_result = (p) => {
+  clearCompacting();
+  if (p.command === 'compact' && p.data && p.data.before_tokens != null) {
+    if (p.data.breakdown) paintBudget(p.data.breakdown);
+    refresh();
+    return;
+  }
+  if (p.data && p.data.needs_confirm) RT.pendingConfirm = p.command;
+  refresh();
+};
+v2Side.subagent_progress = handlers['subagent_progress'];
+v2Side.subagent_done = handlers['subagent_done'];
+v2Side.todos = handlers['todos'];
+v2Side.tasks = handlers['tasks'];
+v2Side.plan_approved = handlers['plan_approved'];
+v2Side.checkpoint_reverted = () => { refresh(); };
+v2Side.worktree = (p) => {
+  if (p.removed === true && p.enabled !== true) {
+    $('wtBtn').classList.add('hidden');
+    S.isolated = false;
   }
 };

@@ -16,6 +16,9 @@ struct UIState {
     var onlyImportant = false
     var tab = 0
     var expanded = Set<UUID>()
+    /// v2 对话块展开态（thinking 正文 / 工具详情）与「本轮详情」折叠态，按稳定块 id 记录
+    var blockOpen = Set<String>()
+    var blockTurnDetailsOpen = Set<String>()
     // 事件流「执行完成」卡 / 「轮次 N 文件变更」步卡的折叠覆盖（默认：运行中展开、结束后收起）
     var turnOverride: [UUID: Bool] = [:]
     var stepOverride: [UUID: Bool] = [:]

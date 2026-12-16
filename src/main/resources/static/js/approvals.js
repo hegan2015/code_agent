@@ -1,6 +1,6 @@
 import { api } from './api.js';
 import { row } from './messages.js';
-import { $, S, el, pageHidden } from './state.js';
+import { $, RT, S, el, pageHidden } from './state.js';
 import { push, scrollStick } from './timeline.js';
 /* ── 审批 ─────────────────────────────────────────── */
 
@@ -85,9 +85,18 @@ export function syncQuestions(ids) {
 
 export function addQuestion(p) {
   if (S.questions[p.request_id]) return;
-  const qs = Array.isArray(p.questions) ? p.questions : [];
-  if (!qs.length) return;
   S.pendingQuestions.add(p.request_id);
+  const card = buildQuestionCard(p);
+  if (!card) return;
+  push(card);
+  scrollStick();
+}
+
+/** 构建提问卡但不挂载：v2 由对话块渲染器嵌进 question 块，旧路径 addQuestion 复用同一套交互。 */
+export function buildQuestionCard(p) {
+  if (S.questions[p.request_id]) return S.questions[p.request_id].card;
+  const qs = Array.isArray(p.questions) ? p.questions : [];
+  if (!qs.length) return null;
   const card = el('div', 'card ask-card');
   card.dataset.qid = p.request_id;
   const head = el('div', 'ask-head');
@@ -143,10 +152,10 @@ export function addQuestion(p) {
   rec.submit = submit;
   rec.note = note;
   S.questions[p.request_id] = rec;
-  push(card);
   if (p.replayed && !S.pendingQuestions.has(p.request_id)) setQuestionState(rec, 'closed', '已结束，等待结果…');
+  else if (!S.pendingQuestions.has(p.request_id) && p.state !== 'pending') setQuestionState(rec, 'closed', '已结束，等待结果…');
   else updateQuestionCard(rec);
-  scrollStick();
+  return card;
 }
 
 export function toggleQuestionOption(rec, i, label) {
@@ -242,7 +251,7 @@ export function applyQuestionResult(p) {
   const labels = { answered: '已作答', timeout: '超时·按首选项继续', interrupted: '已中断', error: '提问失败' };
   const label = labels[status] || status;
   if (!rec) {
-    if (answers.length) {
+    if (!RT.v2 && answers.length) {
       const text = answers.map((a) => {
         const parts = [...(a.selected || [])];
         if (a.other) parts.push('其他：' + a.other);
@@ -263,6 +272,7 @@ export function applyQuestionResult(p) {
     badge.textContent = label;
     badge.dataset.state = status === 'answered' ? 'ok' : 'warn';
   }
+  if (rec.card.querySelector('.ask-result')) return;
   const res = el('div', 'ask-result');
   if (answers.length) {
     res.appendChild(el('div', 'ask-result-head', label));

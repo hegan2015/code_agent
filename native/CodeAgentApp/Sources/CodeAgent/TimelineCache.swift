@@ -5,7 +5,7 @@ import Foundation
 /// 服务端会回落整段回放，客户端收到 replay_notice 即丢弃缓存重建。
 /// 本轮任务/步骤/变更/轮次历史也一并落盘：重启后概览与结果卡不能靠事件重放重建。
 enum TimelineCache {
-    static let version = 2
+    static let version = 3
 
     struct Snapshot {
         var items: [TimelineItem]
@@ -19,6 +19,9 @@ enum TimelineCache {
         var turnSteps: [TurnStep] = []
         var turnTasks: [TurnStep] = []
         var turnHistory: [TurnChangeSet] = []
+        /// v3：统一对话块快照（非空时客户端直接按 blocks 渲染）
+        var blocks: [ConversationBlock] = []
+        var tlSeq: Int = 0
     }
 
     private static var dir: URL {
@@ -47,8 +50,10 @@ enum TimelineCache {
         let url = file(sessionID)
         guard let data = try? Data(contentsOf: url), !data.isEmpty,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              (obj["v"] as? Int) == version,
-              let rows = obj["items"] as? [[String: Any]], !rows.isEmpty else { return nil }
+              let v = obj["v"] as? Int, v == version || v == 2 else { return nil }
+        let blockRows = obj["blocks"] as? [[String: Any]] ?? []
+        let blocks = v == version ? blockRows.compactMap(ConversationBlock.decode) : []
+        let rows = obj["items"] as? [[String: Any]] ?? []
         var items: [TimelineItem] = []
         items.reserveCapacity(rows.count)
         for r in rows {
@@ -56,8 +61,8 @@ enum TimelineCache {
             if (r["event"] as? String) == "hello" { continue }
             if let it = decode(r) { items.append(it) }
         }
-        guard !items.isEmpty else { return nil }
-        let budget = (obj["budget"] as? [String: Any]).map { J($0) }
+        guard !blocks.isEmpty || !items.isEmpty else { return nil }
+        let budget = (obj["budget"] as? [String: Any]).map { J.normalized($0) }
         return Snapshot(
             items: items,
             lastEventID: string(obj["last_event_id"]),
@@ -74,7 +79,9 @@ enum TimelineCache {
                               rounds: int(t["rounds"]) ?? 0,
                               endRound: int(t["end_round"]) ?? 0,
                               files: (t["files"] as? [[String: Any]] ?? []).map(turnFile))
-            })
+            },
+            blocks: blocks,
+            tlSeq: int(obj["tl_seq"]) ?? 0)
     }
 
     static func saveAsync(_ snap: Snapshot, sessionID: String) {
@@ -100,6 +107,10 @@ enum TimelineCache {
             "saved_at": Date().timeIntervalSince1970 * 1000,
             "items": snap.items.map(dict),
         ]
+        if !snap.blocks.isEmpty {
+            obj["blocks"] = snap.blocks.map { $0.raw.raw ?? [:] }
+            obj["tl_seq"] = snap.tlSeq
+        }
         if let id = snap.lastEventID { obj["last_event_id"] = id }
         if let b = snap.budget?.raw { obj["budget"] = b }
         if let r = snap.cumRounds { obj["cum_rounds"] = r }
@@ -197,7 +208,7 @@ enum TimelineCache {
             icon: string(d["icon"]) ?? "",
             title: string(d["title"]) ?? "",
             detail: string(d["detail"]) ?? "",
-            payload: J(d["payload"]),
+            payload: J.normalized(d["payload"]),
             before: string(d["before"]),
             after: string(d["after"]),
             collapsed: (d["collapsed"] as? Bool) ?? false,
@@ -220,7 +231,7 @@ enum TimelineCache {
             mergeCount: int(d["merges"]) ?? 1,
             aggSaved: int(d["agg_saved"]) ?? 0,
             aggKinds: (d["agg_kinds"] as? [String]) ?? [],
-            askResult: d["ask_result"].map { J($0) })
+            askResult: d["ask_result"].map { J.normalized($0) })
     }
 
     private static func level(_ s: String?) -> TimelineItem.Level {

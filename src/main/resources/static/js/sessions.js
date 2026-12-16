@@ -1,6 +1,7 @@
 import { api, modelDisplay, setChip } from './api.js';
 import { removeApproval } from './approvals.js';
 import { closeChangesPanel } from './changes.js';
+import { resetTlState } from './blocks.js';
 import { row } from './messages.js';
 import { closeMonitor, paintMonitorBadge, relocateExplorer } from './panels.js';
 import { renderQueue } from './queue.js';
@@ -46,6 +47,7 @@ export function resetStream() {
   flushCacheSave();
   clearSsePaused();
   resetCacheState();
+  resetTlState();
   RT.cacheHold = null;
   [...stream.children].forEach((c) => { if (c.id !== 'welcome') c.remove(); });
   bottomObserver.disconnect();

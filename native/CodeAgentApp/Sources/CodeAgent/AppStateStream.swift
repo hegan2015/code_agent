@@ -8,11 +8,16 @@ extension AppState {
 
     func handle(event name: String, payload p: J, sessionID id: String) {
         guard id == selectedID else { return }
+        // v2 统一对话块：snapshot 全量、patch 增量；原始事件只保留旁路状态
+        if name == "timeline" {
+            applyTimeline(p)
+            return
+        }
         // 尾段续发的通知不渲染（缓存已经在屏，插入提示行反而打断）
         if name == "replay_notice", p["tail"].boolOr() { return }
         // queue_changed 只是队列状态通知：与 B/S 一致，不进时间线，避免刷屏
         // hello 每次连接都会下发且不落盘：进时间线会随缓存逐次启动累积「事件流已连接」行
-        if name != "queue_changed" && name != "hello" && name != "session_gone" {
+        if !tlV2 && name != "queue_changed" && name != "hello" && name != "session_gone" {
             appendTimeline(name, p)
         }
         switch name {

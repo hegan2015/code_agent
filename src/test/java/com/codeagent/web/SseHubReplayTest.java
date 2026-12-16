@@ -17,6 +17,8 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.stream.Collectors;
+
 class SseHubReplayTest {
 
     @TempDir
@@ -59,6 +61,10 @@ class SseHubReplayTest {
         }
     }
 
+    private static List<String> raw(CaptureEmitter e) {
+        return e.sent.stream().filter(x -> !x.contains("event:timeline")).collect(Collectors.toList());
+    }
+
     @Test
     void fullAndTailReplayDedupProgressAndAttachLegacyChanges() throws Exception {
         Path ws = temp.resolve("workspace");
@@ -85,33 +91,39 @@ class SseHubReplayTest {
         hub.open(id, null, List.of(), List.of());
         assertTrue(hub.emitters.get(0).sent.stream()
                 .anyMatch(x -> x.contains("replay_notice") && x.contains("\"source\":\"session_file\"")));
+        // 统一快照随每次打开下发；原始帧断言需排除 timeline 帧
+        assertTrue(hub.emitters.get(0).sent.stream().anyMatch(x -> x.contains("event:timeline") && x.contains("\"op\":\"snapshot\"")));
+        List<String> fullRaw = raw(hub.emitters.get(0));
         // old A dropped, new A kept, B kept
-        long progressAOld = hub.emitters.get(0).sent.stream().filter(x -> x.contains("state\":\"old")).count();
-        long progressANew = hub.emitters.get(0).sent.stream().filter(x -> x.contains("state\":\"new")).count();
+        long progressAOld = fullRaw.stream().filter(x -> x.contains("state\":\"old")).count();
+        long progressANew = fullRaw.stream().filter(x -> x.contains("state\":\"new")).count();
         assertEquals(0, progressAOld);
         assertEquals(1, progressANew);
-        assertTrue(hub.emitters.get(0).sent.stream().anyMatch(x -> x.contains("state\":\"only")));
+        assertTrue(fullRaw.stream().anyMatch(x -> x.contains("state\":\"only")));
         // legacy result got changed_files attached
-        assertTrue(hub.emitters.get(0).sent.stream().anyMatch(x -> x.contains("src/A.java")
+        assertTrue(fullRaw.stream().anyMatch(x -> x.contains("src/A.java")
                 && x.contains("changed_files") && x.contains("f5")));
         // notice total: 7 lines - (2 progress dedup) => 5? progress A (2->1), B(1) => total 7-1=6
-        assertTrue(hub.emitters.get(0).sent.stream().anyMatch(x -> x.contains("replay_notice") && x.contains("\"total\":6")));
+        assertTrue(fullRaw.stream().anyMatch(x -> x.contains("replay_notice") && x.contains("\"total\":6")));
 
         // tail after seq 3 => only seq 4..7 (seq4 progress A, 5 result, 6 progress B, 7 message)
         hub.open(id, "f3", List.of(), List.of());
         CaptureEmitter tail = hub.emitters.get(1);
-        assertEquals(1, tail.sent.stream().filter(x -> x.contains("state\":\"new")).count());
-        assertEquals(0, tail.sent.stream().filter(x -> x.contains("src/A.java") && x.contains("changed_files")).count());
-        assertTrue(tail.sent.stream().anyMatch(x -> x.contains("replay_notice") && x.contains("\"tail\":true")
+        assertTrue(tail.sent.stream().anyMatch(x -> x.contains("event:timeline") && x.contains("\"op\":\"snapshot\"") && x.contains("\"seq\":7")));
+        List<String> tailRaw = raw(tail);
+        assertEquals(1, tailRaw.stream().filter(x -> x.contains("state\":\"new")).count());
+        assertEquals(0, tailRaw.stream().filter(x -> x.contains("src/A.java") && x.contains("changed_files")).count());
+        assertTrue(tailRaw.stream().anyMatch(x -> x.contains("replay_notice") && x.contains("\"tail\":true")
                 && x.contains("\"from\":3") && x.contains("\"total\":4")));
-        assertTrue(tail.sent.stream().anyMatch(x -> x.contains("id:f4")));
-        assertTrue(tail.sent.stream().noneMatch(x -> x.contains("id:f3")));
+        assertTrue(tailRaw.stream().anyMatch(x -> x.contains("id:f4")));
+        assertTrue(tailRaw.stream().noneMatch(x -> x.contains("id:f3")));
 
         // tail at last seq => zero frames, total 0
         hub.open(id, "f7", List.of(), List.of());
         CaptureEmitter empty = hub.emitters.get(2);
-        assertTrue(empty.sent.stream().anyMatch(x -> x.contains("replay_notice") && x.contains("\"total\":0")));
-        assertTrue(empty.sent.stream().noneMatch(x -> x.contains("id:f")));
+        List<String> emptyRaw = raw(empty);
+        assertTrue(emptyRaw.stream().anyMatch(x -> x.contains("replay_notice") && x.contains("\"total\":0")));
+        assertTrue(emptyRaw.stream().noneMatch(x -> x.contains("id:f")));
 
         hub.detach(id);
     }
