@@ -7,13 +7,17 @@ import com.codeagent.agent.SessionManager;
 import com.codeagent.agent.SessionState;
 import com.codeagent.agent.StopReason;
 import com.codeagent.llm.ModelCatalog;
+import com.codeagent.llm.ModelRouter;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -34,6 +38,8 @@ public class TeamRunner {
     private final SessionEventBus bus;
     private final ModelCatalog models;
     private final ObjectProvider<com.codeagent.agent.AgentLoop> loop;
+    /** 可选：父会话 auto 时给 default 成员按职责显式选具体模型，避免成员会话拿到虚拟模型名 AUTO。 */
+    private volatile ModelRouter router;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
 
     private final Map<String, TeamLoader.Team> teams = new ConcurrentHashMap<>();
@@ -56,6 +62,11 @@ public class TeamRunner {
         this.loop = loop;
     }
 
+    @Autowired(required = false)
+    public void setRouter(ModelRouter router) {
+        this.router = router;
+    }
+
     public record Started(String teamId, List<String> members, List<String> warnings, String error) {
     }
 
@@ -72,7 +83,7 @@ public class TeamRunner {
         Map<String, AgentSession> roster = new LinkedHashMap<>();
         for (TeamLoader.Member m : def.members()) {
             AgentSession ms = new AgentSession(teamId + "_" + m.name(), parent.root(),
-                    "default".equals(m.model()) ? parent.modelName : m.model());
+                    "default".equals(m.model()) ? memberModel(parent, m) : m.model());
             ms.teamId = teamId;
             ms.memberName = m.name();
             ms.owns.addAll(m.owns());
@@ -117,6 +128,58 @@ public class TeamRunner {
 
     public String teamIdOf(AgentSession s) {
         return s.teamId;
+    }
+
+    /** default 成员的模型：父显式模型照旧继承；父为 auto 时按职责显式路由到具体模型。 */
+    private String memberModel(AgentSession parent, TeamLoader.Member m) {
+        if (!ModelCatalog.AUTO.equals(parent.modelName)) {
+            return parent.modelName;
+        }
+        int occ = parent.extra.get("auto_occupancy") instanceof Number n ? n.intValue() : 0;
+        try {
+            if (router != null) {
+                ModelRouter.Decision d;
+                if (isPlanMember(m)) {
+                    d = router.routeStrong(parent, occ, Set.of());
+                } else if (isReadOnlyMember(m)) {
+                    d = router.routeReadOnly(parent, occ, Set.of());
+                } else {
+                    d = router.route(parent, occ, Set.of());
+                }
+                if (d != null && d.model() != null && !"local-stub".equals(d.model())) {
+                    return d.model();
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("team member route fallback member={} msg={}", m.name(), e.getMessage());
+        }
+        String fallback = parent.lastModelUsed;
+        if (fallback == null || fallback.isBlank() || ModelCatalog.AUTO.equals(fallback)) {
+            fallback = models.strongDefault();
+        }
+        return fallback == null || fallback.isBlank() ? "default" : fallback;
+    }
+
+    private static boolean isPlanMember(TeamLoader.Member m) {
+        String name = m.name() == null ? "" : m.name().toLowerCase();
+        return name.contains("plan") || name.contains("architect");
+    }
+
+    private static boolean isReadOnlyMember(TeamLoader.Member m) {
+        return m.tools() != null && !m.tools().isEmpty()
+                && m.tools().stream().allMatch(TeamRunner::isReadOnlyTool);
+    }
+
+    /** 名称含写/执行语义的工具视为可写；其余（Read/Grep/Glob/Web 等）按只读看待。 */
+    private static boolean isReadOnlyTool(String tool) {
+        if (tool == null) {
+            return true;
+        }
+        String t = tool.toLowerCase();
+        return !(t.contains("write") || t.contains("edit") || t.contains("patch")
+                || t.contains("delete") || t.contains("move") || t.startsWith("bash")
+                || t.startsWith("shell") || t.contains("terminal") || t.startsWith("exec")
+                || t.contains("teammessage") || t.contains("teamclose"));
     }
 
     public TeamLoader.Team definition(String teamId) {

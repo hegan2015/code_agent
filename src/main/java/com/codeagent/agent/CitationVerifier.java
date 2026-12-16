@@ -25,6 +25,11 @@ final class CitationVerifier {
             "([A-Za-z0-9_./\\-]+\\.(?:java|kt|py|js|ts|tsx|jsx|go|rs|c|cc|cpp|h|md|json|ya?ml|xml|sh|properties|html|css))"
                     + "(?::(\\d{1,6})|#L(\\d{1,6}))?(?![A-Za-z0-9_])");
     private static final int MAX_CITATIONS = 20;
+    /** 证据锚点条目：`path:line #8位hex`（或 `path:line #?`，哈希不可用）。 */
+    private static final Pattern ANCHOR_ENTRY = Pattern.compile("^(.+):(\\d+)\\s+(#[0-9A-Fa-f]+)$");
+    /** 证据锚点键（存入 session.extra 的 "evidence_anchors"）。 */
+    private static final String ANCHOR_KEY = "evidence_anchors";
+    private static final String STALE_SUFFIX = "（文件在证据采集后已变更，引用需重读确认）";
     private static final Pattern CONTEXT_WORD = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{2,}");
     /** 引用上下文里的常见英文虚词：不是代码词，拿它们做相容校验会误杀真实引用。 */
     private static final Set<String> CONTEXT_STOPWORDS = Set.of(
@@ -40,7 +45,10 @@ final class CitationVerifier {
         int total = 0;
         int verified = 0;
         List<String> missing = new ArrayList<>();
+        List<String> stale = new ArrayList<>();
         Map<Path, Integer> lineCounts = new HashMap<>();
+        Map<Path, String> hashCache = new HashMap<>();
+        Map<String, String> anchorHashes = anchorHashes(s);
         if (text != null && !text.isBlank()) {
             Set<String> seen = new HashSet<>();
             Matcher m = CITATION_PATTERN.matcher(text);
@@ -56,6 +64,11 @@ final class CitationVerifier {
                     continue;
                 }
                 total++;
+                if (staleByAnchor(s, rel, anchorHashes, hashCache)) {
+                    // 证据采集后文件已变更：不计 verified 也不进 missing（不触发 citationFixNudge），单列 stale 供上层提示
+                    stale.add(key + STALE_SUFFIX);
+                    continue;
+                }
                 String context = text.substring(Math.max(0, m.start() - 80),
                         Math.min(text.length(), m.end() + 80));
                 if (exists(s, rel, line, lineCounts, contextKeywords(context, rel))) {
@@ -69,7 +82,99 @@ final class CitationVerifier {
         out.put("total", total);
         out.put("verified", verified);
         out.put("missing", missing);
+        out.put("stale", stale);
         return out;
+    }
+
+    /**
+     * 引用文件在压缩时点的证据锚点里存在、且当前文件 shortHash 与之不同 → 该引用已失效。
+     * 文件已不存在、锚点哈希为 #? 或无法比对时返回 false，交回原有 exists/lineOk 校验（不存在仍按 missing）。
+     */
+    private boolean staleByAnchor(AgentSession s, String rel, Map<String, String> anchorHashes,
+                                  Map<Path, String> hashCache) {
+        if (anchorHashes.isEmpty()) {
+            return false;
+        }
+        String expected = anchorHashes.get(normalizeRel(rel));
+        if (expected == null) {
+            return false;
+        }
+        Path current = resolveExisting(s, rel);
+        if (current == null) {
+            return false;
+        }
+        String now = hashCache.computeIfAbsent(current, CitationVerifier::shortHash);
+        if (now == null || "#?".equals(now)) {
+            return false;
+        }
+        return !now.equalsIgnoreCase(expected);
+    }
+
+    /** 解析 evidence_anchors：path → 压缩时点哈希（取该 path 第一条有效锚点，忽略 #?）。 */
+    private static Map<String, String> anchorHashes(AgentSession s) {
+        Map<String, String> out = new HashMap<>();
+        Object raw = s.extra == null ? null : s.extra.get(ANCHOR_KEY);
+        if (!(raw instanceof List<?> list)) {
+            return out;
+        }
+        for (Object o : list) {
+            if (!(o instanceof String str)) {
+                continue;
+            }
+            Matcher m = ANCHOR_ENTRY.matcher(str.trim());
+            if (!m.matches()) {
+                continue;
+            }
+            String hash = m.group(3);
+            if (hash == null || hash.isEmpty() || "#?".equals(hash)) {
+                continue;
+            }
+            String path = normalizeRel(m.group(1));
+            if (!path.isEmpty()) {
+                out.putIfAbsent(path, hash);
+            }
+        }
+        return out;
+    }
+
+    private static String normalizeRel(String rel) {
+        return rel.replace('\\', '/').replaceFirst("^\\./", "");
+    }
+
+    /** 当前工作区/附加目录/唯一索引命中里真实存在的文件；不存在返回 null。 */
+    private Path resolveExisting(AgentSession s, String rel) {
+        Path direct = s.root().resolve(rel).normalize();
+        if (direct.startsWith(s.root()) && Files.isRegularFile(direct)) {
+            return direct;
+        }
+        for (Path r : s.additionalDirectories) {
+            Path p = r.resolve(rel).normalize();
+            if (p.startsWith(r) && Files.isRegularFile(p)) {
+                return p;
+            }
+        }
+        if (!rel.contains("/")) {
+            Path hit = uniqueIndexHit(s, rel);
+            if (hit != null && Files.isRegularFile(hit)) {
+                return hit;
+            }
+        }
+        return null;
+    }
+
+    /** 文件前 64KB 的 SHA-256 前 8 位（与 ContextManager.shortHash 同一算法，本地复制避免跨包依赖）。 */
+    private static String shortHash(Path file) {
+        try (var in = Files.newInputStream(file)) {
+            byte[] head = in.readNBytes(64 * 1024);
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(head);
+            StringBuilder sb = new StringBuilder("#");
+            for (int i = 0; i < 4; i++) {
+                sb.append(String.format("%02x", d[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "#?";
+        }
     }
 
     private boolean exists(AgentSession s, String rel, int line, Map<Path, Integer> lineCounts,

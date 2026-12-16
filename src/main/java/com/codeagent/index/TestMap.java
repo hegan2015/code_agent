@@ -109,7 +109,10 @@ public final class TestMap {
             return (Files.exists(workspace.resolve("gradlew")) ? "./gradlew" : "gradle") + " test";
         }
         if (js && Files.exists(workspace.resolve("package.json"))) {
-            return "npm test";
+            String node = VerifyCommandInferrer.nodeTestCommand(workspace);
+            if (node != null) {
+                return node;
+            }
         }
         if (py) {
             Path root = workspace;
@@ -124,7 +127,7 @@ public final class TestMap {
         if (go && Files.exists(workspace.resolve("go.mod"))) {
             return "go test ./...";
         }
-        return null;
+        return VerifyCommandInferrer.infer(workspace, changedFiles);
     }
 
     private static List<String> simpleNames(Set<String> tests) {

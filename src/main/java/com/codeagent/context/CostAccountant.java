@@ -16,9 +16,20 @@ import java.util.Map;
 public class CostAccountant {
 
     private final PricingTable pricing;
+    private volatile com.codeagent.llm.ModelLedger modelLedger;
 
     public CostAccountant(PricingTable pricing) {
         this.pricing = pricing;
+    }
+
+    /** Spring 注入跨会话模型成本台账；单测直接 new 时可为 null。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setModelLedger(com.codeagent.llm.ModelLedger modelLedger) {
+        this.modelLedger = modelLedger;
+    }
+
+    public com.codeagent.llm.ModelLedger modelLedger() {
+        return modelLedger;
     }
 
     public record Recorded(double delta, String currency, String warning, boolean priced) {
@@ -66,6 +77,12 @@ public class CostAccountant {
         entry.put("currency", l.currency());
         synchronized (ledger) {
             ledger.add(entry);
+        }
+        com.codeagent.llm.ModelLedger ml = modelLedger;
+        if (ml != null) {
+            double cny = "USD".equals(l.currency()) && pricing.fxUsdCny() > 0
+                    ? delta * pricing.fxUsdCny() : delta;
+            ml.record(model, kind, cny, usage.promptTokens, usage.completionTokens, hit, miss);
         }
         return new Recorded(delta, l.currency(), l.warning(), true);
     }

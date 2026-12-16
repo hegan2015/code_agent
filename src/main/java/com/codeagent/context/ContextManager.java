@@ -36,7 +36,7 @@ public class ContextManager {
 
     private static final Logger log = LoggerFactory.getLogger(ContextManager.class);
 
-    private static final String SUMMARY_PROMPT = """
+    static final String SUMMARY_PROMPT = """
             你是编码会话压缩器。把下面的会话历史压缩成一段摘要，必须保留：
             1. 任务需求与硬约束（含用户明确的验收标准）
             2. 已读/已改文件的完整相对路径清单，以及每个文件改了什么
@@ -44,6 +44,7 @@ public class ContextManager {
             4. 用户明确的否决意见与纠正
             5. 未完成待办与下一步
             6. 已验证的结论（测试是否通过、命令实际输出）
+            7. 输入末尾列出的用户硬约束、未完成任务台账（逐项保留 id/标题/状态/验收口径）与证据锚点（file:line #hash）必须原样保留，不得省略或改写
             丢弃：工具原始输出、过程性试错、已被覆盖的中间版本、寒暄。
             不要臆造未出现的信息。直接输出摘要正文。""";
 
@@ -69,8 +70,6 @@ public class ContextManager {
     private final HookBus hooks;
     private final CostAccountant cost;
     private final CompactEventBus bus;
-    /** 摘要压缩改用最便宜的已配模型；单测直接 new 时可为 null，此时沿用会话模型。 */
-    private final com.codeagent.llm.ModelCatalog models;
 
     /** toolSchemas 的全量序列化长度：同一轮预算算 3–4 次，按列表实例缓存。 */
     private record SchemaChars(List<Map<String, Object>> ref, int chars) {
@@ -98,33 +97,38 @@ public class ContextManager {
         this.hooks = hooks;
         this.cost = cost;
         this.bus = bus;
-        this.models = models;
     }
 
-    /** 摘要是机械归纳，不需要会话主力模型：有更便宜且窗口装得下的已配模型就换它，记账仍按实际模型。 */
-    private ChatModel summarizer(ChatModel session, int renderChars) {
-        if (models == null || session == null) {
-            return session;
-        }
-        String cheap = models.cheapModel();
-        if (cheap == null || cheap.equals(session.name()) || "local-stub".equals(cheap)) {
-            return session;
-        }
-        try {
-            ChatModel m = models.get(cheap);
-            if (m == null) {
-                return session;
+    /** 候选摘要模型按窗口装得下筛选；主模型始终放在最后兜底。 */
+    private List<ChatModel> usableSummarizers(List<ChatModel> candidates, ChatModel main, int renderChars) {
+        List<ChatModel> out = new ArrayList<>();
+        if (candidates != null) {
+            for (ChatModel m : candidates) {
+                if (m == null || main != null && m.name().equals(main.name())) {
+                    continue;
+                }
+                if (out.stream().anyMatch(x -> x.name().equals(m.name()))) {
+                    continue;
+                }
+                int window = m.contextWindow() > 0 ? m.contextWindow() : props.getContextWindow();
+                // 粗估 2 字符/token，再留输出与提示余量：装不下就跳过该候选
+                if (window >= renderChars / 2 + 4000) {
+                    out.add(m);
+                }
             }
-            int window = m.contextWindow() > 0 ? m.contextWindow() : props.getContextWindow();
-            // 粗估 2 字符/token，再留输出与提示余量：装不下就沿用会话模型，别让压缩整段失败
-            if (window < renderChars / 2 + 4000) {
-                return session;
-            }
-            return m;
-        } catch (RuntimeException e) {
-            log.debug("compact model fallback session={} cheap={} msg={}", session.name(), cheap, e.getMessage());
-            return session;
         }
+        if (main != null && out.stream().noneMatch(x -> x.name().equals(main.name()))) {
+            out.add(main);
+        }
+        if (out.isEmpty() && candidates != null) {
+            for (ChatModel m : candidates) {
+                if (m != null) {
+                    out.add(m);
+                    break;
+                }
+            }
+        }
+        return out;
     }
 
     public BudgetBreakdown budget(AgentSession s, String systemPrompt, List<Map<String, Object>> toolSchemas,
@@ -192,17 +196,43 @@ public class ContextManager {
     public CompressResult compressIfNeeded(AgentSession s, ToolContext ctx, ChatModel model, int window,
                                            String systemPrompt, List<Map<String, Object>> toolSchemas,
                                            String skillMeta, String memory) {
-        return compress(s, ctx, model, window, systemPrompt, toolSchemas, skillMeta, memory, false, null);
+        return compress(s, ctx, model == null ? List.of() : List.of(model), window,
+                systemPrompt, toolSchemas, skillMeta, memory, false, null);
+    }
+
+    /** 摘要候选按优先级依次尝试（健康/便宜在前，主模型兜底）；全部失败才保留 evict-only。 */
+    public CompressResult compressIfNeeded(AgentSession s, ToolContext ctx, List<ChatModel> candidates,
+                                           ChatModel main, int window,
+                                           String systemPrompt, List<Map<String, Object>> toolSchemas,
+                                           String skillMeta, String memory) {
+        return compress(s, ctx, mergeCandidates(candidates, main), window,
+                systemPrompt, toolSchemas, skillMeta, memory, false, null);
     }
 
     /** /compact：跳过阈值判断立即压缩，可带聚焦指示。 */
     public CompressResult compressNow(AgentSession s, ToolContext ctx, ChatModel model, int window,
                                       String systemPrompt, List<Map<String, Object>> toolSchemas,
                                       String skillMeta, String memory, String focus) {
-        return compress(s, ctx, model, window, systemPrompt, toolSchemas, skillMeta, memory, true, focus);
+        return compress(s, ctx, model == null ? List.of() : List.of(model), window,
+                systemPrompt, toolSchemas, skillMeta, memory, true, focus);
     }
 
-    private CompressResult compress(AgentSession s, ToolContext ctx, ChatModel model, int window,
+    private static List<ChatModel> mergeCandidates(List<ChatModel> candidates, ChatModel main) {
+        List<ChatModel> out = new ArrayList<>();
+        if (candidates != null) {
+            for (ChatModel m : candidates) {
+                if (m != null && out.stream().noneMatch(x -> x.name().equals(m.name()))) {
+                    out.add(m);
+                }
+            }
+        }
+        if (main != null && out.stream().noneMatch(x -> x.name().equals(main.name()))) {
+            out.add(main);
+        }
+        return out;
+    }
+
+    private CompressResult compress(AgentSession s, ToolContext ctx, List<ChatModel> candidates, int window,
                                     String systemPrompt, List<Map<String, Object>> toolSchemas,
                                     String skillMeta, String memory, boolean force, String focus) {
         CompactSettings cfg = CompactSettings.resolve(settings, s.workspace,
@@ -244,7 +274,18 @@ public class ContextManager {
         starting.put("trigger", force ? "manual" : prePayload.get("trigger"));
         bus.emit(s.id, "compacting", starting);
 
+        /* 批处理淘汰：压缩改写历史会打断服务端提示缓存，evict 档（未到摘要阈值）可按间隔轮次跳过，
+           摘要档与手动 /compact 始终立即执行。默认 1 = 每轮都评估，行为与旧版一致。 */
+        int every = Math.max(1, props.getEvictEveryRounds());
+        boolean evictTierOnly = "evict".equals(prePayload.get("trigger"));
+        if (!force && evictTierOnly && every > 1 && s.rounds.get() % every != 0) {
+            return new CompressResult(false, false, null, before, before, null, warnings);
+        }
+
         boolean evicted = evict(s);
+        if (evicted) {
+            s.extra.put("compact_evicted_round", s.rounds.get());
+        }
         captureAnchors(s, ctx);
         BudgetBreakdown afterEvict = budget(s, systemPrompt, toolSchemas, skillMeta, memory, window);
         if (!force && afterEvict.ratio() < cfg.summaryRatio()) {
@@ -269,7 +310,6 @@ public class ContextManager {
         synchronized (s.history) {
             old = new ArrayList<>(s.history.subList(0, cut));
         }
-        StringBuilder render = new StringBuilder();
         // 增量摘要：history[0] 若是既有摘要则单独置顶全文渲染（不截断），且不在淘汰区重复渲染
         boolean mergedPrevious = false;
         int renderFrom = 0;
@@ -277,16 +317,10 @@ public class ContextManager {
         if (head.content != null && head.content.startsWith("[早前会话摘要]")) {
             mergedPrevious = true;
             renderFrom = 1;
-            render.append("[上一轮摘要] ").append(head.content).append('\n');
         }
-        for (int i = renderFrom; i < old.size(); i++) {
-            ChatMessage m = old.get(i);
-            String text = m.content == null ? "" : m.content;
-            if (text.length() > SUMMARY_RENDER_CAP) {
-                text = text.substring(0, SUMMARY_RENDER_CAP) + "…";
-            }
-            render.append('[').append(m.role).append("] ").append(text).append('\n');
-        }
+        int renderCap = props.getSummaryInputCap() > 0 ? props.getSummaryInputCap() : SUMMARY_RENDER_CAP;
+        List<String> anchors = anchors(s);
+        String render = renderSummaryInput(s, old, renderFrom, renderCap, anchors);
         String prompt = SUMMARY_PROMPT;
         if (mergedPrevious) {
             prompt += "\n" + MERGE_INSTRUCTION;
@@ -294,26 +328,34 @@ public class ContextManager {
         if (focus != null && !focus.isBlank()) {
             prompt += "\n本次压缩的聚焦指示（用户指定，优先保留相关内容）：" + focus;
         }
-        List<String> anchors = anchors(s);
-        if (!anchors.isEmpty()) {
-            render.append("\n[证据锚点（压缩时点采集，摘要中必须保留对应 file:line）]\n");
-            for (String a : anchors) {
-                render.append("- ").append(a).append('\n');
+        String summary = null;
+        ChatModel usedSummarizer = null;
+        ChatResponse resp = null;
+        Exception lastErr = null;
+        int outTokens = props.getSummaryOutputTokens() > 0 ? props.getSummaryOutputTokens() : 800;
+        for (ChatModel cand : usableSummarizers(candidates, null, render.length())) {
+            try {
+                resp = cand.complete(prompt, render, outTokens);
+                if (resp != null && resp.text != null) {
+                    usedSummarizer = cand;
+                    break;
+                }
+            } catch (Exception e) {
+                lastErr = e;
+                log.warn("compact summary fail session={} model={} msg={}", s.id, cand.name(), e.getMessage());
             }
         }
-        String summary;
-        ChatModel summarizer = summarizer(model, render.length());
-        try {
-            ChatResponse resp = summarizer.complete(prompt, render.toString(), 800);
-            summary = resp.text;
-            s.compactionCalls++;
-            cost.record(s, summarizer.name(), resp.usage, "compaction");
-        } catch (Exception e) {
+        if (usedSummarizer == null) {
             log.warn("compact summary fail session={} before={} after_evict={} msg={}",
-                    s.id, before, afterEvict.total(), e.getMessage());
-            warnings.add("摘要压缩失败，保留分级淘汰结果：" + e.getMessage());
+                    s.id, before, afterEvict.total(), lastErr == null ? "no summarizer output" : lastErr.getMessage());
+            warnings.add("摘要压缩失败，保留分级淘汰结果："
+                    + (lastErr == null ? "无可用摘要模型" : lastErr.getMessage()));
             return new CompressResult(false, evicted, "evict", before, afterEvict.total(), null, warnings);
         }
+        summary = resp.text;
+        s.compactionCalls++;
+        cost.record(s, usedSummarizer.name(), resp.usage, "compaction");
+        s.extra.put("compact_summarized_round", s.rounds.get());
         synchronized (s.history) {
             s.history.subList(0, cut).clear();
             s.history.add(0, ChatMessage.user("[早前会话摘要] " + summary));
@@ -325,6 +367,57 @@ public class ContextManager {
         bus.markMerged(s.id, mergedPrevious);
         return new CompressResult(after.ratio() >= props.getCompactRejectRatio(), true, "summary",
                 before, after.total(), summary, warnings);
+    }
+
+    /** 摘要输入渲染：历史节选 + 用户硬约束 + 未完成任务台账 + 证据锚点（后三项为跨压缩保真数据）。 */
+    static String renderSummaryInput(AgentSession s, List<ChatMessage> old, int renderFrom, int cap,
+                                     List<String> anchors) {
+        StringBuilder render = new StringBuilder();
+        if (renderFrom > 0 && !old.isEmpty()) {
+            render.append("[上一轮摘要] ").append(old.get(0).content).append('\n');
+        }
+        for (int i = renderFrom; i < old.size(); i++) {
+            ChatMessage m = old.get(i);
+            String text = m.content == null ? "" : m.content;
+            if (text.length() > cap) {
+                text = text.substring(0, cap) + "…";
+            }
+            render.append('[').append(m.role).append("] ").append(text).append('\n');
+        }
+        if (!s.pinnedConstraints.isEmpty()) {
+            render.append("\n[用户硬约束（摘要必须原样逐条保留）]\n");
+            for (String c : s.pinnedConstraints) {
+                render.append("- ").append(c).append('\n');
+            }
+        }
+        List<Map<String, Object>> open = TaskLedger.openItems(TaskLedger.load(s.workspace, s.id).tasks());
+        if (!open.isEmpty()) {
+            render.append("\n[未完成任务台账（摘要必须逐项保留 id、标题、状态、验收口径）]\n");
+            for (Map<String, Object> t : open) {
+                render.append("- [").append(text(t.get("status"))).append("] ")
+                        .append(text(t.get("content"))).append("（").append(text(t.get("id"))).append("）");
+                String acceptance = text(t.get("acceptance"));
+                if (!acceptance.isBlank()) {
+                    render.append(" 验收：").append(acceptance);
+                }
+                String note = text(t.get("note"));
+                if (!note.isBlank()) {
+                    render.append(" 备注：").append(note);
+                }
+                render.append('\n');
+            }
+        }
+        if (anchors != null && !anchors.isEmpty()) {
+            render.append("\n[证据锚点（压缩时点采集，摘要中必须保留对应 file:line）]\n");
+            for (String a : anchors) {
+                render.append("- ").append(a).append('\n');
+            }
+        }
+        return render.toString();
+    }
+
+    private static String text(Object o) {
+        return o == null ? "" : String.valueOf(o).trim();
     }
 
     /** 台账+步骤尾注入去抖：首轮、摘要压缩后、内容变化时才注入，避免每轮重复发送同一段。 */

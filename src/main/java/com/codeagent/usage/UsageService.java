@@ -64,6 +64,22 @@ public class UsageService {
         double fx = pricing == null ? 0 : pricing.fxUsdCny();
         boolean anyConverted = false;
 
+        /* P2-11 扩口径聚合：只消费新轨迹事件（model_usage / result.intent / turn_rounds /
+           subagent_done.summary.cost）；旧轨迹没有这些事件时保持空列表或零值结构，不影响既有 totals/sessions。 */
+        Map<String, long[]> modelAgg = new LinkedHashMap<>(); // model -> [calls, prompt, completion, hit, miss]
+        Map<String, Double> modelCost = new LinkedHashMap<>(); // model -> 估算 CNY（缺价或无法折算的调用不计）
+        Map<String, long[]> intentAgg = new LinkedHashMap<>(); // intent -> [turns, rounds, prompt, completion, hit]
+        long[][] buckets = new long[4][4]; // [turns, prompt, completion, miss]
+        long[] compaction = new long[3]; // [calls, prompt, completion]
+        double compactionCost = 0;
+        long subagentTasks = 0;
+        double subagentCost = 0;
+        Map<String, long[]> missGroups = new LinkedHashMap<>(); // 归因分组 -> [calls, miss]
+        for (String k : List.of("normal", "after_evict", "after_summary", "after_switch")) {
+            missGroups.put(k, new long[2]);
+        }
+        Map<String, PricingTable.Lookup> lookups = new LinkedHashMap<>();
+
         for (Path f : jsonlFiles(root)) {
             try {
                 if (Files.getLastModifiedTime(f).toMillis() < since) {
@@ -108,21 +124,113 @@ public class UsageService {
                         totals[5] += text.length();
                     }
                     case "compressed" -> s.compressions++;
-                    case "subagent_start" -> s.subagents++;
+                    case "subagent_start" -> {
+                        s.subagents++;
+                        subagentTasks++;
+                    }
+                    case "subagent_done" -> {
+                        /* 旧轨迹的 summary 可能没有 cost/currency，缺字段或无法折算的跳过，不猜币种 */
+                        if (r.get("summary") instanceof Map<?, ?> summary
+                                && summary.get("cost") instanceof Number c) {
+                            String cur = summary.get("currency") instanceof String cs && !cs.isBlank() ? cs : null;
+                            if (cur == null && pricing != null) {
+                                cur = pricing.legacyCurrency();
+                            }
+                            double v = c.doubleValue();
+                            if ("CNY".equalsIgnoreCase(cur)) {
+                                subagentCost += v;
+                            } else if ("USD".equalsIgnoreCase(cur) && fx > 0) {
+                                subagentCost += v * fx;
+                            }
+                        }
+                    }
+                    case "model_usage" -> {
+                        String model = r.get("model") instanceof String ms && !ms.isBlank() ? ms : "unknown";
+                        String kind = r.get("kind") instanceof String ks ? ks : "";
+                        long promptInc = num(r.get("prompt_tokens"));
+                        long completionInc = num(r.get("completion_tokens"));
+                        long hitInc = num(r.get("cache_hit_tokens"));
+                        long missInc = num(r.get("cache_miss_tokens"));
+                        long[] ma = modelAgg.computeIfAbsent(model, k -> new long[5]);
+                        ma[0]++;
+                        ma[1] += promptInc;
+                        ma[2] += completionInc;
+                        ma[3] += hitInc;
+                        ma[4] += missInc;
+                        Double cny = null;
+                        if (pricing != null) {
+                            PricingTable.Lookup lk;
+                            if (lookups.containsKey(model)) {
+                                lk = lookups.get(model);
+                            } else {
+                                lk = pricing.lookup(model);
+                                lookups.put(model, lk);
+                            }
+                            cny = estimateCny(lk, promptInc, completionInc, hitInc, missInc, fx);
+                        }
+                        if (cny != null) {
+                            modelCost.merge(model, cny, Double::sum);
+                        }
+                        if ("compaction".equals(kind)) {
+                            compaction[0]++;
+                            compaction[1] += promptInc;
+                            compaction[2] += completionInc;
+                            if (cny != null) {
+                                compactionCost += cny;
+                            }
+                        } else if ("turn".equals(kind)) {
+                            /* 多个标记同时为 true 时按 after_summary > after_evict > after_switch > normal 归因 */
+                            String group;
+                            if (truthy(r.get("after_summary"))) {
+                                group = "after_summary";
+                            } else if (truthy(r.get("after_evict"))) {
+                                group = "after_evict";
+                            } else if (truthy(r.get("after_switch")) || truthy(r.get("model_switched"))) {
+                                group = "after_switch";
+                            } else {
+                                group = "normal";
+                            }
+                            long[] g = missGroups.get(group);
+                            g[0]++;
+                            g[1] += missInc;
+                        }
+                    }
                     case "result" -> {
                         s.turns++;
                         if (r.get("rounds") instanceof Number n) {
                             s.rounds = Math.max(s.rounds, n.longValue());
+                        } else if (r.get("turn_rounds") instanceof Number n) {
+                            s.rounds = Math.max(s.rounds, n.longValue());
                         }
-                        s.prompt += num(r.get("prompt_tokens"));
-                        s.completion += num(r.get("completion_tokens"));
-                        s.hit += num(r.get("cache_hit_tokens"));
-                        s.miss += num(r.get("cache_miss_tokens"));
+                        long promptInc = num(r.get("prompt_tokens"));
+                        long completionInc = num(r.get("completion_tokens"));
+                        long hitInc = num(r.get("cache_hit_tokens"));
+                        long missInc = num(r.get("cache_miss_tokens"));
+                        s.prompt += promptInc;
+                        s.completion += completionInc;
+                        s.hit += hitInc;
+                        s.miss += missInc;
                         if (r.get("cost_total") instanceof Number cost) {
                             s.cost = Math.max(s.cost, cost.doubleValue());
                         }
                         if (r.get("currency") instanceof String cur && !cur.isBlank()) {
                             s.currency = cur;
+                        }
+                        if (r.get("intent") instanceof String intent && !intent.isBlank()) {
+                            long tr = r.get("turn_rounds") instanceof Number tn ? tn.longValue() : 0L;
+                            long[] ia = intentAgg.computeIfAbsent(intent, k -> new long[5]);
+                            ia[0]++;
+                            ia[1] += tr;
+                            ia[2] += promptInc;
+                            ia[3] += completionInc;
+                            ia[4] += hitInc;
+                        }
+                        if (r.get("turn_rounds") instanceof Number tr) {
+                            long[] b = buckets[bucketIndex(tr.longValue())];
+                            b[0]++;
+                            b[1] += promptInc;
+                            b[2] += completionInc;
+                            b[3] += missInc;
                         }
                     }
                     default -> {
@@ -167,6 +275,7 @@ public class UsageService {
 
         long prompt = totals[3];
         long hit = totals[7];
+        double totalCostCny = Math.round(totalCny * 1_000_000d) / 1_000_000d;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("generated_at", Instant.now().toString());
         out.put("days", days);
@@ -179,7 +288,7 @@ public class UsageService {
         t.put("completion_tokens", totals[4]);
         t.put("in_out_ratio", totals[4] == 0 ? null : Math.round(prompt * 10.0 / totals[4]) / 10.0);
         t.put("cache_hit_rate", prompt == 0 ? null : Math.round((double) hit * 1000 / prompt) / 1000.0);
-        t.put("cost", Math.round(totalCny * 1_000_000d) / 1_000_000d);
+        t.put("cost", totalCostCny);
         t.put("cost_currency", "CNY");
         Map<String, Object> byCur = new LinkedHashMap<>();
         costByCurrency.forEach((k, v) -> byCur.put(k, Math.round(v * 1_000_000d) / 1_000_000d));
@@ -200,7 +309,157 @@ public class UsageService {
                 .limit(10)
                 .map(e -> Map.of("path", e.getKey(), "reads", e.getValue()))
                 .toList());
+        out.put("by_model", byModel(modelAgg, modelCost));
+        out.put("by_intent", byIntent(intentAgg));
+        out.put("by_rounds_bucket", byRoundsBucket(buckets, prompt));
+        out.put("compaction_cost", compactionView(compaction, compactionCost, totalCostCny));
+        out.put("subagent_cost", subagentView(subagentTasks, subagentCost, totalCostCny));
+        out.put("cache_miss_attribution", cacheMissAttribution(missGroups));
         return out;
+    }
+
+    private static final String[] BUCKET_NAMES = {"1-5", "6-15", "16-40", "41+"};
+
+    /** turn_rounds 分桶：缺失 turn_rounds 的结果不入桶（旧轨迹各桶为零值），<=5（含 0）归入 1-5。 */
+    private static int bucketIndex(long rounds) {
+        if (rounds <= 5) {
+            return 0;
+        }
+        if (rounds <= 15) {
+            return 1;
+        }
+        if (rounds <= 40) {
+            return 2;
+        }
+        return 3;
+    }
+
+    private static boolean truthy(Object o) {
+        return Boolean.TRUE.equals(o) || (o instanceof String s && "true".equalsIgnoreCase(s));
+    }
+
+    /** 按 model_usage 的 model 字段聚合，调用次数降序；cost 按单价表估算并折算 CNY，缺价或无法折算记 0。 */
+    private static List<Map<String, Object>> byModel(Map<String, long[]> agg, Map<String, Double> cost) {
+        return agg.entrySet().stream()
+                .sorted((a, b) -> {
+                    int c = Long.compare(b.getValue()[0], a.getValue()[0]);
+                    return c != 0 ? c : a.getKey().compareTo(b.getKey());
+                })
+                .map(e -> {
+                    long[] v = e.getValue();
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("model", e.getKey());
+                    m.put("calls", v[0]);
+                    m.put("prompt_tokens", v[1]);
+                    m.put("completion_tokens", v[2]);
+                    m.put("cache_hit_tokens", v[3]);
+                    m.put("cache_miss_tokens", v[4]);
+                    m.put("cache_hit_rate", v[1] == 0 ? null : round4((double) v[3] / v[1]));
+                    m.put("cost", round6(cost.getOrDefault(e.getKey(), 0d)));
+                    return m;
+                })
+                .toList();
+    }
+
+    private static List<Map<String, Object>> byIntent(Map<String, long[]> agg) {
+        return agg.entrySet().stream()
+                .sorted((a, b) -> {
+                    int c = Long.compare(b.getValue()[0], a.getValue()[0]);
+                    return c != 0 ? c : a.getKey().compareTo(b.getKey());
+                })
+                .map(e -> {
+                    long[] v = e.getValue();
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("intent", e.getKey());
+                    m.put("turns", v[0]);
+                    m.put("rounds", v[1]);
+                    m.put("prompt_tokens", v[2]);
+                    m.put("completion_tokens", v[3]);
+                    m.put("cache_hit_rate", v[2] == 0 ? null : round4((double) v[4] / v[2]));
+                    return m;
+                })
+                .toList();
+    }
+
+    private static List<Map<String, Object>> byRoundsBucket(long[][] buckets, long totalPrompt) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (int i = 0; i < BUCKET_NAMES.length; i++) {
+            long[] b = buckets[i];
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("bucket", BUCKET_NAMES[i]);
+            m.put("turns", b[0]);
+            m.put("prompt_tokens", b[1]);
+            m.put("completion_tokens", b[2]);
+            m.put("cache_miss_tokens", b[3]);
+            m.put("share", totalPrompt == 0 ? null : round4((double) b[1] / totalPrompt));
+            out.add(m);
+        }
+        return out;
+    }
+
+    private static Map<String, Object> compactionView(long[] compaction, double cost, double totalCostCny) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("calls", compaction[0]);
+        m.put("prompt_tokens", compaction[1]);
+        m.put("completion_tokens", compaction[2]);
+        m.put("cost", round6(cost));
+        m.put("share_of_total_cost", totalCostCny <= 0 ? null : round6(cost / totalCostCny));
+        return m;
+    }
+
+    private static Map<String, Object> subagentView(long tasks, double cost, double totalCostCny) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("tasks", tasks);
+        m.put("cost", round6(cost));
+        m.put("share_of_total_cost", totalCostCny <= 0 ? null : round6(cost / totalCostCny));
+        return m;
+    }
+
+    private static Map<String, Object> cacheMissAttribution(Map<String, long[]> groups) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (String k : List.of("normal", "after_evict", "after_summary", "after_switch")) {
+            long[] g = groups.get(k);
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("calls", g[0]);
+            m.put("cache_miss_tokens", g[1]);
+            m.put("avg_cache_miss", g[0] == 0 ? 0.0 : round2((double) g[1] / g[0]));
+            out.put(k, m);
+        }
+        out.put("basis", "按 model_usage(kind=turn) 调用前状态归因：同时满足多个条件时优先级 "
+                + "after_summary > after_evict > after_switch > normal；avg_cache_miss 为单次调用平均未命中缓存 token；"
+                + "旧轨迹无 model_usage 时各组为 0");
+        return out;
+    }
+
+    /** 按单价表估算一次调用的 CNY 金额；缺价、非 CNY/USD 或 USD 缺汇率时返回 null（跳过不猜）。 */
+    private static Double estimateCny(PricingTable.Lookup l, long prompt, long completion, long hit,
+                                      long miss, double fx) {
+        if (l == null || l.price() == null) {
+            return null;
+        }
+        String cur = l.currency();
+        PricingTable.Price p = l.price();
+        long m = miss > 0 ? miss : Math.max(0L, prompt - hit);
+        double amount = (m * p.input() + hit * p.inputCacheHit() + completion * p.output()) / 1_000_000d;
+        if ("USD".equalsIgnoreCase(cur)) {
+            return fx > 0 ? amount * fx : null;
+        }
+        if ("CNY".equalsIgnoreCase(cur)) {
+            return amount;
+        }
+        return null;
+    }
+
+    private static double round2(double v) {
+        return Math.round(v * 100d) / 100d;
+    }
+
+    private static double round4(double v) {
+        return Math.round(v * 10_000d) / 10_000d;
+    }
+
+    private static double round6(double v) {
+        return Math.round(v * 1_000_000d) / 1_000_000d;
     }
 
     private static List<Map<String, Object>> top(Map<String, long[]> counts, int limit) {

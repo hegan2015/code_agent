@@ -147,6 +147,18 @@ public final class SystemPrompts {
             default -> {
             }
         }
+        /* 稳定段优先：项目规则/技能/记忆变化频率低，放前缀；会话信息与模式说明其后，
+           硬约束每轮可能变化放最后，尽量减少提示前缀的漂移（提升服务端缓存命中）。 */
+        String projectRules = com.codeagent.project.ProjectRules.render(ctx.workspaceRoot);
+        if (!projectRules.isBlank()) {
+            sb.append('\n').append(projectRules).append('\n');
+        }
+        if (skillMeta != null && !skillMeta.isBlank()) {
+            sb.append('\n').append(skillMeta).append('\n');
+        }
+        if (memory != null && !memory.isBlank()) {
+            sb.append("\n[记忆索引（可能陈旧，采信前须核实现状）]\n").append(memory).append('\n');
+        }
         sb.append("\n当前会话\n- 工作区：").append(ctx.workspaceRoot)
                 .append("\n- 权限模式：").append(s.mode)
                 .append("\n- 模型：").append(s.modelName).append('\n');
@@ -178,13 +190,17 @@ public final class SystemPrompts {
                     不要尝试绕过权限。
                     """);
         }
-        String projectRules = com.codeagent.project.ProjectRules.render(ctx.workspaceRoot);
-        if (!projectRules.isBlank()) {
-            sb.append('\n').append(projectRules).append('\n');
-        }
         if (s.subagentType != null) {
             sb.append("\n你是子 Agent（类型 ").append(s.subagentType).append("，深度 ").append(s.depth)
-                    .append("）。看不到父会话历史，只能依据本次 prompt。结束后只回一段结构化摘要。\n");
+                    .append("）。看不到父会话历史，只能依据本次 prompt。结束后只回一个合法 JSON 对象")
+                    .append("（不要 markdown 围栏或额外解释），字段：\n")
+                    .append("{\"conclusion\":\"结论正文\",\"changed_files\":[{\"path\":\"相对路径\",")
+                    .append("\"change\":\"added|modified|deleted\",\"lines\":\"+N/-M\"}],")
+                    .append("\"citations\":[{\"file\":\"相对路径\",\"line\":123,\"reason\":\"依据\"}],")
+                    .append("\"touch_points\":[{\"path\":\"相对路径\",\"symbol\":\"类/方法\",\"change\":\"拟改动\"}],")
+                    .append("\"evidence\":[\"file:line\"],\"open_questions\":[\"需父层拍板事项\"]}\n")
+                    .append("citations 必须是真实存在的 file+line；没改的文件不列 changed_files；没有的数组给 []；")
+                    .append("总长不超过 2000 字符。\n");
             if (s.extra.get("role_prompt") instanceof String role && !role.isBlank()) {
                 sb.append("[角色]\n").append(role).append('\n');
             } else {
@@ -195,12 +211,6 @@ public final class SystemPrompts {
             sb.append("\n你是团队 ").append(s.teamId).append(" 的成员 ").append(s.memberName)
                     .append("。可写路径（owns）：").append(s.owns)
                     .append("。缺省为空即只读；越界写会被拒绝，请用 TeamMessage 协商。\n");
-        }
-        if (skillMeta != null && !skillMeta.isBlank()) {
-            sb.append('\n').append(skillMeta).append('\n');
-        }
-        if (memory != null && !memory.isBlank()) {
-            sb.append("\n[记忆索引（可能陈旧，采信前须核实现状）]\n").append(memory).append('\n');
         }
         if (!s.pinnedConstraints.isEmpty()) {
             sb.append("\n[用户硬约束（跨轮保留，优先于默认做法）]\n");
@@ -293,9 +303,123 @@ public final class SystemPrompts {
 
     /** 引用核对失败：给一次改正机会，指名哪几条对不上，避免模型再编一遍路径。 */
     public static String citationFixNudge(List<String> missing) {
-        return "[宿主指令] 你答复里的这些引用在工作区核对不上：" + String.join("、", missing)
-                + "。请用 ReadFile/Grep 核实真实路径与行号后重发结论；"
-                + "确实不存在的引用直接删掉或改成「未验证」，不要凭印象保留。";
+        return citationFixNudge(missing, List.of());
+    }
+
+    /** 引用核对失败（含证据锚点失效）：missing 是查无此文件/行，stale 是文件在取证后已变更需重读确认。 */
+    public static String citationFixNudge(List<String> missing, List<String> stale) {
+        boolean hasMissing = missing != null && !missing.isEmpty();
+        boolean hasStale = stale != null && !stale.isEmpty();
+        StringBuilder sb = new StringBuilder("[宿主指令] ");
+        if (hasMissing) {
+            sb.append("你答复里的这些引用在工作区核对不上：").append(String.join("、", missing))
+                    .append("；请用 ReadFile/Grep 核实真实路径与行号后重发结论，确实不存在的引用直接删掉或改成「未验证」。");
+        }
+        if (hasStale) {
+            if (hasMissing) {
+                sb.append('\n');
+            }
+            sb.append("这些引用在证据采集后对应文件已变更：").append(String.join("、", stale))
+                    .append("；请用 ReadFile 重读当前文件，按最新内容与行号更新引用，无法确认的标注「未验证」或删除。");
+        }
+        if (!hasMissing && !hasStale) {
+            sb.append("引用核对未通过，请重读相关文件后重新给出结论。");
+        }
+        return sb.append("不要凭印象保留引用。").toString();
+    }
+
+    /** 子 Agent 收尾回复不是合法 JSON 回执（或超长）时的一次格式纠错续跑指令。 */
+    public static String receiptFormatRepair(int limit) {
+        return """
+                [宿主指令] 你上一条收尾回复不是合法的结构化 JSON 回执（或超过 %d 字符上限）。
+                不要继续做任务、不要调用工具，只按下面 schema 重新输出一个 JSON 对象（不要 markdown 围栏或额外解释）：
+                {"conclusion":"结论正文","changed_files":[{"path":"相对路径","change":"added|modified|deleted","lines":"+N/-M"}],
+                 "citations":[{"file":"相对路径","line":123,"reason":"这条结论依据什么"}],
+                 "touch_points":[{"path":"相对路径","symbol":"类/方法名","change":"拟改动内容"}],
+                 "evidence":["file:line"],"open_questions":["需要父层拍板的事项"]}
+                changed_files 只写真实动过的文件；citations 必须真实存在；没有的数组给 []；conclusion 与全文合计不超过 %d 字符。""".formatted(limit, limit);
+    }
+
+    public static String verifyTriageHint(String command, com.codeagent.build.FailureTriage.Result triage) {
+        if (triage == null) {
+            return "";
+        }
+        return "[宿主指令] 验证命令 `" + (command == null ? "" : command) + "` 失败，根因归类：" + triage.kind()
+                + "。\n" + triage.hint();
+    }
+
+    public static String verifyStreakStop(com.codeagent.build.FailureTriage.Result triage) {
+        if (triage == null) {
+            return VERIFY_STREAK_STOP;
+        }
+        return VERIFY_STREAK_STOP + "\n根因归类：" + triage.kind() + "。" + triage.hint();
+    }
+
+    /** 收尾自审 critic pass：确定性规则发现答复与证据不一致时注入一次定向修正指令。 */
+    public static String selfReviewNudge(List<TurnSelfReview.Finding> findings) {
+        StringBuilder sb = new StringBuilder("[宿主指令] 收尾自审发现以下问题，请先修正再收尾：\n");
+        if (findings != null) {
+            for (TurnSelfReview.Finding f : findings) {
+                if (f != null) {
+                    sb.append("- ").append(f.detail()).append('\n');
+                }
+            }
+        }
+        sb.append("能补验证就补跑真实命令；未验证的结论必须如实标注「未验证」，不得口头宣布通过。");
+        return sb.toString();
+    }
+
+    /** 计划质量评审：台账缺少验收/影响面/回滚时给一次定向修正提示。 */
+    public static String planReviewHint(List<String> issues) {
+        StringBuilder sb = new StringBuilder("[宿主指令] 计划质量评审发现以下缺口，请先补齐台账/计划再继续施工：\n");
+        if (issues != null) {
+            for (String issue : issues) {
+                if (issue != null && !issue.isBlank()) {
+                    sb.append("- ").append(issue).append('\n');
+                }
+            }
+        }
+        sb.append("用 TaskUpdate 补齐 acceptance（可复现命令）、description（影响文件与改动点）与风险回滚方式，"
+                + "不要直接忽略继续执行。");
+        return sb.toString();
+    }
+
+    /** 验证连续失败/回答含糊时的第二意见：切换能力档模型重新诊断，而不是继续原样重试。 */
+    public static String secondOpinionHint(String reason, com.codeagent.build.FailureTriage.Result triage,
+                                           String command) {
+        StringBuilder sb = new StringBuilder("[宿主指令] 当前已触发第二意见（").append(reason).append("）");
+        if (command != null && !command.isBlank()) {
+            sb.append("，相关命令：`").append(command).append("`");
+        }
+        if (triage != null) {
+            sb.append("，根因归类：").append(triage.kind());
+        }
+        sb.append("。宿主已切到能力档模型重新评估：请先复核已有证据与失败输出，给出新的诊断与修复方案，"
+                + "不要重复已证明无效的修法；若仍无法推进，直接输出阻塞卡。");
+        if (triage != null && triage.hint() != null && !triage.hint().isBlank()) {
+            sb.append('\n').append(triage.hint());
+        }
+        return sb.toString();
+    }
+
+    public static String failureMemoryHint(FailureMemory.Advice advice) {
+        if (advice == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder("[宿主指令] 该失败模式在历史会话中出现过 ")
+                .append(advice.priorCount()).append(" 次（本次为第 ").append(advice.totalCount()).append(" 次）");
+        if (advice.lastKind() != null && !advice.lastKind().isBlank()) {
+            sb.append("，归类：").append(advice.lastKind());
+        }
+        sb.append("。");
+        if (advice.lastCommand() != null && !advice.lastCommand().isBlank()) {
+            sb.append("上次失败命令：`").append(advice.lastCommand()).append("`；");
+        }
+        if (advice.lastSummary() != null && !advice.lastSummary().isBlank()) {
+            sb.append("上次摘要：").append(advice.lastSummary()).append("；");
+        }
+        sb.append("先对照上次报错与尝试，避免重复无效修法；若上次做法已证明不可行，直接换方案或说明阻塞点。");
+        return sb.toString();
     }
 
     public static String repeatHint(String tool) {
@@ -334,6 +458,8 @@ public final class SystemPrompts {
                     + "先对照基线差异，确认是修既有问题还是如实报告，不要盲目改代码。";
         } else {
             note = "先按报错定位并修复，修完重新验证；修复前不要宣布完成。";
+            var triage = com.codeagent.build.FailureTriage.classify(command, output);
+            note += "\n根因归类：" + triage.kind() + "。" + triage.hint();
         }
         return """
                 [宿主指令] 宿主已自动执行推荐的验证命令（%s）：`%s`
@@ -369,6 +495,21 @@ public final class SystemPrompts {
                 规则：要标 completed 必须先用 VerifyItem 跑通该项的 acceptance；确实做不了的用 drop 写明 reason；
                 其余继续执行。不要只改文字宣布完成，也不要在正文里反问用户。""".formatted(openList);
     }
+
+    /** 单轮软预算过半：提醒收敛、优先交付最小可回滚闭环（不摘工具）。 */
+    public static final String TURN_SOFT_HALF = """
+            [宿主指令] 本轮单轮预算已过半。请收敛范围：优先完成并验证最小可见闭环，
+            停止扩大检索与边角优化，把剩余预算留给收尾与结论。""";
+
+    /** 单轮软预算到顶：默认只提示不摘工具；配置摘工具时由宿主摘除全部工具。 */
+    public static final String TURN_SOFT_CONVERGE = """
+            [宿主指令] 本轮单轮预算已到顶。请立即收口：保留已有改动（能回滚），验证当前结果，
+            用一段话给出已完成、未完成与建议下一步；需要更多预算请在回复里说明，由用户决定是否继续。""";
+
+    /** 同一验证失败签名连续出现时的计费止损提示。 */
+    public static final String VERIFY_STREAK_STOP = """
+            [宿主指令] 同一验证命令连续多轮失败且失败签名一致，继续重试只会重复计费。
+            已暂停施工：请说明根因判断、已尝试的修法为何无效，以及需要用户决定的事项。""";
 
     public static final String CONVERGE = """
             [宿主指令] 本轮已触闸，全部工具已摘除。现在只能输出文本，必须包含三段：

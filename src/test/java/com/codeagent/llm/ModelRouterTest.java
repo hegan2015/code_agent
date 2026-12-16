@@ -148,7 +148,7 @@ class ModelRouterTest {
         assertThat(router.candidates(s, 1000, Set.of("cheap"))).extracting(ModelRouter.Candidate::name)
                 .containsExactly("mid", "tiny");
         assertThat(router.candidates(s, 1000, Set.of()).get(0).nominalPerCall())
-                .isEqualTo(3 * 8000 / 1_000_000d);
+                .isEqualTo((8000 * 1 + 1000 * 2) / 1_000_000d);
     }
 
     @Test

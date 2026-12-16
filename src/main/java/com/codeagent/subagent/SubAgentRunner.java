@@ -15,11 +15,13 @@ import com.codeagent.hook.HookEvent;
 import com.codeagent.llm.ChatModel;
 import com.codeagent.llm.ChatResponse;
 import com.codeagent.llm.ModelCatalog;
+import com.codeagent.llm.ModelRouter;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolRegistry;
 import com.codeagent.util.Json;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -56,6 +58,8 @@ public class SubAgentRunner {
     private final AgentTypeLoader types;
     private final WorktreeManager worktrees;
     private final HookBus hooks;
+    /** 可选：auto 父会话下按子代理类型路由模型；测试旧构造不注入时退回父层实际模型。 */
+    private volatile ModelRouter router;
     private final Semaphore slots;
     private final java.util.concurrent.atomic.AtomicInteger inflight = new java.util.concurrent.atomic.AtomicInteger();
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
@@ -107,6 +111,14 @@ public class SubAgentRunner {
         this.slots = new Semaphore(props.getMaxSubagents(), true);
     }
 
+    @Autowired(required = false)
+    public void setRouter(ModelRouter router) {
+        this.router = router;
+    }
+
+    /** 直接结构化回执的长度上限：超过则交给便宜模型压缩。 */
+    private static final int DIRECT_SUMMARY_LIMIT = 2000;
+
     public Map<String, Object> summary(String taskId) {
         return summaries.get(taskId);
     }
@@ -142,6 +154,19 @@ public class SubAgentRunner {
                         + "，已拒绝（tools 只能收窄不能提权）", null);
             }
         }
+        // 派发前检查父会话剩余金额预算并按子任务预留，避免并发子代理在父闸反应过来前烧穿
+        double reservedBudget = 0d;
+        if (parent.hardCost > 0) {
+            double spent = cost.gateAmount(parent);
+            double reserved = reservedCost(parent);
+            double remaining = parent.hardCost - spent - reserved;
+            if (remaining <= 0.05d) {
+                return new Dispatch(null, String.format(
+                        "父会话金额预算不足（闸 %.2f，已用 %.2f，子任务已预留 %.2f），不再派发子任务；请父层收敛或自行完成",
+                        parent.hardCost, spent, reserved), null);
+            }
+            reservedBudget = Math.min(DEFAULT_CHILD_HARD_COST, remaining);
+        }
         WorktreeManager.Worktree wt = null;
         if ("worktree".equals(isolation)) {
             WorktreeManager.Created c = worktrees.create(parent, description);
@@ -162,6 +187,10 @@ public class SubAgentRunner {
                 return new Dispatch(null, "未知模型：" + requestedModel + "。可用：" + models.names(), null);
             }
             childModel = requestedModel;
+        } else if (ModelCatalog.AUTO.equals(parent.modelName) && router != null) {
+            /* auto 父会话下按子代理类型显式路由：只读探索/验证走读档，plan 走能力档，
+               general-purpose 走干活档，不再一律跟随父轮次模型（父跑问答轮时会把子代理也拖到便宜档）。 */
+            childModel = routedModel(parent, kind);
         } else {
             /* 跟随父层本轮实际模型：父轮次已由 ModelSelector 按任务与画像选过档，
                子代理再无条件换强模型既违背用户选择，也重复付能力档的钱。 */
@@ -183,6 +212,10 @@ public class SubAgentRunner {
         child.additionalDirectories.addAll(parent.additionalDirectories);
         // 父有闸随父；父无闸（默认 0/-1）时子会话用独立默认上限，不继承「无闸」
         child.hardCost = parent.hardCost > 0 ? parent.hardCost : DEFAULT_CHILD_HARD_COST;
+        if (reservedBudget > 0) {
+            reserveCost(parent, reservedBudget);
+            child.extra.put("reserved_cost", reservedBudget);
+        }
         child.extra.put("max_rounds", 30);
         child.extra.put("readonly_memory", true);
         child.extra.put("subagent_start_ms", System.currentTimeMillis());
@@ -323,7 +356,7 @@ public class SubAgentRunner {
     private void emitProgress(AgentSession owner, AgentSession.SubAgentTask task, String event) {
         boolean urgent = switch (event) {
             case "tool_call", "tool_result", "error", "result", "permission_result",
-                 "compressed", "phase", "done" -> true;
+                 "compressed", "phase", "receipt_format_retry", "done" -> true;
             default -> false;
         };
         long now = System.currentTimeMillis();
@@ -345,7 +378,27 @@ public class SubAgentRunner {
         Map<String, Object> summary;
         if (failure == null && !child.cancelled.get()) {
             AgentLoop.Turn current = turn;
+            int formatRetries = 0;
+            /* 末轮没按结构化回执收尾时，先让同一子会话做一次格式纠错续跑（比总靠摘要模型压缩更准且省 token）。 */
+            if (needsReceiptFormatRepair(current.finalText())) {
+                task.activity = "回执格式不合规，第 1 次格式纠错续跑";
+                emitProgress(owner, task, "receipt_format_retry");
+                try {
+                    AgentLoop.Turn repaired = loop.getObject().run(child,
+                            SystemPrompts.receiptFormatRepair(DIRECT_SUMMARY_LIMIT));
+                    if (repaired != null && !child.cancelled.get()
+                            && parseSummaryJson(repaired.finalText()) != null) {
+                        current = repaired;
+                        formatRetries = 1;
+                    }
+                } catch (RuntimeException e) {
+                    log.warn("subagent receipt format retry fail task={} msg={}", task.taskId, e.getMessage());
+                }
+            }
             summary = summarize(child, task.taskId, task.type, current);
+            if (formatRetries > 0) {
+                summary.put("receipt_format_retry", formatRetries);
+            }
             attachReceipt(summary, child);
             int retries = 0;
             while (retries < RECEIPT_RETRY_LIMIT && !child.cancelled.get()
@@ -592,6 +645,9 @@ public class SubAgentRunner {
         out.put("stop_reason", reason.name());
         out.put("result_status", reason.status().name());
         out.put("error", failure == null ? "子任务已中断" : failure);
+        out.put("cost", child.totalCost());
+        out.put("currency", child.costCurrency);
+        releaseReservation(parent, child);
         cost.rollUpToParent(child, parent);
         @SuppressWarnings("unchecked")
         Map<String, Object> tokens = (Map<String, Object>) parent.extra.computeIfAbsent(
@@ -628,13 +684,30 @@ public class SubAgentRunner {
         List<Object> touchPoints = new ArrayList<>();
         List<Object> citations = new ArrayList<>();
         List<Object> open = new ArrayList<>();
-        try {
-            ChatModel model = models.get(effectiveModel(child));
-            ChatResponse resp = model.complete(SystemPrompts.summaryInstruction(2000),
-                    conclusion == null ? "" : conclusion, 700);
-            cost.record(child, model.name(), resp.usage, "subagent_summary");
-            Map<String, Object> parsed = Json.readMap(resp.text.trim()
-                    .replaceFirst("^```json", "").replaceFirst("```$", "").trim());
+        Map<String, Object> parsed = null;
+        /* 末轮本身已按要求给出结构化 JSON 回执且不超长时直接采用，省一次摘要调用；
+           只有非 JSON（自由文本）或超长才补调便宜候选模型压缩。 */
+        if (conclusion != null && conclusion.trim().length() <= DIRECT_SUMMARY_LIMIT) {
+            Map<String, Object> direct = parseSummaryJson(conclusion);
+            if (direct != null && (direct.containsKey("conclusion") || direct.containsKey("changed_files")
+                    || direct.containsKey("citations"))) {
+                parsed = direct;
+                out.put("summary_source", "direct");
+            }
+        }
+        if (parsed == null) {
+            try {
+                ChatModel model = summaryModel(child);
+                ChatResponse resp = model.complete(SystemPrompts.summaryInstruction(DIRECT_SUMMARY_LIMIT),
+                        conclusion == null ? "" : conclusion, 700);
+                cost.record(child, model.name(), resp.usage, "subagent_summary");
+                parsed = parseSummaryJson(resp.text);
+                out.put("summary_source", "model:" + model.name());
+            } catch (Exception e) {
+                open.add("摘要结构化失败（" + e.getMessage() + "），以下为子 Agent 原始结论");
+            }
+        }
+        if (parsed != null) {
             if (parsed.get("conclusion") instanceof String s) {
                 conclusion = s;
             }
@@ -653,11 +726,9 @@ public class SubAgentRunner {
             if (parsed.get("open_questions") instanceof List<?> l) {
                 open.addAll(l);
             }
-        } catch (Exception e) {
-            open.add("摘要结构化失败（" + e.getMessage() + "），以下为子 Agent 原始结论");
         }
-        if (conclusion != null && conclusion.length() > 2000) {
-            conclusion = conclusion.substring(0, 2000) + "…[超 2000 字符上限：子 Agent 未自行压缩，父层已截断并告警]";
+        if (conclusion != null && conclusion.length() > DIRECT_SUMMARY_LIMIT) {
+            conclusion = conclusion.substring(0, DIRECT_SUMMARY_LIMIT) + "…[超 2000 字符上限：子 Agent 未自行压缩，父层已截断并告警]";
         }
         out.put("conclusion", conclusion == null ? "" : conclusion);
         out.put("changed_files", changed);
@@ -668,7 +739,99 @@ public class SubAgentRunner {
         out.put("usage", usageOf(child));
         out.put("stop_reason", turn.reason().name());
         out.put("result_status", turn.reason().status().name());
+        out.put("cost", child.totalCost());
+        out.put("currency", child.costCurrency);
         return out;
+    }
+
+    /** 末轮是否未满足结构化回执要求：非 JSON、缺关键字段或超长。 */
+    static boolean needsReceiptFormatRepair(String text) {
+        if (text == null || text.trim().length() > DIRECT_SUMMARY_LIMIT) {
+            return true;
+        }
+        Map<String, Object> parsed = parseSummaryJson(text);
+        return parsed == null || !(parsed.containsKey("conclusion") || parsed.containsKey("changed_files")
+                || parsed.containsKey("citations"));
+    }
+
+    /** 解析结构化摘要：容忍 ```json 围栏；非 JSON 对象返回 null 而不是抛异常。 */
+    static Map<String, Object> parseSummaryJson(String text) {
+        if (text == null) {
+            return null;
+        }
+        String t = text.trim().replaceFirst("^```(?:json)?\\s*", "").replaceFirst("\\s*```$", "").trim();
+        if (!t.startsWith("{") || !t.endsWith("}")) {
+            return null;
+        }
+        try {
+            return Json.readMap(t);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** 摘要模型：优先便宜候选（auto 路由 auxModel / catalog cheap），失败回退子会话实际模型。 */
+    private ChatModel summaryModel(AgentSession child) {
+        String main = effectiveModel(child);
+        int occ = child.extra.get("auto_occupancy") instanceof Number n ? n.intValue() : 0;
+        try {
+            String cheap = router != null ? router.auxModel(child, occ, main, Set.of()) : null;
+            if (cheap == null && router == null) {
+                cheap = models.cheapModel();
+            }
+            if (cheap != null && !cheap.equals(main) && !"local-stub".equals(cheap) && models.known(cheap)) {
+                ChatModel m = models.get(cheap);
+                if (m != null) {
+                    return m;
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("subagent summary cheap model unavailable: {}", e.getMessage());
+        }
+        return models.get(main);
+    }
+
+    /** auto 父会话下按子代理类型路由：explore/verify 读档、plan 能力档、其余干活档。 */
+    private String routedModel(AgentSession parent, String kind) {
+        int occ = parent.extra.get("auto_occupancy") instanceof Number n ? n.intValue() : 0;
+        try {
+            ModelRouter.Decision d = switch (kind) {
+                case "explore", "verify" -> router.routeReadOnly(parent, occ, Set.of());
+                case "plan" -> router.routeStrong(parent, occ, Set.of());
+                default -> router.route(parent, occ, Set.of());
+            };
+            if (d != null && d.model() != null && !"local-stub".equals(d.model())) {
+                return d.model();
+            }
+        } catch (RuntimeException e) {
+            log.debug("subagent route fallback: {}", e.getMessage());
+        }
+        return effectiveModel(parent);
+    }
+
+    private static double reservedCost(AgentSession parent) {
+        Object v = parent.extra.get("subagent_reserved_cost");
+        return v instanceof Number n ? n.doubleValue() : 0d;
+    }
+
+    private static void reserveCost(AgentSession parent, double amount) {
+        synchronized (parent.extra) {
+            parent.extra.put("subagent_reserved_cost", reservedCost(parent) + amount);
+        }
+    }
+
+    private static void releaseReservation(AgentSession parent, AgentSession child) {
+        Object v = child.extra.remove("reserved_cost");
+        if (v instanceof Number n && n.doubleValue() > 0) {
+            synchronized (parent.extra) {
+                double left = reservedCost(parent) - n.doubleValue();
+                if (left <= 0.0001d) {
+                    parent.extra.remove("subagent_reserved_cost");
+                } else {
+                    parent.extra.put("subagent_reserved_cost", left);
+                }
+            }
+        }
     }
 
     /**
@@ -756,6 +919,9 @@ public class SubAgentRunner {
         }
         Map<String, Object> usage = usageOf(child);
         out.put("usage", usage);
+        out.put("cost", child.totalCost());
+        out.put("currency", child.costCurrency);
+        releaseReservation(parent, child);
         // 钱归集父，token 单列不混入（红线 16）
         cost.rollUpToParent(child, parent);
         Map<String, Object> subTokens = (Map<String, Object>) parent.extra.computeIfAbsent(

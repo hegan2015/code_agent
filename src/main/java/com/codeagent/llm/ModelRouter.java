@@ -22,8 +22,11 @@ import java.util.Set;
 @Component
 public class ModelRouter {
 
-    /** 名义单价折算到「一次调用」时假设的 token 量，仅用于与实测均次成本同尺度比较。 */
-    private static final double ASSUMED_TOKENS_PER_CALL = 8000d;
+    /** 名义单价折算到「一次调用」时假设的输入/输出 token 量，仅用于与实测均次成本同尺度比较。 */
+    private static final double ASSUMED_INPUT_TOKENS = 8000d;
+    private static final double ASSUMED_OUTPUT_TOKENS = 1000d;
+    /** 默认假设的输入缓存命中率：未配置缓存价时退化回未命中价，与旧口径结果一致。 */
+    private static final double DEFAULT_CACHE_HIT_RATE = 0.9d;
     /** 窗口余量：压缩、尾注入还会再加一段，不留余量就会在下一轮撑爆。 */
     private static final double WINDOW_MARGIN = 1.2d;
 
@@ -31,6 +34,7 @@ public class ModelRouter {
     private final CostAccountant cost;
     private final ModelHealth health;
     private final ModelProfile profile;
+    private volatile com.codeagent.context.PricingTable pricing;
 
     public ModelRouter(ModelCatalog catalog, CostAccountant cost,
                        ModelHealth health, ModelProfile profile) {
@@ -40,9 +44,20 @@ public class ModelRouter {
         this.profile = profile;
     }
 
+    /** Spring 注入单价表用于按缓存命中价估算名义成本；单测直接 new 时退回目录价。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setPricing(com.codeagent.context.PricingTable pricing) {
+        this.pricing = pricing;
+    }
+
     /** 健康度窗口只读访问（诊断/测试用）。 */
     public ModelHealth health() {
         return health;
+    }
+
+    /** 模型画像（在线记录验证结果用）。 */
+    public ModelProfile profile() {
+        return profile;
     }
 
     /** 候选：窗口达标、已配 Key、有单价。成本字段用于排序。 */
@@ -127,10 +142,32 @@ public class ModelRouter {
                 continue;
             }
             Object outp = m.get("output_price");
-            double nominal = in.doubleValue()
-                    + (outp instanceof Number on ? on.doubleValue() : 0d);
+            double inputPrice = in.doubleValue();
+            double outPrice = outp instanceof Number on ? on.doubleValue() : 0d;
+            double hitPrice = inputPrice;
+            com.codeagent.context.PricingTable pt = pricing;
+            if (pt != null) {
+                com.codeagent.context.PricingTable.Lookup lk = pt.lookup(name);
+                if (lk != null && lk.price() != null) {
+                    inputPrice = lk.price().input();
+                    hitPrice = lk.price().inputCacheHit();
+                    outPrice = lk.price().output();
+                }
+            }
+            /* 名义成本按「输入×期望命中率 + 未命中输入 + 输出」估算；未配缓存价时
+               hitPrice==inputPrice，退化回 (input+output 按 8k/1k token 折算) 的旧口径。 */
+            double blendedInput = DEFAULT_CACHE_HIT_RATE * hitPrice
+                    + (1 - DEFAULT_CACHE_HIT_RATE) * inputPrice;
+            double nominal = (ASSUMED_INPUT_TOKENS * blendedInput
+                    + ASSUMED_OUTPUT_TOKENS * outPrice) / 1_000_000d;
             Double measured = cost.measuredCostPerCall(s, name);
-            out.add(new Candidate(name, window, nominal / 1_000_000d * ASSUMED_TOKENS_PER_CALL, measured));
+            if (measured == null) {
+                com.codeagent.llm.ModelLedger ml = cost.modelLedger();
+                if (ml != null) {
+                    measured = ml.avgCostPerCall(name, "turn");
+                }
+            }
+            out.add(new Candidate(name, window, nominal, measured));
         }
         out.sort(Comparator.comparingDouble(Candidate::estPerCall).thenComparing(Candidate::name));
         return out;
@@ -138,7 +175,49 @@ public class ModelRouter {
 
     /** auto 主模型选择；返回 null 模型表示交回调用方回退 strongDefault。 */
     public Decision route(AgentSession s, int occupancyTokens, Set<String> excluded) {
-        return decide(candidates(s, occupancyTokens, excluded), catalog.strongDefault());
+        List<Candidate> pool = candidates(s, occupancyTokens, excluded);
+        Candidate alt = profilePreferred(pool);
+        if (alt != null && !alt.name().equals(pool.get(0).name())) {
+            List<Candidate> reordered = new ArrayList<>();
+            reordered.add(alt);
+            for (Candidate c : pool) {
+                if (!c.name().equals(alt.name())) {
+                    reordered.add(c);
+                }
+            }
+            Decision base = decide(reordered, catalog.strongDefault());
+            return new Decision(base.model(),
+                    "干活请求 → 性价比微调 " + alt.name() + costBasis(alt)
+                            + "（与最便宜档价差 ≤15% 且实测通过率更高）",
+                    base.fallbacks());
+        }
+        return decide(pool, catalog.strongDefault());
+    }
+
+    /**
+     * 同档微调：仅在最便宜候选 15% 价格带内，若存在实测通过率明显更高（≥0.6 且高出 5 个百分点）
+     * 的候选则优先它；样本不足或未命中时返回 null，保持原成本排序。
+     */
+    private Candidate profilePreferred(List<Candidate> pool) {
+        if (pool.isEmpty() || profile == null) {
+            return null;
+        }
+        Candidate cheapest = pool.get(0);
+        double band = cheapest.estPerCall() * 1.15d;
+        double cheapestRate = profile.rate("edit", cheapest.name());
+        Candidate best = null;
+        double bestRate = Math.max(0.6d, cheapestRate + 0.05d);
+        for (Candidate c : pool) {
+            if (c.estPerCall() > band) {
+                continue;
+            }
+            double r = profile.rate("edit", c.name());
+            if (r >= 0.6d && r > bestRate) {
+                bestRate = r;
+                best = c;
+            }
+        }
+        return best;
     }
 
     /**

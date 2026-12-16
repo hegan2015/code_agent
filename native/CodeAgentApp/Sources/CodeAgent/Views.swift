@@ -1047,22 +1047,38 @@ struct SessionDetailView: View {
 
     /// .pick-btn：胶囊选择器，点开是原生菜单（NSMenu 保证自定义标签完整渲染）
     /// 不可用项仍展示（便于发现未配 Key 的模型），但标灰禁用；titles 只影响展示文本，回调始终拿到原始 id
-    private func pillMenu(_ label: String, _ value: String, _ options: [String],
-                          titles: [String: String] = [:], disabled: Set<String> = [],
+    private func pillMenu(_ label: String, _ value: String,
+                          options: @escaping () -> [String],
+                          titles: @escaping () -> [String: String] = { [:] },
+                          disabled: @escaping () -> Set<String> = { [] },
                           warn: Bool = false,
+                          prepare: (() async -> Void)? = nil,
                           pick: @escaping (String) -> Void) -> some View {
         Button {
-            let menu = NSMenu()
-            menu.autoenablesItems = false
-            for m in options {
-                let it = NSMenuItem(title: titles[m] ?? m, action: #selector(PillMenuTarget.fire(_:)), keyEquivalent: "")
-                it.target = pillMenuTarget
-                it.representedObject = PillPick(m, pick)
-                it.state = m == value ? .on : .off
-                it.isEnabled = !disabled.contains(m)
-                menu.addItem(it)
+            let show = {
+                let opts = options()
+                let t = titles()
+                let d = disabled()
+                let menu = NSMenu()
+                menu.autoenablesItems = false
+                for m in opts {
+                    let it = NSMenuItem(title: t[m] ?? m, action: #selector(PillMenuTarget.fire(_:)), keyEquivalent: "")
+                    it.target = pillMenuTarget
+                    it.representedObject = PillPick(m, pick)
+                    it.state = m == value ? .on : .off
+                    it.isEnabled = !d.contains(m)
+                    menu.addItem(it)
+                }
+                menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
             }
-            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            if let prepare {
+                Task { @MainActor in
+                    await prepare()
+                    show()
+                }
+            } else {
+                show()
+            }
         } label: {
             PickPill(label: label, value: value, warn: warn)
         }
@@ -1135,9 +1151,6 @@ struct SessionDetailView: View {
         let hot = !state.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let canSend = !state.sending && (hot || !state.ui.pendingImages.isEmpty)
         let busy = ["RUNNING", "AWAITING_APPROVAL"].contains(state.snapshot?["state"].text ?? "")
-        let modelIDs = ["auto"] + state.models.map(\.id)
-        let noKey = state.models.filter { !$0.keyConfigured }
-        let modelTitles = Dictionary(uniqueKeysWithValues: noKey.map { ($0.id, "\($0.id)（未配 Key，不可用）") })
         let curModel = nonEmpty(state.snapshot?["model"].text)
         let curNoKey = state.models.first { $0.id == curModel }?.keyConfigured == false
         return VStack(spacing: 8) {
@@ -1197,13 +1210,21 @@ struct SessionDetailView: View {
 
             HStack(spacing: 8) {
                 pillMenu("模式", nonEmpty(state.snapshot?["mode"].text),
-                         ["READ_ONLY", "PLAN", "ASK", "AUTO"]) { m in
+                         options: { ["READ_ONLY", "PLAN", "ASK", "AUTO"] }) { m in
                     Task { await state.switchMode(m) }
                 }
-                pillMenu("模型", curNoKey ? curModel + " · 未配 Key" : curModel, modelIDs,
-                         titles: modelTitles,
-                         disabled: Set(noKey.map(\.id)),
-                         warn: curNoKey) { m in
+                pillMenu("模型", curNoKey ? curModel + " · 未配 Key" : curModel,
+                         options: { ["auto"] + state.models.map(\.id) },
+                         titles: {
+                             Dictionary(uniqueKeysWithValues: state.models
+                                 .filter { !$0.keyConfigured }
+                                 .map { ($0.id, "\($0.id)（未配 Key，不可用）") })
+                         },
+                         disabled: { Set(state.models.filter { !$0.keyConfigured }.map(\.id)) },
+                         warn: curNoKey,
+                         prepare: {
+                             if state.models.isEmpty { await state.refreshModels(quiet: true) }
+                         }) { m in
                     Task { await state.switchModel(m) }
                 }
                 Spacer(minLength: 12)

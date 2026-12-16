@@ -52,7 +52,7 @@ class VectorIndexTest {
         assertTrue(hits.stream().anyMatch(h -> h.snippet().startsWith("[sym] ")));
 
         String meta = Files.readString(home.resolve("index").resolve(VectorIndex.wsHash(ws)).resolve("meta.json"));
-        assertTrue(meta.contains("\"format\":\"v4\""));
+        assertTrue(meta.contains("\"format\":\"v5\""));
         assertTrue(meta.contains("\"embedder\""));
     }
 
@@ -91,6 +91,75 @@ class VectorIndexTest {
     }
 
     @Test
+    void structuralChunksCoverPythonGoRustAndKotlin() throws Exception {
+        Path home = temp.resolve("home");
+        Path ws = temp.resolve("ws");
+        Path src = ws.resolve("src");
+        Files.createDirectories(src);
+        Files.writeString(src.resolve("app.py"), """
+                def alpha():
+                    print("alphaPyMarker")
+                    return 1
+
+
+                def beta():
+                    print("betaPyMarker")
+                    return 2
+                """);
+        Files.writeString(src.resolve("main.go"), """
+                package main
+
+                func Alpha() string {
+                	return "alphaGoMarker"
+                }
+
+                func Beta() string {
+                	return "betaGoMarker"
+                }
+                """);
+        Files.writeString(src.resolve("lib.rs"), """
+                pub fn alpha() -> String {
+                    String::from("alphaRsMarker")
+                }
+
+                pub fn beta() -> String {
+                    String::from("betaRsMarker")
+                }
+                """);
+        Files.writeString(src.resolve("Main.kt"), """
+                fun alpha(): String {
+                    return "alphaKtMarker"
+                }
+
+                fun beta(): String {
+                    return "betaKtMarker"
+                }
+                """);
+        VectorIndex index = index(home);
+        VectorIndex.Status st = index.refresh(ws);
+        assertEquals(4, st.files());
+        assertTrue(st.chunks() > 0);
+
+        assertSymChunk(index, ws, "alphaPyMarker", "[sym] alpha");
+        assertSymChunk(index, ws, "betaPyMarker", "[sym] beta");
+        assertSymChunk(index, ws, "alphaGoMarker", "[sym] Alpha");
+        assertSymChunk(index, ws, "betaGoMarker", "[sym] Beta");
+        assertSymChunk(index, ws, "alphaRsMarker", "[sym] alpha");
+        assertSymChunk(index, ws, "betaRsMarker", "[sym] beta");
+        assertSymChunk(index, ws, "alphaKtMarker", "[sym] alpha");
+        assertSymChunk(index, ws, "betaKtMarker", "[sym] beta");
+
+        String meta = Files.readString(home.resolve("index").resolve(VectorIndex.wsHash(ws)).resolve("meta.json"));
+        assertTrue(meta.contains("\"format\":\"v5\""));
+    }
+
+    private static void assertSymChunk(VectorIndex index, Path ws, String marker, String header) {
+        List<VectorIndex.Hit> hits = index.search(ws, marker, 10);
+        assertTrue(hits.stream().anyMatch(h -> h.snippet().startsWith(header) && h.snippet().contains(marker)),
+                "应命中带结构符号头的独立方法 chunk：" + marker + " -> " + hits);
+    }
+
+    @Test
     void capDoesNotSplitSurrogatePairs() throws Exception {
         java.lang.reflect.Method m = VectorIndex.class.getDeclaredMethod("cap", String.class, int.class);
         m.setAccessible(true);
@@ -114,7 +183,7 @@ class VectorIndexTest {
 
         Path dir = home.resolve("index").resolve(VectorIndex.wsHash(ws));
         String meta = Files.readString(dir.resolve("meta.json"));
-        Files.writeString(dir.resolve("meta.json"), meta.replace("\"format\":\"v4\"", "\"format\":\"v1\""));
+        Files.writeString(dir.resolve("meta.json"), meta.replace("\"format\":\"v5\"", "\"format\":\"v1\""));
 
         VectorIndex second = index(home);
         VectorIndex.Status loaded = second.status(ws);

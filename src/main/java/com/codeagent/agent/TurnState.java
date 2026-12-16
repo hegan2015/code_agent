@@ -87,6 +87,34 @@ final class TurnState {
     List<Map<String, Object>> frozenSchemas;
     /** 冻结时的轮类型：意图变化才允许换表。 */
     TurnPlan.Kind frozenKind;
+    /** 单轮软预算基线与会话内状态：软预算只提示（turnStopTools=true 时才摘工具）。 */
+    double turnStartCost = 0;
+    boolean turnSoftHalfWarned = false;
+    boolean turnSoftFullWarned = false;
+    boolean turnSoftConverged = false;
+    /** 同一验证失败签名的连续轮数：连续失败触发计费止损。 */
+    String lastVerifyFailSig;
+    int verifyFailStreak = 0;
+    /** 已注入过根因归类提示的验证失败签名：同一签名每轮只提示一次。 */
+    final Set<String> verifyTriageInjected = new HashSet<>();
+    /** 已注入过历史失败模式提示的失败签名。 */
+    final Set<String> failureMemoryInjected = new HashSet<>();
+    /** 收尾自审每轮只审一次：注入修正提示后不再重复打断。 */
+    boolean selfReviewed = false;
+    /** 本轮是否取得过验证通过证据（Bash 验收命令 / VerifyItem / 自动验证）。 */
+    boolean verificationSeen = false;
+    /** 计划质量评审每轮只做一次。 */
+    boolean planReviewDone = false;
+    boolean planReviewInjected = false;
+    /** 验证连续失败时第二意见只尝试一次，仍失败就按原逻辑止损。 */
+    boolean verifySecondOpinionTried = false;
+    /** 最近一次验证命令与失败归类信息：供收尾回滚建议与经验沉淀复用。 */
+    String lastVerifyCommand = null;
+    String verifyFailKind = null;
+    String lastVerifyFailSummary = null;
+    String verifyFailHint = null;
+    /** 上一轮实际调用的模型：用于在 model_usage 里标注本轮是否发生模型切换。 */
+    String lastCalledModel;
 
     /** 本轮工具结果分析结论：进度分析与收敛增强两个阶段共用。 */
     boolean ledgerProgress = false;

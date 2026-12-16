@@ -6,6 +6,7 @@ import com.codeagent.llm.ModelRouter;
 import com.codeagent.permission.PermissionMode;
 import com.codeagent.tool.builtin.Requirements;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -17,7 +18,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * auto 路由的会话内决策：选模、压缩辅助模型、失败剔除。
+ * auto 路由的会话内决策：选模、压缩辅助模型候选、失败剔除。
  * 抽出来是为了让 AgentLoop 的轮次编排不必和成本/窗口排序细节缠在一起。
  */
 final class ModelSelector {
@@ -46,6 +47,14 @@ final class ModelSelector {
             s.lastModelUsed = s.modelName;
             s.extra.remove("auto_reason");
             return s.modelName;
+        }
+        /* 第二意见：验证连续失败/回答含糊时用能力档重新评估，覆盖本轮固定模型，只消费一次。 */
+        Object pendingOpinion = s.extra.remove("second_opinion_pending");
+        if (pendingOpinion instanceof String opinionReason && !opinionReason.isBlank()) {
+            String picked = secondOpinion(s, out, occupancy, opinionReason);
+            if (picked != null) {
+                return picked;
+            }
         }
         boolean thinking = thinkingPhase(s);
         boolean repair = verifyFailed(s);
@@ -86,6 +95,36 @@ final class ModelSelector {
         }
         s.lastModelUsed = name;
         return name;
+    }
+
+    /** 第二意见选模：走能力档并固定住，事件里标明触发原因与是否实际换模。 */
+    private String secondOpinion(AgentSession s, AgentEventListener out, int occupancy, String trigger) {
+        try {
+            ModelRouter.Decision d = router.routeStrong(s, occupancy, excludedModels(s));
+            String name = d.model() == null ? models.strongDefault() : d.model();
+            if (name == null || name.isBlank()) {
+                return null;
+            }
+            String from = s.lastModelUsed;
+            String why = "第二意见（" + trigger + "）→ " + d.reason();
+            s.extra.put("auto_reason", why);
+            s.extra.put("auto_fallbacks", d.fallbacks());
+            s.extra.put("turn_pinned_model", name);
+            s.extra.put("turn_pin_reason", why);
+            Map<String, Object> ev = new LinkedHashMap<>();
+            ev.put("from", from);
+            ev.put("to", name);
+            ev.put("reason", why);
+            ev.put("trigger", trigger);
+            ev.put("changed", from != null && !from.equals(name));
+            if (out != null) {
+                out.onEvent("second_opinion", ev);
+            }
+            s.lastModelUsed = name;
+            return name;
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /**
@@ -135,15 +174,50 @@ final class ModelSelector {
         return Boolean.TRUE.equals(s.extra.get("escalate_turn"));
     }
 
-    /** 压缩/摘要是纯文本活，不必占用强模型额度；候选取不到时用主模型。 */
-    ChatModel compactionModel(AgentSession s, ChatModel main, int occupancy) {
+    /**
+     * 压缩/摘要的候选模型列表（按成本升序，健康度与窗口过滤由 router 负责）：
+     * 与摘要生成共用同一口径，不再各自读 cheapModel；主模型放在最后兜底，
+     * 调用方按顺序逐个尝试，失败换下一个。非 AUTO 或路由不可用时只返回主模型。
+     */
+    List<ChatModel> compactionCandidates(AgentSession s, ChatModel main, int occupancy) {
+        List<ChatModel> out = new ArrayList<>();
         if (!ModelCatalog.AUTO.equals(s.modelName)) {
-            return main;
+            if (main != null) {
+                out.add(main);
+            }
+            return out;
         }
         try {
-            return models.get(router.auxModel(s, occupancy, s.lastModelUsed, excludedModels(s)));
-        } catch (RuntimeException e) {
-            return main;
+            Set<String> excluded = excludedModels(s);
+            for (ModelRouter.Candidate c : router.candidates(s, occupancy, excluded)) {
+                addCandidate(out, main, c.name());
+            }
+        } catch (RuntimeException ignored) {
+            // 路由异常时退回主模型
+        }
+        if (main != null && out.stream().noneMatch(m -> m.name().equals(main.name()))) {
+            out.add(main);
+        }
+        return out;
+    }
+
+    private void addCandidate(List<ChatModel> out, ChatModel main, String name) {
+        if (name == null || name.isBlank() || "local-stub".equals(name)) {
+            return;
+        }
+        if (main != null && main.name().equals(name)) {
+            return;
+        }
+        if (out.stream().anyMatch(m -> m.name().equals(name))) {
+            return;
+        }
+        try {
+            ChatModel m = models.get(name);
+            if (m != null && !"local-stub".equals(m.name())) {
+                out.add(m);
+            }
+        } catch (RuntimeException ignored) {
+            // 单个候选不可用时跳过
         }
     }
 

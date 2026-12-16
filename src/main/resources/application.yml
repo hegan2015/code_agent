@@ -42,6 +42,25 @@ codeagent:
   # 金额兜底闸：每跨一个整元提醒；累计到该值（CNY 口径）才摘工具强制收敛。
   # 100 是失控保护网，不是预算目标——正常长任务（实测单会话可达 ¥50+）不该被拦腰打断。
   session-hard-cost: 100
+  # 单轮软预算：过半提示收敛、到顶提示收口；turn-stop-tools=true 时到顶直接摘工具并中止本轮
+  turn-soft-cost: 5.0
+  turn-soft-rounds: 50
+  turn-soft-tokens: 2000000
+  turn-stop-tools: false
+  # 摘要压缩：输入渲染上限（字符）与输出 token 上限
+  summary-input-cap: 500
+  summary-output-tokens: 800
+  # 分级淘汰批处理：每 N 轮才做一次 evict（1=每轮，保持旧行为）
+  evict-every-rounds: 1
+  # 跨会话模型成本台账：实测均次用于 auto 路由排序
+  model-ledger-enabled: true
+  model-ledger-window-days: 30
+  model-ledger-max-samples: 50
+  # 跨会话失败模式记忆：同类命令失败近 N 天出现过时注入提示，避免重复无效尝试
+  failure-memory-enabled: true
+  failure-memory-window-days: 30
+  # 长期经验沉淀：把本轮通过的验证命令/失败归类写入项目记忆，跨会话通过记忆索引继承
+  lesson-memory-enabled: true
   headless: false
   # 新建会话缺省权限模式：ASK=兜底询问 / AUTO=免兜底询问（deny 与高危仍生效）
   default-mode: ${CODEAGENT_DEFAULT_MODE:ASK}

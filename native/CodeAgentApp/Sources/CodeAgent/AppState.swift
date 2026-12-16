@@ -521,6 +521,8 @@ final class AppState {
                 let active = await MainActor.run { NSApp.isActive }
                 try? await Task.sleep(nanoseconds: active ? 5_000_000_000 : 15_000_000_000)
                 guard let self, !Task.isCancelled else { return }
+                // 启动时后端可能还没就绪，首次 /api/models 失败后在这里补拉
+                if self.models.isEmpty { await self.refreshModels(quiet: true) }
                 await self.refreshSessions(quiet: true)
                 let front = await MainActor.run { NSApp.isActive }
                 if let id = self.selectedID, front {
@@ -606,7 +608,7 @@ final class AppState {
         }
     }
 
-    func refreshModels() async {
+    func refreshModels(quiet: Bool = false) async {
         do {
             let j = try await backend.models()
             let rows = j["models"].array.isEmpty ? j.array : j["models"].array
@@ -617,7 +619,7 @@ final class AppState {
                           keyConfigured: $0["key_configured"].boolOr(true))
             }
         } catch {
-            failure = error.localizedDescription
+            if !quiet { failure = error.localizedDescription }
         }
     }
 
@@ -1939,7 +1941,10 @@ final class AppState {
     func switchModel(_ model: String) async {
         guard let id = selectedID else { return }
         do {
-            _ = try await backend.slash(id, input: "/model \(model)")
+            let r = try await backend.slash(id, input: "/model \(model)")
+            if !r["ok"].boolOr(true) {
+                failure = r["text"].text.isEmpty ? "切换模型失败" : r["text"].text
+            }
             await loadSnapshot(id)
         } catch { failure = error.localizedDescription }
     }

@@ -32,6 +32,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SubAgentRunnerTest {
@@ -159,6 +161,93 @@ class SubAgentRunnerTest {
         assertFalse(SubAgentRunner.shouldRetryReceipt("general-purpose",
                 Map.of("receipt_check", Map.of("ok", true, "issues", List.of()))));
         assertFalse(SubAgentRunner.shouldRetryReceipt("general-purpose", Map.of()));
+    }
+
+    @Test
+    void directStructuredReceiptSkipsSummaryModelAndReportsCostCurrency() throws Exception {
+        Fixture f = new Fixture();
+        java.nio.file.Files.writeString(temp.resolve("a.txt"), "line1\nline2\n");
+        when(f.loop.run(any(), anyString())).thenAnswer(call -> {
+            AgentSession child = call.getArgument(0);
+            if (child.depth > 0) {
+                child.focusFiles.add("a.txt");
+            }
+            return new AgentLoop.Turn(StopReason.completed,
+                    "{\"conclusion\":\"已确认\",\"changed_files\":[],\"citations\":[{\"file\":\"a.txt\",\"line\":1}]}", 1);
+        });
+        f.parent.hardCost = 8;
+
+        SubAgentRunner.Dispatch d = f.runner.dispatch(f.parent, "inspect", "prompt",
+                "general-purpose", "default", false, null);
+
+        assertNull(d.error());
+        Map<String, Object> sum = f.runner.summary(d.taskId());
+        assertEquals("direct", sum.get("summary_source"), "末轮已是结构化 JSON 时直接采用，不再调摘要模型");
+        assertEquals("已确认", sum.get("conclusion"));
+        assertEquals("completed", sum.get("status"));
+        assertTrue(sum.containsKey("cost"));
+        assertTrue(sum.containsKey("currency"));
+        verify(f.models, never()).get(anyString());
+        assertFalse(f.parent.extra.containsKey("subagent_reserved_cost"), "子任务收尾后必须释放预算预留");
+    }
+
+    @Test
+    void dispatchRejectedWhenParentBudgetExhausted() {
+        Fixture f = new Fixture();
+        f.parent.hardCost = 1.0;
+        f.parent.cost = 2.0;
+        f.parent.costCny = 2.0;
+        f.parent.costCurrency = "CNY";
+
+        SubAgentRunner.Dispatch d = f.runner.dispatch(f.parent, "inspect", "prompt",
+                "explore", "default", false, null);
+
+        assertNotNull(d.error());
+        assertTrue(d.error().contains("预算"), d.error());
+        assertNull(d.taskId());
+        verify(f.loop, never()).run(any(), anyString());
+    }
+
+    @Test
+    void malformedFinalReceiptGetsOneFormatRepairContinuation() throws Exception {
+        Fixture f = new Fixture();
+        java.nio.file.Files.writeString(temp.resolve("a.txt"), "line1\n");
+        java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+        when(f.loop.run(any(), anyString())).thenAnswer(call -> {
+            AgentSession child = call.getArgument(0);
+            if (child.depth > 0) {
+                child.focusFiles.add("a.txt");
+            }
+            if (runs.getAndIncrement() == 0) {
+                return new AgentLoop.Turn(StopReason.completed, "自由文本结论，没有 JSON", 3);
+            }
+            // 第二次是宿主发起的格式纠错续跑：应带 receiptFormatRepair 指令并返回合法 JSON
+            String prompt = call.getArgument(1);
+            assertTrue(prompt.contains("合法的结构化 JSON 回执"), prompt);
+            return new AgentLoop.Turn(StopReason.completed,
+                    "{\"conclusion\":\"已修正\",\"changed_files\":[],\"citations\":[{\"file\":\"a.txt\",\"line\":1}]}", 1);
+        });
+
+        SubAgentRunner.Dispatch d = f.runner.dispatch(f.parent, "inspect", "prompt",
+                "general-purpose", "default", false, null);
+
+        assertNull(d.error());
+        Map<String, Object> sum = f.runner.summary(d.taskId());
+        assertEquals("direct", sum.get("summary_source"), "格式纠错后直接采用结构化回执，不再调摘要模型");
+        assertEquals(1, ((Number) sum.get("receipt_format_retry")).intValue());
+        assertEquals("已修正", sum.get("conclusion"));
+        assertEquals(2, runs.get(), "末轮非 JSON 只纠错续跑一次");
+        assertTrue(f.events.stream().anyMatch(e -> "subagent_progress".equals(e.event())
+                && "receipt_format_retry".equals(e.payload().get("last_event"))));
+    }
+
+    @Test
+    void parseSummaryJsonToleratesFenceAndRejectsPlainText() {
+        Map<String, Object> parsed = SubAgentRunner.parseSummaryJson("```json\n{\"conclusion\":\"ok\"}\n```");
+        assertNotNull(parsed);
+        assertEquals("ok", parsed.get("conclusion"));
+        assertNull(SubAgentRunner.parseSummaryJson("普通文本总结，不是 JSON"));
+        assertNull(SubAgentRunner.parseSummaryJson(null));
     }
 
     private record Event(String event, Map<String, Object> payload) {

@@ -17,6 +17,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -34,8 +35,9 @@ public class VectorIndex {
     private static final int STRUCT_TEXT_CAP = 1400;
     private static final int STRUCT_MAX_CHUNKS = 400;
     /** 索引格式版本：chunk 文本结构变化时递增，旧磁盘索引整体重建。
-     *  v4：切块从「定长滑窗+截断」改为「字符预算连续切块」，chunk 文本与行覆盖变化，旧索引必须重建。 */
-    private static final String FORMAT = "v4";
+     *  v4：切块从「定长滑窗+截断」改为「字符预算连续切块」，chunk 文本与行覆盖变化，旧索引必须重建。
+     *  v5：结构感知分块从 Java/JS/TS 扩展到 Python/Go/Rust/Kotlin，新增语言 chunk 文本与行覆盖变化，旧索引必须重建。 */
+    private static final String FORMAT = "v5";
     /** refresh TTL 节流：检索/预取高频调用时 30s 内直接返回旧快照，避免每次全量重扫与锁竞争。 */
     private static final long REFRESH_TTL_MS = 30_000;
     /** 检索文件级多样性：每文件最多保留的 chunk 数，防止单文件垄断 topK。 */
@@ -468,16 +470,22 @@ public class VectorIndex {
     }
 
     /**
-     * 结构感知分块（Java/JS/TS）：按方法/函数体切 chunk，头顶仍带 [sym]，让召回落在具体方法；
+     * 结构感知分块（Java/JS/TS/Python/Go/Rust/Kotlin）：按方法/函数体切 chunk，头顶仍带 [sym]，让召回落在具体方法；
      * 超长方法按字符预算切段（保留符号头与行区间）而不是截断丢行；
      * 类声明/字段/导入等未覆盖区域回退滑窗。括号不配对或没有可调用符号时整体回退滑窗。
+     * C/C++ 暂不开启：SymbolIndex 对其只解析类型符号（无 method/function/ctor），没有可用的 callable 边界。
      */
     private List<Chunk> structuralChunks(String rel, String[] lines, List<SymbolIndex.Symbol> fileSyms,
                                          long[] meta, String hash) {
-        boolean java = rel.endsWith(".java");
-        boolean js = rel.endsWith(".ts") || rel.endsWith(".tsx") || rel.endsWith(".js") || rel.endsWith(".jsx")
-                || rel.endsWith(".mjs") || rel.endsWith(".cjs");
-        if (!java && !js) {
+        String lower = rel.toLowerCase(Locale.ROOT);
+        boolean java = lower.endsWith(".java");
+        boolean js = lower.endsWith(".ts") || lower.endsWith(".tsx") || lower.endsWith(".js") || lower.endsWith(".jsx")
+                || lower.endsWith(".mjs") || lower.endsWith(".cjs");
+        boolean python = lower.endsWith(".py");
+        boolean go = lower.endsWith(".go");
+        boolean rust = lower.endsWith(".rs");
+        boolean kotlin = lower.endsWith(".kt") || lower.endsWith(".kts");
+        if (!java && !js && !python && !go && !rust && !kotlin) {
             return List.of();
         }
         List<SymbolIndex.Symbol> callables = new ArrayList<>();
@@ -494,7 +502,23 @@ public class VectorIndex {
         int id = 0;
         for (SymbolIndex.Symbol s : callables) {
             int start = s.line() - 1;
-            int end = codeBlockEnd(lines, start);
+            // SymbolIndex 的多行正则以 ^\s* 开头，声明前有空行时符号行号会落在空行上；前移到真实声明行
+            while (start < lines.length && lines[start].isBlank()) {
+                start++;
+            }
+            if (start >= lines.length) {
+                continue;
+            }
+            int end;
+            if (python) {
+                // Python 无花括号，按缩进确定 def 块范围
+                end = pythonBlockEnd(lines, start);
+            } else if (kotlin && isKotlinExpressionBody(lines[start])) {
+                // Kotlin 表达式体（fun f() = expr）声明行即完整块，避免把后续函数吞进同一 chunk
+                end = start;
+            } else {
+                end = codeBlockEnd(lines, start);
+            }
             if (end < start) {
                 end = start;
             }
@@ -608,6 +632,62 @@ public class VectorIndex {
         return body.substring(0, cut);
     }
 
+    /** Python 无花括号：按缩进确定 def 块结束行（0-based），空行与更深缩进行属于块内。 */
+    private static int pythonBlockEnd(String[] lines, int start) {
+        int baseIndent = indentOf(lines[start]);
+        int last = start;
+        for (int i = start + 1; i < lines.length; i++) {
+            String line = lines[i];
+            if (line.isBlank()) {
+                continue;
+            }
+            if (indentOf(line) <= baseIndent) {
+                break;
+            }
+            last = i;
+        }
+        return last;
+    }
+
+    private static int indentOf(String line) {
+        int n = 0;
+        while (n < line.length() && (line.charAt(n) == ' ' || line.charAt(n) == '\t')) {
+            n++;
+        }
+        return n;
+    }
+
+    /** Kotlin 表达式体函数（fun f() = expr）没有花括号，声明行即完整块；含 `{...}` 体时仍走括号配对。 */
+    private static boolean isKotlinExpressionBody(String line) {
+        int depth = 0;
+        boolean sawEq = false;
+        boolean quote = false;
+        for (int p = 0; p < line.length(); p++) {
+            char c = line.charAt(p);
+            if (quote) {
+                if (c == '\\') {
+                    p++;
+                } else if (c == '"') {
+                    quote = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                quote = true;
+            } else if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                depth--;
+            } else if (c == '{' && depth == 0) {
+                return false;
+            } else if (c == '=' && depth == 0 && p > 0 && line.charAt(p - 1) != '!' && line.charAt(p - 1) != '<'
+                    && line.charAt(p - 1) != '>' && line.charAt(p - 1) != '=') {
+                sawEq = true;
+            }
+        }
+        return sawEq;
+    }
+
     /** 从声明行起做括号配对，返回块结束行（0-based）；无花括号的声明按分号/文件尾收口。 */
     static int codeBlockEnd(String[] lines, int start) {
         int depth = 0;
@@ -642,8 +722,15 @@ public class VectorIndex {
                     p++;
                     continue;
                 }
-                if (c == '"' || c == '\'' || c == '`') {
+                if (c == '"' || c == '`') {
                     quote = c;
+                    continue;
+                }
+                if (c == '\'') {
+                    // 只有形如 'a'/'\n' 的字符字面量才进入引号态；Rust 生命周期 &'static 不能误吞后续花括号
+                    if (isCharLiteral(line, p)) {
+                        quote = c;
+                    }
                     continue;
                 }
                 if (c == '{') {
@@ -661,6 +748,14 @@ public class VectorIndex {
             }
         }
         return lines.length - 1;
+    }
+
+    /** 单引号字符字面量判定：'a' 或 '\n' / '\'' 这类转义；其他单引号（Rust 生命周期）按普通字符处理。 */
+    private static boolean isCharLiteral(String line, int p) {
+        if (p + 2 < line.length() && line.charAt(p + 1) != '\\' && line.charAt(p + 2) == '\'') {
+            return true;
+        }
+        return p + 3 < line.length() && line.charAt(p + 1) == '\\' && line.charAt(p + 3) == '\'';
     }
 
     private static String symHeaderOf(SymbolIndex.Symbol s) {

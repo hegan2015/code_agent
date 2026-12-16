@@ -21,6 +21,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -106,6 +107,41 @@ class TeamBudgetGateTest {
         verify(sessions, timeout(2000)).deliverReceipt(eq(parent), contains("触硬闸"));
         assertTrue(runner.status().stream().anyMatch(m -> st.teamId().equals(m.get("team_id"))
                 && Boolean.TRUE.equals(m.get("terminated"))));
+        release.countDown();
+    }
+
+    @Test
+    void defaultMemberUnderAutoParentResolvesToConcreteModel() throws Exception {
+        TeamLoader loader = mock(TeamLoader.class);
+        TeamOwnership ownership = mock(TeamOwnership.class);
+        SessionManager sessions = mock(SessionManager.class);
+        SessionEventBus bus = new SessionEventBus();
+        AgentLoop loop = mock(AgentLoop.class);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        when(loop.run(any(), anyString())).thenAnswer(inv -> {
+            entered.countDown();
+            release.await(5, TimeUnit.SECONDS);
+            return null;
+        });
+        ModelCatalog models = mock(ModelCatalog.class);
+        when(models.strongDefault()).thenReturn("m-strong");
+        TeamRunner runner = new TeamRunner(loader, ownership, sessions, bus, models, provider(loop));
+        AgentSession parent = new AgentSession("p_team", temp, ModelCatalog.AUTO);
+        when(sessions.context(parent)).thenReturn(new ToolContext(parent, temp, List.of()));
+        when(sessions.all()).thenReturn(List.of(parent));
+        TeamLoader.Team def = new TeamLoader.Team("demo", "lead",
+                List.of(new TeamLoader.Member("lead", "统筹", List.of("ReadFile"), List.of(), "default")),
+                new TeamLoader.Limits(5, 50, 100L, -1, -1), List.of());
+        when(loader.load(eq(parent), eq("demo"), any())).thenReturn(new TeamLoader.Loaded(def, null));
+
+        TeamRunner.Started st = runner.start(parent, "demo", "目标");
+        assertNull(st.error());
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+        AgentSession lead = runner.roster(st.teamId()).get("lead");
+        assertNotEquals(ModelCatalog.AUTO, lead.modelName, "default 成员不能继承虚拟模型名 AUTO");
+        assertEquals("m-strong", lead.modelName);
         release.countDown();
     }
 

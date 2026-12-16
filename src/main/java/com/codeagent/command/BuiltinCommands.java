@@ -569,6 +569,31 @@ public class BuiltinCommands {
                     .append("（命中 ").append(s.cacheHitTokens).append(" / 输入 ").append(s.promptTokens)
                     .append("，命中部分按缓存价计费）\n");
         }
+        /* 缓存节省估算：会话累计命中 tokens × (input − input_cache_hit) / 1e6；缺价或未配缓存价不猜。 */
+        if (l.price() == null || !l.price().cacheConfigured()) {
+            sb.append("缓存节省估算：未配缓存价，无法估算\n");
+        } else {
+            double saved = s.cacheHitTokens * (l.price().input() - l.price().inputCacheHit()) / 1_000_000d;
+            double savedRounded = Math.round(saved * 1_000_000d) / 1_000_000d;
+            String priceCur = l.currency() == null ? "" : l.currency();
+            if ("USD".equalsIgnoreCase(priceCur)) {
+                double fx = pricing.fxUsdCny();
+                if (fx > 0) {
+                    double cny = Math.round(saved * fx * 1_000_000d) / 1_000_000d;
+                    sb.append("缓存节省估算：≈").append(cny).append(" CNY（按命中 ").append(s.cacheHitTokens)
+                            .append(" tokens × (input − input_cache_hit) 单价估算，原币 ").append(savedRounded)
+                            .append(" USD × fx ").append(fx).append("）\n");
+                } else {
+                    sb.append("缓存节省估算：").append(savedRounded)
+                            .append(" USD（未配 fx_usd_cny，无法折算 ≈CNY；按命中 tokens × (input − input_cache_hit) 单价估算）\n");
+                }
+            } else {
+                sb.append("缓存节省估算：").append(savedRounded)
+                        .append(priceCur.isEmpty() ? "" : " " + priceCur)
+                        .append("（按命中 ").append(s.cacheHitTokens)
+                        .append(" tokens × (input − input_cache_hit) 单价估算）\n");
+            }
+        }
         sb.append("当前估算占用 ").append(b.total()).append(" tokens（").append(m.get("window_percent"))
                 .append("，").append(b.basis()).append("）——估算与实测并列，不混为一谈\n");
         String cur = (String) m.get("currency");

@@ -45,6 +45,8 @@ public class ToolExecutor {
     private static final Set<String> SNAPSHOT_TOOLS = Set.of("WriteFile", "EditFile");
     /** 检索类输出走首尾摘要：命中行自带 file:line，摘要后仍可引用，尾部提示不被截掉。 */
     private static final Set<String> DIGEST_SEARCH_TOOLS = Set.of("Grep", "Glob", "SymbolSearch", "SemanticSearch");
+    /** 验收/台账输出可能很长：超阈值压缩为「首尾 + 关键行 + 计数摘要」，保留失败与未完成信息。 */
+    private static final Set<String> DIGEST_OUTPUT_TOOLS = Set.of("VerifyItem", "TaskUpdate");
 
     public ToolExecutor(ToolRegistry registry, PermissionChain chain, ApprovalHost approvalHost, HookBus hooks,
                         CheckpointService checkpoints) {
@@ -137,6 +139,10 @@ public class ToolExecutor {
         }
         if (DIGEST_SEARCH_TOOLS.contains(tool.name()) && result.ok && result.text != null) {
             result.text = ResultDigest.search(result.text);
+        }
+        if (DIGEST_OUTPUT_TOOLS.contains(tool.name()) && result.text != null) {
+            // 成功/失败都压缩：VerifyItem 失败输出同样可能很长，摘要保留首尾与失败关键行
+            result.text = ResultDigest.digestToolOutput(tool.name(), result.text);
         }
         Integer seen = session.signatureCounts.merge(call.signature(), 1, Integer::sum);
         if (seen != null && seen > 1) {

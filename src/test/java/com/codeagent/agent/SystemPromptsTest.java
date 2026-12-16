@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 
+
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -36,6 +37,53 @@ class SystemPromptsTest {
 
         String baselineFail = SystemPrompts.autoVerifyRan("npm test", false, "err", Boolean.FALSE);
         assertTrue(baselineFail.contains("写前基线失败"));
+
+        String triaged = SystemPrompts.autoVerifyRan("./mvnw -o test",
+                false, "Tests run: 3, Failures: 1, Errors: 0", null);
+        assertTrue(triaged.contains("根因归类：test"), triaged);
+        assertTrue(triaged.contains("断言"), "失败回执必须带根因归类与定向修复提示");
+    }
+
+    @Test
+    void citationNudgeCoversMissingAndStale() {
+        String onlyMissing = SystemPrompts.citationFixNudge(List.of("A.java:99"));
+        assertTrue(onlyMissing.contains("A.java:99"));
+        assertTrue(onlyMissing.contains("ReadFile/Grep"));
+        assertFalse(onlyMissing.contains("已变更"));
+
+        String both = SystemPrompts.citationFixNudge(List.of("A.java:99"), List.of("B.java:3（文件在证据采集后已变更，引用需重读确认）"));
+        assertTrue(both.contains("A.java:99"));
+        assertTrue(both.contains("B.java:3"));
+        assertTrue(both.contains("ReadFile"), "stale 引用要求重读确认");
+    }
+
+    @Test
+    void receiptFormatRepairAndFailureMemoryHint() {
+        String repair = SystemPrompts.receiptFormatRepair(2000);
+        assertTrue(repair.contains("\"conclusion\""));
+        assertTrue(repair.contains("changed_files"));
+        assertTrue(repair.contains("2000"));
+        assertTrue(repair.contains("不要调用工具"));
+
+        String hint = SystemPrompts.failureMemoryHint(
+                new FailureMemory.Advice("sig", 2, 3, "./mvnw -o test", "A.java:12 cannot find symbol", "compile"));
+        assertTrue(hint.contains("2 次"));
+        assertTrue(hint.contains("compile"));
+        assertTrue(hint.contains("./mvnw -o test"));
+        assertTrue(hint.contains("A.java:12 cannot find symbol"));
+    }
+
+    @Test
+    void subagentPromptCarriesStructuredReceiptSchema() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws-sub"));
+        AgentSession s = new AgentSession("s_sub", ws, "local-stub");
+        s.subagentType = "explore";
+        s.depth = 1;
+        String prompt = SystemPrompts.main(s, new ToolContext(s, ws, s.additionalDirectories), "", "");
+        assertTrue(prompt.contains("\"conclusion\""), prompt);
+        assertTrue(prompt.contains("changed_files"));
+        assertTrue(prompt.contains("citations"));
+        assertTrue(prompt.contains("2000"), "子代理系统提示必须约束结构化回执 schema 与长度");
     }
 
     @Test
@@ -59,6 +107,28 @@ class SystemPromptsTest {
         String verify = SystemPrompts.VERIFY_HINT;
         assertTrue(verify.contains("可替代证据"), verify);
         assertFalse(verify.contains("「未验证」"), "只留三字标注会让模型把可测问题推回用户：" + verify);
+    }
+
+    @Test
+    void selfReviewPlanReviewAndSecondOpinionHints() {
+        String self = SystemPrompts.selfReviewNudge(List.of(
+                new TurnSelfReview.Finding("unverified_claim", "正文声称测试通过，但本轮没有通过证据")));
+        assertTrue(self.contains("收尾自审"));
+        assertTrue(self.contains("未验证"));
+        assertTrue(self.contains("正文声称测试通过"));
+
+        String plan = SystemPrompts.planReviewHint(List.of("台账项 t1 缺少 acceptance（可复现验收命令/判据）"));
+        assertTrue(plan.contains("计划质量评审"));
+        assertTrue(plan.contains("acceptance"));
+        assertTrue(plan.contains("回滚"));
+
+        String opinion = SystemPrompts.secondOpinionHint("验证连续失败",
+                new com.codeagent.build.FailureTriage.Result("test", "断言失败，先核对测试预期与实现"), "./mvnw -o test");
+        assertTrue(opinion.contains("第二意见"));
+        assertTrue(opinion.contains("验证连续失败"));
+        assertTrue(opinion.contains("./mvnw -o test"));
+        assertTrue(opinion.contains("根因归类：test"));
+        assertTrue(opinion.contains("阻塞卡"));
     }
 
     @Test

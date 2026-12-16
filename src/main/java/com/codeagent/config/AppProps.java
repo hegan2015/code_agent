@@ -37,6 +37,28 @@ public class AppProps {
     /** ASK 模式下工作区内 L1 写入（可回滚的文件改动）是否免询问；false 恢复逐条询问。 */
     private boolean autoAllowLocalWrites = true;
     private String pricingFile = "";
+    /** 单轮软预算（CNY，0=关闭）：过半提示收敛，到顶按 turnStopTools 决定是否摘工具。 */
+    private double turnSoftCost = 5.0;
+    /** 单轮软预算（轮次，0=关闭）。 */
+    private int turnSoftRounds = 50;
+    /** 单轮软预算（累计 token，0=关闭）。 */
+    private long turnSoftTokens = 2_000_000L;
+    /** 单轮软预算到顶时是否摘除写工具转只读汇总；false 只提示不摘。 */
+    private boolean turnStopTools = false;
+    /** 摘要压缩送入模型的单条正文上限（字符）与输出 token 上限。 */
+    private int summaryInputCap = 500;
+    private int summaryOutputTokens = 800;
+    /** 自动压缩/淘汰批处理间隔轮数：>1 时只在每 N 轮或触发摘要压缩时做淘汰，减少改写前缀打断缓存。 */
+    private int evictEveryRounds = 1;
+    /** 跨会话模型成本台账开关、窗口天数与样本上限。 */
+    private boolean modelLedgerEnabled = true;
+    private int modelLedgerWindowDays = 30;
+    private int modelLedgerMaxSamples = 50;
+    /** 跨会话失败模式记忆开关与窗口天数。 */
+    private boolean failureMemoryEnabled = true;
+    private int failureMemoryWindowDays = 30;
+    /** 长期经验沉淀开关：把本轮验证命令/失败归类写入项目记忆，跨会话继承。 */
+    private boolean lessonMemoryEnabled = true;
 
     public String getHome() {
         return home;
@@ -269,5 +291,109 @@ public class AppProps {
 
     public void setPricingFile(String v) {
         this.pricingFile = v;
+    }
+
+    public double getTurnSoftCost() {
+        return turnSoftCost;
+    }
+
+    public void setTurnSoftCost(double v) {
+        this.turnSoftCost = v;
+    }
+
+    public int getTurnSoftRounds() {
+        return turnSoftRounds;
+    }
+
+    public void setTurnSoftRounds(int v) {
+        this.turnSoftRounds = v;
+    }
+
+    public long getTurnSoftTokens() {
+        return turnSoftTokens;
+    }
+
+    public void setTurnSoftTokens(long v) {
+        this.turnSoftTokens = v;
+    }
+
+    public boolean isTurnStopTools() {
+        return turnStopTools;
+    }
+
+    public void setTurnStopTools(boolean v) {
+        this.turnStopTools = v;
+    }
+
+    public int getSummaryInputCap() {
+        return summaryInputCap;
+    }
+
+    public void setSummaryInputCap(int v) {
+        this.summaryInputCap = v;
+    }
+
+    public int getSummaryOutputTokens() {
+        return summaryOutputTokens;
+    }
+
+    public void setSummaryOutputTokens(int v) {
+        this.summaryOutputTokens = v;
+    }
+
+    public int getEvictEveryRounds() {
+        return evictEveryRounds;
+    }
+
+    public void setEvictEveryRounds(int v) {
+        this.evictEveryRounds = v;
+    }
+
+    public boolean isModelLedgerEnabled() {
+        return modelLedgerEnabled;
+    }
+
+    public void setModelLedgerEnabled(boolean v) {
+        this.modelLedgerEnabled = v;
+    }
+
+    public int getModelLedgerWindowDays() {
+        return modelLedgerWindowDays;
+    }
+
+    public void setModelLedgerWindowDays(int v) {
+        this.modelLedgerWindowDays = v;
+    }
+
+    public int getModelLedgerMaxSamples() {
+        return modelLedgerMaxSamples;
+    }
+
+    public void setModelLedgerMaxSamples(int v) {
+        this.modelLedgerMaxSamples = v;
+    }
+
+    public boolean isFailureMemoryEnabled() {
+        return failureMemoryEnabled;
+    }
+
+    public void setFailureMemoryEnabled(boolean v) {
+        this.failureMemoryEnabled = v;
+    }
+
+    public int getFailureMemoryWindowDays() {
+        return failureMemoryWindowDays;
+    }
+
+    public void setFailureMemoryWindowDays(int v) {
+        this.failureMemoryWindowDays = v;
+    }
+
+    public boolean isLessonMemoryEnabled() {
+        return lessonMemoryEnabled;
+    }
+
+    public void setLessonMemoryEnabled(boolean v) {
+        this.lessonMemoryEnabled = v;
     }
 }

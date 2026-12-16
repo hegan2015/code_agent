@@ -91,4 +91,68 @@ class TestMapTest {
         write("go/internal/app.go");
         assertEquals("go test ./...", TestMap.verifyCommand(go, List.of("internal/app.go")));
     }
+
+    @Test
+    void infersRustDotnetRubyPhpAndMake() throws Exception {
+        Path rust = temp.resolve("rust");
+        Files.createDirectories(rust.resolve("src"));
+        Files.writeString(rust.resolve("Cargo.toml"), "x");
+        Files.writeString(rust.resolve("src/main.rs"), "fn main(){}");
+        assertEquals("cargo test", TestMap.verifyCommand(rust, List.of("src/main.rs")));
+
+        Path dotnet = temp.resolve("dotnet");
+        Files.createDirectories(dotnet);
+        Files.writeString(dotnet.resolve("App.csproj"), "x");
+        Files.writeString(dotnet.resolve("Program.cs"), "x");
+        assertEquals("dotnet test", TestMap.verifyCommand(dotnet, List.of("Program.cs")));
+
+        Path ruby = temp.resolve("ruby");
+        Files.createDirectories(ruby.resolve("spec"));
+        Files.writeString(ruby.resolve("Gemfile"), "x");
+        Files.writeString(ruby.resolve("app.rb"), "x");
+        assertEquals("bundle exec rspec", TestMap.verifyCommand(ruby, List.of("app.rb")));
+
+        Path php = temp.resolve("php");
+        Files.createDirectories(php);
+        Files.writeString(php.resolve("artisan"), "x");
+        Files.writeString(php.resolve("app.php"), "x");
+        assertEquals("php artisan test", TestMap.verifyCommand(php, List.of("app.php")));
+
+        Path make = temp.resolve("make");
+        Files.createDirectories(make);
+        Files.writeString(make.resolve("Makefile"), "build:\n\t@true\ntest:\n\t@true\n");
+        Files.writeString(make.resolve("main.c"), "int main(){}");
+        assertEquals("make test", TestMap.verifyCommand(make, List.of("main.c")));
+    }
+
+    @Test
+    void nodePackageManagerAndTestScriptVariants() throws Exception {
+        Path pnpm = temp.resolve("pnpm");
+        Files.createDirectories(pnpm.resolve("src"));
+        Files.writeString(pnpm.resolve("package.json"), "{}");
+        Files.writeString(pnpm.resolve("pnpm-lock.yaml"), "x");
+        Files.writeString(pnpm.resolve("src/a.ts"), "x");
+        assertEquals("pnpm test", TestMap.verifyCommand(pnpm, List.of("src/a.ts")));
+
+        Path yarn = temp.resolve("yarn");
+        Files.createDirectories(yarn.resolve("src"));
+        Files.writeString(yarn.resolve("package.json"), "{}");
+        Files.writeString(yarn.resolve("yarn.lock"), "x");
+        Files.writeString(yarn.resolve("src/a.ts"), "x");
+        assertEquals("yarn test", TestMap.verifyCommand(yarn, List.of("src/a.ts")));
+
+        Path vitest = temp.resolve("vitest");
+        Files.createDirectories(vitest.resolve("src"));
+        Files.writeString(vitest.resolve("package.json"),
+                "{\"scripts\":{\"test\":\"vitest run\"}}");
+        Files.writeString(vitest.resolve("src/a.ts"), "x");
+        assertEquals("npx vitest run", TestMap.verifyCommand(vitest, List.of("src/a.ts")));
+
+        Path none = temp.resolve("none");
+        Files.createDirectories(none.resolve("src"));
+        Files.writeString(none.resolve("package.json"),
+                "{\"scripts\":{\"test\":\"echo \\\"Error: no test specified\\\" && exit 1\"}}");
+        Files.writeString(none.resolve("src/a.ts"), "x");
+        assertNull(TestMap.verifyCommand(none, List.of("src/a.ts")));
+    }
 }

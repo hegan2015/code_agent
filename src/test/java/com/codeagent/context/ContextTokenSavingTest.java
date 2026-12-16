@@ -137,6 +137,33 @@ class ContextTokenSavingTest {
     }
 
     @Test
+    void summaryInputKeepsPinnedConstraintsOpenTasksAndAnchors() throws Exception {
+        Path ws = Files.createDirectories(temp.resolve("ws-sum"));
+        Files.createDirectories(ws.resolve(".codeagent/tasks"));
+        Files.writeString(ws.resolve(".codeagent/tasks/s_sum.json"), """
+                {"version":1,"rev":2,"tasks":[
+                  {"id":"t_open","content":"补齐失败归类","status":"in_progress","acceptance":"./mvnw -o test","note":"进行中"},
+                  {"id":"t_done","content":"已完成的旧任务","status":"completed","acceptance":"true"},
+                  {"id":"t_drop","content":"放弃的任务","status":"dropped","drop_reason":"不需要"}
+                ]}""");
+        AgentSession s = new AgentSession("s_sum", ws, "local-stub");
+        s.pinnedConstraints.add("不得改动数据库配置");
+        List<ChatMessage> old = List.of(ChatMessage.user("请按约束完成"));
+
+        String render = ContextManager.renderSummaryInput(s, old, 0, 500, List.of("src/A.java:1 #abcd1234"));
+
+        assertTrue(render.contains("不得改动数据库配置"), "硬约束必须进入摘要输入并要求保留");
+        assertTrue(render.contains("t_open") && render.contains("补齐失败归类")
+                && render.contains("in_progress") && render.contains("验收：./mvnw -o test"),
+                "未完成任务台账必须逐项进入摘要输入：" + render);
+        assertFalse(render.contains("t_done"), "已完成任务不应挤占摘要保真输入");
+        assertFalse(render.contains("t_drop"), "已放弃任务不应挤占摘要保真输入");
+        assertTrue(render.contains("src/A.java:1 #abcd1234"), "证据锚点必须保留");
+        assertTrue(ContextManager.SUMMARY_PROMPT.contains("未完成任务台账"), "摘要提示必须要求逐项保留台账");
+        assertTrue(ContextManager.SUMMARY_PROMPT.contains("用户硬约束") && ContextManager.SUMMARY_PROMPT.contains("证据锚点"));
+    }
+
+    @Test
     void compressionKeepsEvidenceAnchors() throws Exception {
         Path ws = Files.createDirectories(temp.resolve("ws4"));
         Files.createDirectories(ws.resolve("src"));
