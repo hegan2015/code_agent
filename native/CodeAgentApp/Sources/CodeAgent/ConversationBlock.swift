@@ -112,13 +112,14 @@ extension AppState {
         let at = p["at_seq"].intOr(0)
         if at < tlSeq { return }
         tlV2 = true
-        var touchedFiles = false
+        var needFull = false
+        var touched: [ConversationBlock] = []
         let removes = p["removes"].array.map { $0.text }.filter { !$0.isEmpty }
         if !removes.isEmpty {
             let drop = Set(removes)
             tlBlocks.removeAll { drop.contains($0.id) }
             rebuildBlockIndex()
-            touchedFiles = true
+            needFull = true
         }
         for up in p["upserts"].array {
             guard let rawDict = up.raw as? [String: Any],
@@ -129,15 +130,27 @@ extension AppState {
                 tlBlockIndex[b.id] = tlBlocks.count
                 tlBlocks.append(b)
             }
-            if b.type == "tool" || b.type == "final" { touchedFiles = true }
+            if b.type == "tool" || b.type == "final" { touched.append(b) }
         }
         if tlBlocks.count > maxTimeline * 2 {
             let drop = tlBlocks.count - maxTimeline * 2
             tlBlocks.removeFirst(drop)
             rebuildBlockIndex()
+            needFull = true
         }
         if at > tlSeq { tlSeq = at }
-        if touchedFiles { syncTurnFilesFromBlocks() }
+        if needFull {
+            syncTurnFilesFromBlocks()
+        } else if !touched.isEmpty {
+            let cur = currentTurnID
+            var fallback = false
+            for b in touched where b.turnId != cur { fallback = true; break }
+            if fallback {
+                syncTurnFilesFromBlocks()
+            } else {
+                for b in touched { upsertTurnFileFromBlock(b) }
+            }
+        }
     }
 
     func rebuildBlockIndex() {
@@ -147,11 +160,64 @@ extension AppState {
         tlBlockIndex = idx
     }
 
+    /// 当前轮 id（最后一个用户块）；从尾部找，通常只扫当前轮后缀
+    var currentTurnID: String {
+        tlBlocks.last(where: { $0.type == "user" })?.turnId ?? ""
+    }
+
     /// 当前轮（最后一个用户块）的所有块
     var currentTurnBlocks: [ConversationBlock] {
-        guard let user = tlBlocks.last(where: { $0.type == "user" }) else { return [] }
-        let tid = user.turnId
-        return tlBlocks.filter { $0.turnId == tid }
+        guard let idx = tlBlocks.lastIndex(where: { $0.type == "user" }) else { return [] }
+        let tid = tlBlocks[idx].turnId
+        var out: [ConversationBlock] = []
+        out.reserveCapacity(16)
+        for i in idx..<tlBlocks.count where tlBlocks[i].turnId == tid {
+            out.append(tlBlocks[i])
+        }
+        return out
+    }
+
+    /// 增量更新当前轮变更清单：patch 只影响单个工具/最终块时避免全轮扫描 + 全量 recount
+    func upsertTurnFileFromBlock(_ b: ConversationBlock) {
+        if b.type == "tool" {
+            if b.hasChange {
+                let ch = b.change
+                upsertTurnFile(path: ch["path"].text,
+                               kind: ch["kind"].text.isEmpty ? "modified" : ch["kind"].text,
+                               before: ch["before"].string, after: ch["after"].string)
+            } else if !b.path.isEmpty, b.state == "ok",
+                      b.name == "WriteFile" || b.name == "EditFile" {
+                upsertTurnFile(path: b.path, kind: "modified", before: nil, after: nil)
+            }
+        } else if b.type == "final" {
+            for f in b.changedFiles {
+                let path = f["path"].text
+                guard !path.isEmpty else { continue }
+                upsertTurnFile(path: path, kind: f["kind"].text.isEmpty ? "modified" : f["kind"].text,
+                               before: nil, after: nil)
+            }
+        }
+    }
+
+    private func upsertTurnFile(path: String, kind: String, before: String?, after: String?) {
+        guard !path.isEmpty else { return }
+        if let i = turnFiles.firstIndex(where: { $0.path == path }) {
+            var f = turnFiles[i]
+            let oldBefore = f.before, oldAfter = f.after, oldKind = f.kind
+            if f.before == nil, let b = before { f.before = b }
+            if let a = after { f.after = a }
+            if f.kind.isEmpty { f.kind = kind }
+            if f.before == nil && f.kind == "created" { f.before = "" }
+            if f.before != oldBefore || f.after != oldAfter || f.kind != oldKind {
+                Self.recount(&f)
+                turnFiles[i] = f
+            }
+        } else {
+            var f = TurnFile(path: path, add: 0, del: 0, before: before, after: after, kind: kind)
+            if f.before == nil && f.kind == "created" { f.before = "" }
+            Self.recount(&f)
+            turnFiles.append(f)
+        }
     }
 
     /// 用当前轮工具/最终块重建本轮变更清单：与旧侧路 turnFiles 同口径，保留已有写前/写后。

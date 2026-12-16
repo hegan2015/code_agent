@@ -135,12 +135,27 @@ export async function loadUsage() {
 }
 
 export async function refreshMonitor() {
-  const body = $('monitorBody');  let data;
+  const body = $('monitorBody');
+  let data;
   try { data = await api('/sessions'); }
   catch (e) { body.textContent = '加载失败：' + e.message; return; }
   S.sessData = { live: data.live || [], persisted: data.persisted || [], archived: data.archived || [] };
   paintMonitorBadge();
   paintNeedsBadge();
+
+  let tasks = null;
+  let tasksErr = null;
+  if (S.id) {
+    try { tasks = await api('/sessions/' + S.id + '/tasks') || []; }
+    catch (e) { tasksErr = e.message || String(e); }
+  }
+  let teams = [];
+  try { teams = await api('/teams') || []; }
+  catch (e) { /* 团队目录失败不阻断面板 */ }
+
+  const sig = JSON.stringify([S.id, S.sessData, tasks, tasksErr, teams]);
+  if (sig === S.monitorSig) return;
+  S.monitorSig = sig;
   body.textContent = '';
 
   const sec = (label) => { const s = el('div', 'mon-sec'); s.appendChild(el('div', 'mon-label', label)); body.appendChild(s); return s; };
@@ -188,66 +203,61 @@ export async function refreshMonitor() {
   if (!S.id) {
     processes.appendChild(el('div', 'mon-empty', '进入会话后展示其后台进程'));
     subagents.appendChild(el('div', 'mon-empty', '进入会话后展示其 SubAgent 任务'));
+  } else if (tasksErr != null) {
+    processes.appendChild(el('div', 'mon-empty', '加载失败：' + tasksErr));
+    subagents.appendChild(el('div', 'mon-empty', '加载失败：' + tasksErr));
   } else {
-    try {
-      const ts = await api('/sessions/' + S.id + '/tasks');
-      const bashTasks = ts.filter((t) => t.kind !== 'subagent');
-      const agentTasks = ts.filter((t) => t.kind === 'subagent');
-      if (!bashTasks.length) processes.appendChild(el('div', 'mon-empty', '无后台进程'));
-      if (!agentTasks.length) subagents.appendChild(el('div', 'mon-empty', '无 SubAgent 任务'));
-      bashTasks.forEach((t) => {
-        const r = el('div', 'mon-row');
-        const head = el('div', 'mon-head');
-        if (t.status === 'running') head.appendChild(el('span', 'spinner'));
-        head.appendChild(el('span', 'mon-title', t.command));
-        head.appendChild(el('span', 'sess-state' + (t.status === 'running' ? ' running' : ''),
-          t.status + (t.exit_code != null ? ' · exit ' + t.exit_code : '')));
-        r.appendChild(head);
-        r.appendChild(el('div', 'mon-sub', '已运行 ' + Math.round((t.elapsed_ms || 0) / 1000) + 's'
-          + (t.lost ? ' · 进程句柄丢失' : '')));
-        processes.appendChild(r);
-      });
-      agentTasks.forEach((t) => {
-        const r = el('div', 'mon-row');
-        r.dataset.taskId = t.task_id || '';
-        const head = el('div', 'mon-head');
-        if (['queued', 'running'].includes(t.status)) head.appendChild(el('span', 'spinner'));
-        head.appendChild(el('span', 'mon-title', t.description || t.task_id || 'SubAgent 任务'));
-        head.appendChild(el('span', 'sess-state' + (['queued', 'running'].includes(t.status) ? ' running' : ''), t.status));
-        r.appendChild(head);
-        const labels = { queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', timeout: '超时', cancelled: '已取消' };
-        const bits = [t.task_id, t.type, labels[t.status] || t.status,
-          '轮 ' + (t.round || 0) + '/' + (t.max_rounds || 30),
-          '工具 ' + (t.completed_tools || 0) + (t.failed_tools ? '/' + t.failed_tools + ' 失败' : ''),
-          'Token ' + fmtEventNumber(Number(t.prompt_tokens || 0) + Number(t.completion_tokens || 0)),
-          ((t.elapsed_ms || 0) / 1000).toFixed(1) + 's'];
-        if (t.current_tool) bits.push('当前 ' + t.current_tool);
-        r.appendChild(el('div', 'mon-sub', bits.join(' · ')));
-        if (t.activity || t.error || t.conclusion) r.appendChild(el('div', 'mon-sub', t.error || t.conclusion || t.activity));
-        subagents.appendChild(r);
-      });
-    } catch (e) {
-      processes.appendChild(el('div', 'mon-empty', '加载失败：' + e.message));
-      subagents.appendChild(el('div', 'mon-empty', '加载失败：' + e.message));
-    }
+    const rows = tasks || [];
+    const bashTasks = rows.filter((t) => t.kind !== 'subagent');
+    const agentTasks = rows.filter((t) => t.kind === 'subagent');
+    if (!bashTasks.length) processes.appendChild(el('div', 'mon-empty', '无后台进程'));
+    if (!agentTasks.length) subagents.appendChild(el('div', 'mon-empty', '无 SubAgent 任务'));
+    bashTasks.forEach((t) => {
+      const r = el('div', 'mon-row');
+      const head = el('div', 'mon-head');
+      if (t.status === 'running') head.appendChild(el('span', 'spinner'));
+      head.appendChild(el('span', 'mon-title', t.command));
+      head.appendChild(el('span', 'sess-state' + (t.status === 'running' ? ' running' : ''),
+        t.status + (t.exit_code != null ? ' · exit ' + t.exit_code : '')));
+      r.appendChild(head);
+      r.appendChild(el('div', 'mon-sub', '已运行 ' + Math.round((t.elapsed_ms || 0) / 1000) + 's'
+        + (t.lost ? ' · 进程句柄丢失' : '')));
+      processes.appendChild(r);
+    });
+    agentTasks.forEach((t) => {
+      const r = el('div', 'mon-row');
+      r.dataset.taskId = t.task_id || '';
+      const head = el('div', 'mon-head');
+      if (['queued', 'running'].includes(t.status)) head.appendChild(el('span', 'spinner'));
+      head.appendChild(el('span', 'mon-title', t.description || t.task_id || 'SubAgent 任务'));
+      head.appendChild(el('span', 'sess-state' + (['queued', 'running'].includes(t.status) ? ' running' : ''), t.status));
+      r.appendChild(head);
+      const labels = { queued: '排队中', running: '运行中', completed: '已完成', failed: '失败', timeout: '超时', cancelled: '已取消' };
+      const bits = [t.task_id, t.type, labels[t.status] || t.status,
+        '轮 ' + (t.round || 0) + '/' + (t.max_rounds || 30),
+        '工具 ' + (t.completed_tools || 0) + (t.failed_tools ? '/' + t.failed_tools + ' 失败' : ''),
+        'Token ' + fmtEventNumber(Number(t.prompt_tokens || 0) + Number(t.completion_tokens || 0)),
+        ((t.elapsed_ms || 0) / 1000).toFixed(1) + 's'];
+      if (t.current_tool) bits.push('当前 ' + t.current_tool);
+      r.appendChild(el('div', 'mon-sub', bits.join(' · ')));
+      if (t.activity || t.error || t.conclusion) r.appendChild(el('div', 'mon-sub', t.error || t.conclusion || t.activity));
+      subagents.appendChild(r);
+    });
   }
 
-  try {
-    const teams = await api('/teams');
-    if (teams.length) {
-      const tsec = sec('团队 · ' + teams.length);
-      teams.forEach((t) => {
-        const r = el('div', 'mon-row');
-        const head = el('div', 'mon-head');
-        head.appendChild(el('span', 'mon-title', t.name || t.team_id));
-        head.appendChild(el('span', 'sess-state' + (t.terminated ? '' : ' running'),
-          t.terminated ? '已终止' : '运行中'));
-        r.appendChild(head);
-        r.appendChild(el('div', 'mon-sub', 'lead ' + (t.lead || '?') + ' · 成员 ' + ((t.members || []).length)));
-        tsec.appendChild(r);
-      });
-    }
-  } catch (e) { /* 团队目录失败不阻断面板 */ }
+  if (teams.length) {
+    const tsec = sec('团队 · ' + teams.length);
+    teams.forEach((t) => {
+      const r = el('div', 'mon-row');
+      const head = el('div', 'mon-head');
+      head.appendChild(el('span', 'mon-title', t.name || t.team_id));
+      head.appendChild(el('span', 'sess-state' + (t.terminated ? '' : ' running'),
+        t.terminated ? '已终止' : '运行中'));
+      r.appendChild(head);
+      r.appendChild(el('div', 'mon-sub', 'lead ' + (t.lead || '?') + ' · 成员 ' + ((t.members || []).length)));
+      tsec.appendChild(r);
+    });
+  }
 }
 
 /* ── 文件浏览面板（目录树 / 文件名搜索 / 预览） ───── */

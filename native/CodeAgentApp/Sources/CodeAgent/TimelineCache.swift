@@ -105,11 +105,12 @@ enum TimelineCache {
         var obj: [String: Any] = [
             "v": version,
             "saved_at": Date().timeIntervalSince1970 * 1000,
-            "items": snap.items.map(dict),
         ]
         if !snap.blocks.isEmpty {
             obj["blocks"] = snap.blocks.map { $0.raw.raw ?? [:] }
             obj["tl_seq"] = snap.tlSeq
+        } else {
+            obj["items"] = snap.items.map(dict)
         }
         if let id = snap.lastEventID { obj["last_event_id"] = id }
         if let b = snap.budget?.raw { obj["budget"] = b }

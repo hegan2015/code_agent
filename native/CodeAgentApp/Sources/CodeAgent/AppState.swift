@@ -147,13 +147,13 @@ final class AppState {
                                blocks: tlV2 ? tlBlocks : [], tlSeq: tlV2 ? tlSeq : 0)
     }
 
-    /// 时间线变化后延迟落盘：回放/流式期间不反复写大文件，静止 1.5s 再写一次
+    /// 时间线变化后延迟落盘：回放/流式期间不反复写大文件，静止 2.5s 再写一次
     func scheduleCacheSave(_ id: String) {
         guard !timeline.isEmpty || !tlBlocks.isEmpty else { return }
         cacheSaveTask?.cancel()
         let token = cacheToken
         cacheSaveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard let self, !Task.isCancelled,
                   self.selectedID == id, self.cacheToken == token else { return }
             TimelineCache.saveAsync(self.makeCacheSnapshot(), sessionID: id)
@@ -187,9 +187,12 @@ final class AppState {
     func refreshSessions(quiet: Bool = false) async {
         do {
             let j = try await backend.sessions()
-            live = pinnedFirst(j["live"].array.map(SessionInfo.from))
-            persisted = pinnedFirst(j["persisted"].array.map(SessionInfo.from))
-            archived = pinnedFirst(j["archived"].array.map(SessionInfo.from))
+            let newLive = pinnedFirst(j["live"].array.map(SessionInfo.from))
+            let newPersisted = pinnedFirst(j["persisted"].array.map(SessionInfo.from))
+            let newArchived = pinnedFirst(j["archived"].array.map(SessionInfo.from))
+            if newLive != live { live = newLive }
+            if newPersisted != persisted { persisted = newPersisted }
+            if newArchived != archived { archived = newArchived }
             // 必须走 select()：直接赋值 selectedID 不会启动 SSE，时间线会一直是空的。
             // 对齐 Qoder：启动自动回到最近会话（RUNNING/待审批优先），只做一次。
             if !autoPickDone {

@@ -46,7 +46,7 @@ export function addApproval(p) {
     label.textContent = '超时 ' + Math.ceil(left / 1000) + 's 自动拒绝';
     if (left <= 0) clearInterval(timer);
   };
-  const timer = setInterval(tick, 500);
+  const timer = setInterval(tick, 1000);
   tick();
   $('approvals').appendChild(box);
   S.approvals[p.request_id] = { box: box, timer: timer };

@@ -31,12 +31,23 @@ export function atBottom() {
 stream.addEventListener('scroll', () => { RT.followBottom = atBottom(); }, { passive: true });
 /* 流式 Markdown、图片、折叠卡片会异步撑高；高度变化时也补一次贴底。 */
 export const bottomObserver = new ResizeObserver(() => stickBottom());
-export function stickBottom(force) {
-  if (force) RT.followBottom = true;
-  if (!RT.followBottom) return;
+let stickRaf = 0;
+function applyStick() {
+  stickRaf = 0;
+  if (!RT.followBottom || RT.replaying) return;
   /* 回放期跳过同步布局（scrollHeight 读一次等于全文档重排），结束时统一滚到底 */
-  if (RT.replaying) return;
   stream.scrollTop = stream.scrollHeight;
+}
+export function stickBottom(force) {
+  if (force) {
+    RT.followBottom = true;
+    if (RT.replaying) return;
+    if (stickRaf) { cancelAnimationFrame(stickRaf); stickRaf = 0; }
+    stream.scrollTop = stream.scrollHeight;
+    return;
+  }
+  if (!RT.followBottom || RT.replaying || stickRaf) return;
+  stickRaf = requestAnimationFrame(applyStick);
 }
 export function push(node) {
   stream.appendChild(node);

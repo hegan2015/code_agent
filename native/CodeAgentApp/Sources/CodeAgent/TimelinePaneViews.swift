@@ -234,7 +234,7 @@ struct TimelinePane: View {
                     // 兜底自愈：滚动区偶发停在未实例化区域（整片空白）时，
                     // 周期性无动画对齐底部锚点把行拉回来；用户上翻会摘掉跟随，不会打架
                     while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
                         if Task.isCancelled { return }
                         guard state.ui.tlFollow, state.tlCount > 0 else { continue }
                         proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
@@ -248,11 +248,6 @@ struct TimelinePane: View {
     /// 100ms 批冲下每批都发 scrollTo 动画会互相打断，LazyVStack 可能停在未实例化的空白带（整片空白）。
     private func followScroll(_ proxy: ScrollViewProxy) {
         proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-        // 新行撑高是异步的，首跳可能落短；补一次静默校正
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            guard state.ui.tlFollow else { return }
-            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-        }
     }
 
     /// 空时间线不是「页面空白」：按流状态给出人话提示，

@@ -6,14 +6,6 @@ import UniformTypeIdentifiers
 struct BlockTimelineList: View {
     let state: AppState
 
-    private var visible: [ConversationBlock] {
-        state.tlBlocks.filter { b in
-            guard let important = Self.isPrimary(b) else { return false }
-            if state.ui.onlyImportant && !important { return false }
-            return true
-        }
-    }
-
     /// nil = 不展示；important 决定「只看重要」下是否保留
     private static func isPrimary(_ b: ConversationBlock) -> Bool? {
         switch b.type {
@@ -30,21 +22,59 @@ struct BlockTimelineList: View {
         }
     }
 
-    /// 活动轮尚无 final 时，把本轮 detail 通知折叠区挂到流末尾
-    private var activeTurnWithoutFinal: String? {
-        guard let lastUser = state.tlBlocks.last(where: { $0.type == "user" }) else { return nil }
-        let tid = lastUser.turnId
-        guard !state.tlBlocks.contains(where: { $0.type == "final" && $0.turnId == tid }) else { return nil }
-        let hasNotice = state.tlBlocks.contains { $0.type == "notice" && $0.scope == "detail" && $0.turnId == tid }
-        return hasNotice ? tid : nil
+    /// 单次扫描生成可见窗口 + 活动轮详情挂载点；只渲染最后 N 条，避免长会话全量布局
+    private var renderInfo: (shown: [ConversationBlock], hidden: Int, activeTurn: String?) {
+        let blocks = state.tlBlocks
+        var rows: [ConversationBlock] = []
+        rows.reserveCapacity(blocks.count)
+        var lastUserIdx = -1
+        for (i, b) in blocks.enumerated() {
+            if b.type == "user" { lastUserIdx = i }
+            guard let important = Self.isPrimary(b) else { continue }
+            if state.ui.onlyImportant && !important { continue }
+            rows.append(b)
+        }
+        var active: String?
+        if lastUserIdx >= 0 {
+            let tid = blocks[lastUserIdx].turnId
+            var hasFinal = false
+            var hasNotice = false
+            if lastUserIdx + 1 < blocks.count {
+                for i in (lastUserIdx + 1)..<blocks.count {
+                    let b = blocks[i]
+                    guard b.turnId == tid else { continue }
+                    if b.type == "final" { hasFinal = true }
+                    else if b.type == "notice" && b.scope == "detail" { hasNotice = true }
+                }
+            }
+            if !hasFinal && hasNotice { active = tid }
+        }
+        let limit = max(1, state.ui.tlWindowLimit)
+        let start = max(0, rows.count - limit)
+        let shown = start > 0 ? Array(rows[start...]) : rows
+        return (shown: shown, hidden: start, activeTurn: active)
     }
 
     var body: some View {
+        let info = renderInfo
         VStack(alignment: .leading, spacing: 2) {
-            ForEach(visible) { b in
+            if info.hidden > 0 {
+                Button {
+                    state.ui.tlWindowLimit += 160
+                } label: {
+                    Text("加载更早（还有 \(info.hidden) 条）")
+                        .font(DS.mono(11.5))
+                        .foregroundStyle(DS.dim)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 7)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            ForEach(info.shown) { b in
                 BlockRow(state: state, block: b).id(b.id)
             }
-            if let tid = activeTurnWithoutFinal {
+            if let tid = info.activeTurn {
                 BlockTurnDetailsFold(state: state, turnId: tid, finalBlock: nil)
                     .id("details-" + tid)
             }
@@ -200,7 +230,10 @@ private struct BlockThinkingView: View {
 
     private var seconds: Int {
         if let ms = block.durationMs { return max(0, ms / 1000) }
-        if let start = block.startedAt { return max(0, Int(Date().timeIntervalSince(start))) }
+        if let start = block.startedAt {
+            let end = running ? Date() : block.ts
+            return max(0, Int(end.timeIntervalSince(start)))
+        }
         return 0
     }
 
@@ -223,11 +256,6 @@ private struct BlockThinkingView: View {
                     }
                     if running {
                         Text("思考中…").font(DS.mono(11)).foregroundStyle(DS.accent2)
-                    } else if let s = block.startedAt {
-                        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                            Text("已思考 \(max(0, Int(ctx.date.timeIntervalSince(s)))) 秒")
-                                .font(DS.mono(11)).foregroundStyle(DS.dim)
-                        }
                     } else {
                         Text("已思考 \(seconds) 秒").font(DS.mono(11)).foregroundStyle(DS.dim)
                     }

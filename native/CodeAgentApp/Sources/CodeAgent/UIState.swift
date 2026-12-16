@@ -95,6 +95,8 @@ struct UIState {
     var sugDismissed = false
     // 事件流贴底跟随：上翻解除，发送/切换会话重新吸底（由 NSScrollView 真实滚动驱动）
     var tlFollow = true
+    // v2 时间线窗口化：只渲染最后 N 个主块，顶部「加载更早」按批放大
+    var tlWindowLimit = 160
     // 手动重绘代次：递增即整段重建时间线（空白时兜底恢复）
     var repaintEpoch = 0
     var monitorTasks: [J] = []

@@ -72,6 +72,7 @@ extension AppState {
             askToolIDs = []
             ui.askPicks = [:]
             ui.askOther = [:]
+            ui.tlWindowLimit = 160
             liveBudget = nil
             liveCumRounds = nil
             resetSessionPanels()
@@ -82,6 +83,7 @@ extension AppState {
         clearPending()
         resetSessionPanels()
         ui.tlFollow = true
+        ui.tlWindowLimit = 160
         timeline = []
         subIdx = [:]
         compactAggIndex = nil
@@ -330,34 +332,62 @@ extension AppState {
         do {
             let s = try await backend.session(id)
             guard id == selectedID else { return }
+            let sameSnapshot: Bool = {
+                guard let old = snapshot?.raw as? NSDictionary,
+                      let nw = s.raw as? NSDictionary else { return false }
+                return old.isEqual(nw)
+            }()
+            if sameSnapshot { return }
             snapshot = s
             // B/S syncSnapshot：台账快照是跨轮全量，按 turn_start_round 过滤后再给本轮概览
             if let tr = s["turn_start_round"].int { turnStartRound = tr }
             // 本轮变更文件由后端按轨迹固化清单（path/kind，不含行数）：
-            // 快照刷新不能把本轮已带的正文冲掉，行数由正文现算
+            // 快照刷新不能把本轮已带的正文冲掉；正文与统计未变时复用旧对象，跳过 recount
             let tf = Self.fileList(s["turn_files"])
             if !tf.isEmpty {
                 let prev = Dictionary(turnFiles.map { ($0.path, $0) }, uniquingKeysWith: { a, _ in a })
-                turnFiles = tf.map { f in
+                var next: [TurnFile] = []
+                next.reserveCapacity(tf.count)
+                for f in tf {
                     var g = f
                     if let old = prev[f.path] {
                         g.before = old.before ?? g.before
                         g.after = old.after ?? g.after
                         if g.kind.isEmpty { g.kind = old.kind }
+                        if g.before == old.before && g.after == old.after && g.kind == old.kind {
+                            next.append(old)
+                            continue
+                        }
                     }
                     Self.recount(&g)
-                    return g
+                    next.append(g)
                 }
+                let unchanged = next.count == turnFiles.count && zip(next, turnFiles).allSatisfy { a, b in
+                    a.path == b.path && a.id == b.id && a.before == b.before && a.after == b.after
+                        && a.kind == b.kind && a.add == b.add && a.del == b.del
+                }
+                if !unchanged { turnFiles = next }
             }
             let rows = s["tasks"].array
             if !rows.isEmpty {
-                tasks = rows.map { TurnStep(status: $0["status"].text, text: $0["content"].text,
-                                            updatedRound: $0["updated_round"].intOr(0),
-                                            createdRound: $0["created_round"].intOr(0)) }
+                let fresh = rows.map { TurnStep(status: $0["status"].text, text: $0["content"].text,
+                                               updatedRound: $0["updated_round"].intOr(0),
+                                               createdRound: $0["created_round"].intOr(0)) }
                     .filter { !$0.text.isEmpty }
+                let sameTasks = fresh.count == tasks.count && zip(fresh, tasks).allSatisfy { a, b in
+                    a.status == b.status && a.text == b.text && a.updatedRound == b.updatedRound
+                        && a.createdRound == b.createdRound
+                }
+                if !sameTasks { tasks = fresh }
                 // 快照给不出本轮条目时不覆盖本地恢复值：后端重启后一轮也可能确实没有台账更新
                 let scoped = scopedTasks
-                if !scoped.isEmpty { turnTasks = scoped }
+                if !scoped.isEmpty {
+                    let sameScoped = scoped.count == turnTasks.count && zip(scoped, turnTasks).allSatisfy { a, b in
+                        a.status == b.status && a.text == b.text && a.updatedRound == b.updatedRound
+                            && a.createdRound == b.createdRound
+                    }
+                    if !sameScoped { turnTasks = scoped }
+                }
             }
         } catch { if !quiet { failure = error.localizedDescription } }
     }
@@ -366,8 +396,10 @@ extension AppState {
         do {
             let rows = try await backend.approvals(id)
             let pending = rows.filter { $0["status"].text == "pending" }
-            pendingApprovalIDs = Set(pending.map { $0["request_id"].text })
-            approvals = pending.map(Approval.from)
+            let ids = Set(pending.map { $0["request_id"].text })
+            let list = pending.map(Approval.from)
+            if ids != pendingApprovalIDs { pendingApprovalIDs = ids }
+            if list != approvals { approvals = list }
         } catch {
             if !quiet { failure = error.localizedDescription }
         }

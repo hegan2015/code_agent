@@ -125,7 +125,7 @@ final class EventStream {
                 queue: DispatchQueue(label: "code-agent.sse.flush"))
             let quietMs = ProcessInfo.processInfo.environment["CA_FLUSH_MS"].flatMap(Int.init) ?? 80
             let busyMs = ProcessInfo.processInfo.environment["CA_FLUSH_MAX"].flatMap(Int.init) ?? 450
-            flusher.schedule(deadline: .now() + .milliseconds(quietMs), repeating: .milliseconds(quietMs))
+            flusher.schedule(deadline: .now() + .milliseconds(quietMs), repeating: .milliseconds(quietMs), leeway: .milliseconds(20))
             // 交付节流：距上次交付满 busyMs 才交下一批。静默期后的首批（含审批/消息）
             // 在 ≤quietMs 内一定已满 busyMs，立刻上屏；持续流则按 busyMs 合并
             var lastDelivery = DispatchTime(uptimeNanoseconds: 0)

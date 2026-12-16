@@ -29,6 +29,9 @@ struct SessionInfo: Identifiable, Equatable {
             && lhs.pending == rhs.pending && lhs.queued == rhs.queued && lhs.title == rhs.title
             && lhs.mode == rhs.mode && lhs.model == rhs.model && lhs.cost == rhs.cost
             && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.group == rhs.group
+            && lhs.workspace == rhs.workspace && lhs.currency == rhs.currency
+            && lhs.isolated == rhs.isolated && lhs.createdAt == rhs.createdAt
+            && lhs.updatedAt == rhs.updatedAt
     }
 }
 

@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var popover: NSPopover?
     private var keyMonitor: Any?
     private var titleTimer: Timer?
+    private var lastStatusTitle = ""
     private var dumpSignal: DispatchSourceSignal?
     // 时间线空白自检：连续两次命中就重建时间线，兜住尚未定位的触发路径
     private var blankTimer: Timer?
@@ -199,8 +200,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
 
-        // @Observable 没有 objectWillChange，菜单栏标题用 1s 轻量刷新
-        titleTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        // @Observable 没有 objectWillChange，菜单栏标题低频刷新；标题未变不重复写 AppKit
+        titleTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateStatusTitle() }
         }
 
@@ -365,7 +366,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let button = statusItem?.button else { return }
         let pending = state.pendingCount
         let cost = String(format: "¥%.2f", state.todayCost)
-        button.title = pending > 0 ? "⚠︎\(pending) \(cost)" : cost
+        let title = pending > 0 ? "⚠︎\(pending) \(cost)" : cost
+        if title != lastStatusTitle {
+            lastStatusTitle = title
+            button.title = title
+        }
         button.imagePosition = .imageLeading
     }
 

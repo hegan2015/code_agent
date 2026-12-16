@@ -23,6 +23,14 @@ function v2BlocksForTurn() {
   if (!RT.v2 || !t.blocks || !t.order.length) return null;
   const tid = t.currentTurnId;
   const out = [];
+  const ids = t.byTurn ? t.byTurn.get(tid) : null;
+  if (ids) {
+    for (const id of ids) {
+      const b = t.blocks.get(id);
+      if (b) out.push(b);
+    }
+    return out;
+  }
   for (const id of t.order) {
     const b = t.blocks.get(id);
     if (b && b.turn_id === tid) out.push(b);
@@ -122,9 +130,9 @@ export function collectTurnChanges() {
   const removed = files.reduce((n, f) => n + f.removed, 0);
   return { files, failed: failedOnly, running, added, removed };
 }
-export function turnStatus() {
-  const changes = collectTurnChanges();
-  const v2Tools = v2ToolBlocks();
+export function turnStatus(changes, v2Tools) {
+  if (!changes) changes = collectTurnChanges();
+  if (v2Tools === undefined) v2Tools = v2ToolBlocks();
   const toolFail = v2Tools
     ? v2Tools.filter((b) => b.state === 'failed' || b.state === 'error').length
     : [...S.turnTools].filter((card) => card.classList.contains('fail')).length;
@@ -169,11 +177,11 @@ export function activeChangeSet() {
 export function isHistoryScope() {
   return S.chg.scope !== 'current' && S.turnChanges.some((t) => t.id === S.chg.scope);
 }
-export function renderScopeOptions() {
+export function renderScopeOptions(currentCount) {
   const sel = $('chgScope');
   if (!sel) return;
   sel.textContent = '';
-  const currentFiles = collectTurnChanges().files.length;
+  const currentFiles = currentCount != null ? currentCount : collectTurnChanges().files.length;
   const cur = document.createElement('option');
   cur.value = 'current';
   cur.textContent = '本轮' + (currentFiles ? ' · ' + currentFiles + ' 文件' : '');
@@ -194,7 +202,9 @@ export function renderChangesPanel() {
   const snap = historical ? S.turnChanges.find((t) => t.id === S.chg.scope) : null;
   const changes = historical ? { files: snap.files, running: [], failed: [], added: snap.added, removed: snap.removed }
     : collectTurnChanges();
-  const status = historical ? { key: snap.status, text: snap.statusText, failed: snap.failed } : turnStatus();
+  const v2Tools = historical ? null : v2ToolBlocks();
+  const status = historical ? { key: snap.status, text: snap.statusText, failed: snap.failed }
+    : turnStatus(changes, v2Tools);
   const stateEl = $('chgState');
   stateEl.textContent = historical ? '历史轮次 · ' + snap.statusText : status.text;
   stateEl.dataset.state = status.key;
@@ -202,7 +212,7 @@ export function renderChangesPanel() {
     ? fmtElapsed(snap.elapsed)
     : status.key === 'idle' ? '0秒' : fmtElapsed(turnElapsedMs());
 
-  renderScopeOptions();
+  renderScopeOptions(historical ? collectTurnChanges().files.length : changes.files.length);
 
   const head = $('chgHeadStats');
   head.textContent = '';
@@ -212,7 +222,6 @@ export function renderChangesPanel() {
     head.appendChild(c);
   };
   /* 文件工具也计入工具数：change-item 与工具调用一一对应。 */
-  const v2Tools = v2ToolBlocks();
   const fileToolCalls = S.stepList.reduce((n, step) => n + step._list.querySelectorAll('.change-item').length, 0);
   chip('工具', historical ? snap.toolCount : (v2Tools ? v2Tools.length : S.turnTools.size + fileToolCalls));
   chip('文件', changes.files.length);
@@ -260,7 +269,7 @@ export function renderChangesPanel() {
     check.onchange = () => {
       if (check.checked) S.chg.unchecked.delete(r.path);
       else S.chg.unchecked.add(r.path);
-      renderCommitMeta();
+      renderCommitMeta(changes.files);
     };
     rowEl.appendChild(check);
     rowEl.appendChild(el('span', 'chg-file-kind ' + r.kind, r.label));
@@ -296,17 +305,22 @@ export function renderChangesPanel() {
     S.chg.selected = last ? last.path : null;
   }
   renderChangesDiff(changes);
-  renderCommitMeta();
+  renderCommitMeta(historical ? null : changes.files);
 }
 
 /* ── 变更闭环：勾选提交 ───────────────────────────── */
 export function selectedCommitFiles() {
   return collectTurnChanges().files.map((f) => f.path).filter((p) => !S.chg.unchecked.has(p));
 }
-export function renderCommitMeta() {
+export function renderCommitMeta(files) {
   const historical = isHistoryScope();
-  const all = historical ? 0 : collectTurnChanges().files.length;
-  const picked = historical ? 0 : selectedCommitFiles().length;
+  let all = 0;
+  let picked = 0;
+  if (!historical) {
+    const list = files || collectTurnChanges().files;
+    all = list.length;
+    picked = list.filter((f) => !S.chg.unchecked.has(f.path)).length;
+  }
   $('chgSelMeta').textContent = historical ? '历史轮次 · 仅供查看'
     : all ? picked + ' / ' + all + ' 已勾选' : '暂无文件';
   $('chgMsg').disabled = historical;
@@ -447,6 +461,7 @@ export function syncChgMode() {
 export function openChangesPanel(path) {
   if (path) { S.chg.scope = 'current'; S.chg.selected = path; S.chg.follow = false; }
   S.chg.open = true;
+  if (chgRenderTimer) { clearTimeout(chgRenderTimer); chgRenderTimer = 0; }
   $('changesModal').classList.remove('hidden');
   syncChgMode();
   renderChangesPanel();
@@ -459,10 +474,19 @@ export function openChangesPanel(path) {
     }, 1000);
   }
 }
+let chgRenderTimer = 0;
+export function scheduleChangesPanel() {
+  if (!S.chg.open || chgRenderTimer) return;
+  chgRenderTimer = setTimeout(() => {
+    chgRenderTimer = 0;
+    if (S.chg.open) renderChangesPanel();
+  }, 120);
+}
 export function closeChangesPanel() {
   S.chg.open = false;
   $('changesModal').classList.add('hidden');
   if (S.chg.timer) { clearInterval(S.chg.timer); S.chg.timer = 0; }
+  if (chgRenderTimer) { clearTimeout(chgRenderTimer); chgRenderTimer = 0; }
 }
 export function resultChangesBlock(files) {
   const box = el('div', 'result-changes');

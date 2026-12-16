@@ -285,7 +285,13 @@ export async function loadSessions() {
   watchBackgroundSessions();
   paintMonitorBadge();
   paintNeedsBadge();
-  if (!$('drawer').classList.contains('hidden') && !S.renaming) renderSessionList();
+  const open = !$('drawer').classList.contains('hidden');
+  if (!open) { S.sessSig = ''; return; }
+  if (S.renaming) return;
+  const sig = (S.id || '') + '|' + (Date.now() < S.needsFlashUntil ? '1' : '0') + '|' + JSON.stringify(S.sessData);
+  if (sig === S.sessSig) return;
+  S.sessSig = sig;
+  renderSessionList();
 }
 /* 后台会话（非当前）状态跃迁才提醒：轮询发现忙→闲/轮数增长/新增审批，标未读并弹提示。 */
 export function watchBackgroundSessions() {

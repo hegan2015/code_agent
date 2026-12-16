@@ -19,7 +19,7 @@ export const RT = {
   replayIdleTimer: 0,
   summaryDirty: false,
   cacheEpoch: 0,
-  cacheState: { events: [], painted: false, overflow: false, timer: 0, v2: false },
+  cacheState: { events: [], painted: false, overflow: false, timer: 0, v2: false, full: false, dirtyBlocks: new Set(), removedBlocks: new Set() },
   cacheHold: null,
   pendingConfirm: null,
   followBottom: true,
@@ -119,10 +119,15 @@ export const cacheDb = (() => {
     if (p) return p;
     p = new Promise((res, rej) => {
       if (!window.indexedDB) { rej(new Error('no indexeddb')); return; }
-      const rq = indexedDB.open('codeagent-cache', 1);
+      const rq = indexedDB.open('codeagent-cache', 2);
       rq.onupgradeneeded = () => {
-        if (!rq.result.objectStoreNames.contains('events')) {
-          rq.result.createObjectStore('events', { keyPath: 'sid' });
+        const db = rq.result;
+        if (!db.objectStoreNames.contains('events')) {
+          db.createObjectStore('events', { keyPath: 'sid' });
+        }
+        if (!db.objectStoreNames.contains('blocks')) {
+          const st = db.createObjectStore('blocks', { keyPath: 'key' });
+          st.createIndex('sid', 'sid', { unique: false });
         }
       };
       rq.onsuccess = () => res(rq.result);
@@ -131,14 +136,34 @@ export const cacheDb = (() => {
     return p;
   };
 })();
+const blockKey = (sid, id) => sid + '\u0000' + id;
+const sidRange = (sid) => IDBKeyRange.bound(sid + '\u0000', sid + '\u0000\uffff');
+
 export async function cacheLoad(sid) {
   try {
     const db = await cacheDb();
-    return await new Promise((res) => {
-      const rq = db.transaction('events', 'readonly').objectStore('events').get(sid);
-      rq.onsuccess = () => res(rq.result || null);
-      rq.onerror = () => res(null);
+    const rec = await new Promise((res) => {
+      try {
+        const rq = db.transaction('events', 'readonly').objectStore('events').get(sid);
+        rq.onsuccess = () => res(rq.result || null);
+        rq.onerror = () => res(null);
+      } catch (e) { res(null); }
     });
+    if (!rec) return null;
+    if (rec.v !== 3) return rec;
+    const order = Array.isArray(rec.order) ? rec.order : [];
+    const rows = await new Promise((res) => {
+      try {
+        const rq = db.transaction('blocks', 'readonly').objectStore('blocks').getAll(sidRange(sid));
+        rq.onsuccess = () => res(rq.result || []);
+        rq.onerror = () => res([]);
+      } catch (e) { res([]); }
+    });
+    const map = new Map();
+    for (const r of rows) if (r && r.id && r.block) map.set(r.id, r.block);
+    const blocks = [];
+    for (const id of order) { const b = map.get(id); if (b) blocks.push(b); }
+    return { sid, v: 2, fromV3: true, last: rec.last || '', saved_at: rec.saved_at || 0, seq: rec.seq || 0, blocks };
   } catch (e) { return null; }
 }
 export async function cacheSave(rec) {
@@ -151,14 +176,60 @@ export async function cacheSave(rec) {
     });
   } catch (e) { }
 }
+async function cacheSaveV3(sid, meta, full, fullBlocks, dirtyPairs, removedIds) {
+  try {
+    const db = await cacheDb();
+    await new Promise((res) => {
+      const tx = db.transaction(['events', 'blocks'], 'readwrite');
+      const es = tx.objectStore('events');
+      const bs = tx.objectStore('blocks');
+      es.put(meta);
+      if (full) {
+        bs.delete(sidRange(sid));
+        for (const b of fullBlocks) bs.put({ key: blockKey(sid, b.id), sid, id: b.id, block: b });
+      } else {
+        for (const [id, b] of dirtyPairs) {
+          if (b) bs.put({ key: blockKey(sid, id), sid, id, block: b });
+          else bs.delete(blockKey(sid, id));
+        }
+        for (const id of removedIds) bs.delete(blockKey(sid, id));
+      }
+      tx.oncomplete = res; tx.onerror = res; tx.onabort = res;
+    });
+  } catch (e) { }
+}
 export function cacheDrop(sid) {
-  cacheDb().then((db) => db.transaction('events', 'readwrite').objectStore('events').delete(sid)).catch(() => { });
+  cacheDb().then((db) => {
+    const tx = db.transaction(['events', 'blocks'], 'readwrite');
+    tx.objectStore('events').delete(sid);
+    try { tx.objectStore('blocks').delete(sidRange(sid)); } catch (e) { }
+  }).catch(() => { });
+}
+/* 缓存脏块跟踪：v2 时间线快照/补丁只把变化的块写进 IndexedDB，避免整份序列化 */
+export function cacheMarkFull() {
+  const c = RT.cacheState;
+  c.full = true;
+  c.dirtyBlocks.clear();
+  c.removedBlocks.clear();
+}
+export function cacheMarkDirty(id) {
+  if (!id) return;
+  const c = RT.cacheState;
+  c.removedBlocks.delete(id);
+  c.dirtyBlocks.add(id);
+}
+export function cacheMarkRemoved(id) {
+  if (!id) return;
+  const c = RT.cacheState;
+  c.dirtyBlocks.delete(id);
+  c.removedBlocks.add(id);
 }
 /* 缓存状态与 S 解耦：换会话时整体作废，避免串台 */
 export function resetCacheState() {
   RT.cacheEpoch++;
   clearTimeout(RT.cacheState.timer);
-  RT.cacheState = { events: [], painted: false, overflow: false, timer: 0, v2: false };
+  if (RT.cacheState.idle && window.cancelIdleCallback) { try { cancelIdleCallback(RT.cacheState.idle); } catch (e) { } }
+  RT.cacheState = { events: [], painted: false, overflow: false, timer: 0, v2: false, full: false, dirtyBlocks: new Set(), removedBlocks: new Set() };
 }
 export function cacheRecord(name, p) {
   if (!S.id || RT.cacheState.overflow) return;
@@ -180,6 +251,10 @@ export function flushCacheSave() {
   const c = RT.cacheState;
   clearTimeout(c.timer);
   c.timer = 0;
+  if (c.idle) {
+    if (window.cancelIdleCallback) { try { cancelIdleCallback(c.idle); } catch (e) { } }
+    c.idle = 0;
+  }
   if (!S.id || c.overflow) return;
   if (c.v2) {
     const tl = RT.tl;
@@ -188,13 +263,26 @@ export function flushCacheSave() {
         c.overflow = true;
         cacheDrop(S.id);
       }
+      c.full = false;
+      c.dirtyBlocks.clear();
+      c.removedBlocks.clear();
       return;
     }
+    const sid = S.id;
     const last = S.lastEventId ? String(S.lastEventId) : '';
-    cacheSave({
-      sid: S.id, v: 2, last, saved_at: Date.now(), seq: tl.seq || 0,
-      blocks: tl.order.map((id) => tl.blocks.get(id)).filter(Boolean)
-    });
+    const full = !!c.full;
+    const fullBlocks = full ? tl.order.map((id) => tl.blocks.get(id)).filter(Boolean) : null;
+    const dirtyPairs = full ? null : [...c.dirtyBlocks].map((id) => [id, tl.blocks.get(id) || null]);
+    const removedIds = full ? [] : [...c.removedBlocks];
+    const order = tl.order.slice();
+    c.full = false;
+    c.dirtyBlocks.clear();
+    c.removedBlocks.clear();
+    cacheSaveV3(
+      sid,
+      { sid, v: 3, last, saved_at: Date.now(), seq: tl.seq || 0, order },
+      full, fullBlocks, dirtyPairs || [], removedIds
+    );
     return;
   }
   if (!c.events.length) return;

@@ -1,12 +1,13 @@
-import { $, RT, S, el, flushCacheSave, hideWelcome, input, stream } from './state.js';
+import { $, RT, S, cacheMarkDirty, cacheMarkFull, cacheMarkRemoved, el, flushCacheSave, hideWelcome, input, stream } from './state.js';
 import { applyQuestionResult, buildQuestionCard, setQuestionState } from './approvals.js';
-import { renderChangesPanel, renderPlanCard, snapshotCompletedTurn, shouldRenderPlanCard } from './changes.js';
+import { renderPlanCard, scheduleChangesPanel, snapshotCompletedTurn, shouldRenderPlanCard } from './changes.js';
 import { changeStats, inlineChangePreview, openFileDiff } from './diff.js';
 import { addMsgActs, attachUserImages, clearCompacting, eventDetails, eventMetrics, fmtEventNumber, fmtTok, mdBody, shapeResultSummary } from './messages.js';
 import { jumpToPreview } from './panels.js';
 import { scrollStick, uiNow } from './timeline.js';
 
 /* ── 统一对话块（v2）：服务端 TimelineProjector 的 snapshot/patch，Web 与原生同源 ── */
+const TL_WINDOW = 160;
 function tl() {
   if (!RT.tl.blocks) RT.tl.blocks = new Map();
   if (!RT.tl.foldDirty) RT.tl.foldDirty = new Set();
@@ -25,6 +26,11 @@ export function resetTlState() {
   t.dirty = new Set();
   t.foldDirty = new Set();
   t.detailFolds = new Map();
+  t.byTurn = new Map();
+  t.turnCache = new Map();
+  t.renderLimit = TL_WINDOW;
+  t.tailCutoff = -1;
+  t.renderedTurns = new Set();
   t.seq = 0;
   t.currentTurnId = '';
   t.currentTurn = 0;
@@ -39,12 +45,45 @@ export function resetTlState() {
 
 function scheduleCacheSave() {
   const c = RT.cacheState;
-  if (c.timer) clearTimeout(c.timer);
-  c.timer = setTimeout(flushCacheSave, 1200);
+  // 已有待落盘任务就复用：流式期间补丁连发也不能让缓存保存被无限推迟
+  if (c.timer || c.idle) return;
+  c.timer = setTimeout(() => {
+    c.timer = 0;
+    if (window.requestIdleCallback) {
+      c.idle = requestIdleCallback(() => { c.idle = 0; flushCacheSave(); }, { timeout: 1500 });
+    } else {
+      flushCacheSave();
+    }
+  }, 2000);
 }
 
 export function restoreBlocksCache(rec) {
-  applyTimeline({ op: 'snapshot', v: 2, seq: rec.seq || 0, blocks: rec.blocks || [] });
+  applyTimeline({ op: 'snapshot', v: 2, seq: rec.seq || 0, blocks: rec.blocks || [], from_cache_v3: rec.fromV3 === true });
+}
+
+function invTurn(t, turnId) {
+  if (!turnId || !t.turnCache) return;
+  const p = turnId + '|';
+  for (const k of t.turnCache.keys()) if (k.startsWith(p)) t.turnCache.delete(k);
+}
+function indexBlock(t, b, id) {
+  const tid = b && b.turn_id;
+  if (!tid || !t.byTurn) return;
+  let ids = t.byTurn.get(tid);
+  if (!ids) { ids = []; t.byTurn.set(tid, ids); }
+  if (ids[ids.length - 1] !== id && !ids.includes(id)) ids.push(id);
+  invTurn(t, tid);
+}
+function unindexBlock(t, b, id) {
+  const tid = b && b.turn_id;
+  if (!tid || !t.byTurn) return;
+  const ids = t.byTurn.get(tid);
+  if (ids) {
+    const i = ids.indexOf(id);
+    if (i >= 0) ids.splice(i, 1);
+    if (!ids.length) t.byTurn.delete(tid);
+  }
+  invTurn(t, tid);
 }
 
 export function applyTimeline(p) {
@@ -61,6 +100,11 @@ export function applyTimeline(p) {
     t.dirty = new Set();
     t.foldDirty = new Set();
     t.detailFolds = new Map();
+    t.byTurn = new Map();
+    t.turnCache = new Map();
+    t.renderLimit = TL_WINDOW;
+    t.tailCutoff = -1;
+    t.renderedTurns = new Set();
     t.seq = Number(p.seq || 0) || 0;
     t.currentTurnId = '';
     t.currentTurn = 0;
@@ -70,6 +114,7 @@ export function applyTimeline(p) {
       if (!b || !b.id || t.blocks.has(b.id)) continue;
       t.blocks.set(b.id, b);
       t.order.push(b.id);
+      indexBlock(t, b, b.id);
     }
     restoreSideEffects();
     buildAllNodes();
@@ -77,6 +122,13 @@ export function applyTimeline(p) {
     if (t.seq > 0) {
       S.lastFileSeq = t.seq;
       S.lastEventId = 'f' + t.seq;
+    }
+    if (p.from_cache_v3) {
+      RT.cacheState.full = false;
+      RT.cacheState.dirtyBlocks.clear();
+      RT.cacheState.removedBlocks.clear();
+    } else {
+      cacheMarkFull();
     }
     scrollStick();
     scheduleCacheSave();
@@ -93,27 +145,35 @@ export function applyTimeline(p) {
     }
     for (const id of (p.removes || [])) {
       if (!t.blocks.has(id)) continue;
+      const old = t.blocks.get(id);
       t.blocks.delete(id);
       const at2 = t.order.indexOf(id);
       if (at2 >= 0) t.order.splice(at2, 1);
+      unindexBlock(t, old, id);
+      if (old && old.turn_id && (old.type === 'notice' || old.type === 'final')) t.foldDirty.add(old.turn_id);
       const n = t.nodes.get(id);
       if (n) n.remove();
       t.nodes.delete(id);
       t.dirty.delete(id);
+      cacheMarkRemoved(id);
     }
     for (const b of (p.upserts || [])) {
       if (!b || !b.id) continue;
-      const isNew = !t.blocks.has(b.id);
+      const old = t.blocks.get(b.id);
+      const isNew = !old;
       if (isNew) t.order.push(b.id);
       else {
-        const old = t.blocks.get(b.id);
         // 保留已有字段防止局部补丁丢键
         b = Object.assign({}, old, b);
       }
+      if (old && old.turn_id && old.turn_id !== b.turn_id) unindexBlock(t, old, b.id);
       t.blocks.set(b.id, b);
+      if (isNew || (old && old.turn_id !== b.turn_id)) indexBlock(t, b, b.id);
+      invTurn(t, b.turn_id);
       blockSideEffect(b, isNew);
       t.dirty.add(b.id);
-      if (b.turn_id) t.foldDirty.add(b.turn_id);
+      cacheMarkDirty(b.id);
+      if (b.turn_id && (b.type === 'notice' || b.type === 'final')) t.foldDirty.add(b.turn_id);
     }
     scheduleFlush();
     scheduleCacheSave();
@@ -143,10 +203,13 @@ function flushDirty() {
       continue;
     }
     if (!old) {
+      const oi = t.order.indexOf(id);
+      if (t.tailCutoff >= 0 && (oi < 0 || oi < t.tailCutoff)) continue;
       const node = buildBlockNode(b);
       if (node) {
         t.root.appendChild(node);
         t.nodes.set(id, node);
+        if (b.turn_id && t.renderedTurns) t.renderedTurns.add(b.turn_id);
       }
     } else {
       const node = updateBlockNode(old, b);
@@ -213,7 +276,7 @@ function blockSideEffect(b, isNew) {
       if (b.change && b.change.path) {
         S.changes[b.change.path] = Object.assign({ tool: b.name, ok: b.state === 'ok' }, b.change);
       }
-      if (S.chg.open) renderChangesPanel();
+      scheduleChangesPanel();
     }
     return;
   }
@@ -245,7 +308,7 @@ function blockSideEffect(b, isNew) {
       if (b.change && b.change.path) {
         S.changes[b.change.path] = Object.assign({ tool: b.name, ok: b.state === 'ok' }, b.change);
       }
-      if (S.chg.open) renderChangesPanel();
+      scheduleChangesPanel();
       break;
     }
     case 'final': {
@@ -270,7 +333,7 @@ function blockSideEffect(b, isNew) {
         renderPlanCard(b.final_text);
       }
       if (typeof refresh === 'function') refresh();
-      if (S.chg.open) renderChangesPanel();
+      scheduleChangesPanel();
       break;
     }
     default:
@@ -285,21 +348,28 @@ function refresh() { if (refreshFn) refreshFn(); }
 
 function turnBlocks(turnId, type) {
   const t = tl();
+  if (!turnId) return [];
+  const key = turnId + '|' + (type || '');
+  if (t.turnCache && t.turnCache.has(key)) return t.turnCache.get(key);
   const out = [];
-  for (const id of t.order) {
-    const b = t.blocks.get(id);
-    if (b && b.turn_id === turnId && (!type || b.type === type)) out.push(b);
+  const ids = t.byTurn ? t.byTurn.get(turnId) : null;
+  if (ids) {
+    for (const id of ids) {
+      const b = t.blocks.get(id);
+      if (b && (!type || b.type === type)) out.push(b);
+    }
+  } else {
+    for (const id of t.order) {
+      const b = t.blocks.get(id);
+      if (b && b.turn_id === turnId && (!type || b.type === type)) out.push(b);
+    }
   }
+  if (t.turnCache) t.turnCache.set(key, out);
   return out;
 }
 
 function firstBlockOfTurn(turnId) {
-  const t = tl();
-  for (const id of t.order) {
-    const b = t.blocks.get(id);
-    if (b && b.turn_id === turnId) return b;
-  }
-  return null;
+  return turnBlocks(turnId)[0] || null;
 }
 
 function isPrimary(b) {
@@ -321,26 +391,44 @@ function wrap(b, extra = '') {
 
 function buildAllNodes() {
   const t = tl();
-  const children = [];
+  if (t.root) { t.root.remove(); t.root = null; }
+  const primary = [];
   for (const id of t.order) {
     const b = t.blocks.get(id);
-    if (!b || !isPrimary(b)) continue;
+    if (b && isPrimary(b)) primary.push(b);
+  }
+  const limit = Math.max(1, t.renderLimit || TL_WINDOW);
+  const start = Math.max(0, primary.length - limit);
+  const shown = start > 0 ? primary.slice(start) : primary;
+  t.nodes = new Map();
+  t.renderedTurns = new Set();
+  t.tailCutoff = -1;
+  if (shown.length) t.tailCutoff = t.order.indexOf(shown[0].id);
+  const children = [];
+  for (const b of shown) {
     const node = buildBlockNode(b);
     if (!node) continue;
-    t.nodes.set(id, node);
+    t.nodes.set(b.id, node);
     children.push(node);
+    if (b.turn_id) t.renderedTurns.add(b.turn_id);
   }
   const root = el('div', 'tl');
   root.id = 'tl';
+  if (start > 0) {
+    const more = el('button', 'ghost mini tl-more', '加载更早（还有 ' + start + ' 条）');
+    more.type = 'button';
+    more.onclick = () => {
+      const fromBottom = stream.scrollHeight - stream.scrollTop;
+      t.renderLimit = limit + TL_WINDOW;
+      buildAllNodes();
+      stream.scrollTop = Math.max(0, stream.scrollHeight - fromBottom);
+    };
+    root.appendChild(more);
+  }
   for (const n of children) root.appendChild(n);
   t.root = root;
   stream.appendChild(root);
-  const turns = [];
-  for (const id of t.order) {
-    const b = t.blocks.get(id);
-    if (b && b.turn_id && !turns.includes(b.turn_id)) turns.push(b.turn_id);
-  }
-  for (const tid of turns) refreshDetailsFold(tid);
+  for (const tid of t.renderedTurns) refreshDetailsFold(tid);
 }
 
 function buildBlockNode(b) {
@@ -387,9 +475,9 @@ function updateBlockNode(old, b) {
       return node;
     }
     case 'tool': {
-      const wasOpen = old.open;
+      const wasOpen = old._details ? old._details.open : false;
       const node = buildTool(b);
-      node.open = wasOpen;
+      if (node._details) node._details.open = wasOpen;
       if (wasOpen) buildToolBody(node, b);
       return node;
     }
@@ -496,10 +584,30 @@ function buildAssistant(b) {
 function updateAssistant(old, b) {
   old.dataset.state = b.state || 'done';
   const text = b.text || '';
-  if (text !== old._text) {
-    old._text = text;
-    mdBody(old._body, text);
-  }
+  const streaming = b.streaming === true || b.state === 'running';
+  const flush = () => {
+    if (old._mdTimer) { clearTimeout(old._mdTimer); old._mdTimer = 0; }
+    old._pendingText = null;
+    if (!old.isConnected) return;
+    if (text !== old._text) {
+      old._text = text;
+      mdBody(old._body, text);
+    }
+  };
+  if (!streaming) { flush(); return; }
+  if (text === old._text) return;
+  old._pendingText = text;
+  if (old._mdTimer) return;
+  old._mdTimer = setTimeout(() => {
+    old._mdTimer = 0;
+    if (!old.isConnected) { old._pendingText = null; return; }
+    const t = old._pendingText;
+    old._pendingText = null;
+    if (t != null && t !== old._text) {
+      old._text = t;
+      mdBody(old._body, t);
+    }
+  }, 120);
 }
 
 function fmtMs(ms) {
@@ -911,9 +1019,24 @@ function refreshDetailsFold(turnId) {
   if (!notices.length && !hasTech) {
     const stale = t.detailFolds.get(turnId);
     if (stale) stale.remove();
+    t.detailFolds.delete(turnId);
     return;
   }
+  const finNode = fin ? t.nodes.get(fin.id) : null;
+  // 最终块存在但未渲染（窗口外）时不把详情区错挂到时间线末尾
+  if (fin && !finNode) return;
+  if (!fin && t.renderedTurns && !t.renderedTurns.has(turnId)) return;
+  const parent = finNode || t.root;
   let fold = t.detailFolds.get(turnId);
+  const sig = JSON.stringify([
+    notices.map((n) => [n.id, n.title, n.category, n.level, n.message, n.count]),
+    fin ? [fin.id, fin.status, fin.stop_reason, fin.metrics, fin.verify, fin.citations, fin.models_used, fin.team_summary]
+      : null
+  ]);
+  if (fold && fold._sig === sig) {
+    if (fold.parentElement !== parent) parent.appendChild(fold);
+    return;
+  }
   if (!fold) {
     fold = el('details', 'tl-details');
     fold.dataset.turn = turnId;
@@ -931,15 +1054,8 @@ function refreshDetailsFold(turnId) {
   notices.forEach((n) => list.appendChild(noticeRow(n)));
   if (list.childElementCount) body.appendChild(list);
   if (fin) appendFinalTech(body, fin);
-  if (fin) {
-    const finNode = t.nodes.get(fin.id);
-    if (finNode) {
-      if (!fold.isConnected || fold.parentElement !== finNode) finNode.appendChild(fold);
-      return;
-    }
-  }
-  // 尚无最终块：活动折叠区挂在本轮时间线末尾
-  if (t.root.lastElementChild !== fold) t.root.appendChild(fold);
+  fold._sig = sig;
+  if (fold.parentElement !== parent) parent.appendChild(fold);
 }
 
 function appendFinalTech(body, b) {

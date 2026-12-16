@@ -64,8 +64,7 @@ body {
   gap: 10px;
   min-height: 46px;
   padding: 8px 12px;
-  background: color-mix(in srgb, var(--panel) 88%, transparent);
-  backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--panel) 96%, transparent);
   border-bottom: 1px solid var(--line);
   box-shadow: 0 1px 0 rgba(255, 255, 255, .03) inset;
   flex-wrap: nowrap;
@@ -439,7 +438,7 @@ button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: no
 
 .modal {
   position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
-  padding: 24px; background: rgba(3, 6, 12, .76); backdrop-filter: blur(4px);
+  padding: 24px; background: rgba(3, 6, 12, .78);
 }
 .modal-card {
   width: min(1180px, 96vw); max-height: 88vh; display: flex; flex-direction: column;
