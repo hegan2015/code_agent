@@ -5,6 +5,10 @@ import com.codeagent.util.Json;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -17,6 +21,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 /**
@@ -99,32 +104,8 @@ public class OpenAiCompatChatModel implements ChatModel {
         Map<String, Object> body = baseBody(messages, toolSchemas);
         body.put("stream", true);
         body.put("stream_options", Map.of("include_usage", true));
-        HttpResponse<Stream<String>> resp = null;
-        for (int attempt = 1; ; attempt++) {
-            try {
-                resp = http.send(request(body), HttpResponse.BodyHandlers.ofLines());
-            } catch (Exception e) {
-                if (attempt <= MAX_RETRIES) {
-                    long wait = backoffMs(attempt);
-                    log.warn("llm transport retry model={} attempt={} wait_ms={} msg={}",
-                            name, attempt, wait, e.getMessage());
-                    sleepQuietly(wait);
-                    continue;
-                }
-                log.warn("llm transport fail model={} attempts={} duration_ms={} msg={}",
-                        name, attempt, (System.nanoTime() - start) / 1_000_000L, e.getMessage());
-                throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "模型请求失败：" + e.getMessage());
-            }
-            if (retryable(resp.statusCode()) && attempt <= MAX_RETRIES) {
-                long wait = Math.max(backoffMs(attempt), retryAfterMs(resp));
-                log.warn("llm http retry model={} status={} attempt={} wait_ms={}",
-                        name, resp.statusCode(), attempt, wait);
-                resp.body().close();
-                sleepQuietly(wait);
-                continue;
-            }
-            break;
-        }
+        HttpResponse<Stream<String>> resp = sendWithRetry(request(body), HttpResponse.BodyHandlers.ofLines(),
+                "stream", r -> closeQuietly(r.body()), "模型请求失败");
         if (resp.statusCode() == 401 || resp.statusCode() == 403) {
             throw new ModelException(ErrorCode.E_MODEL_AUTH,
                     "模型鉴权失败（HTTP " + resp.statusCode() + "）。请检查仓库外密钥文件，日志不回显密钥。");
@@ -133,7 +114,7 @@ public class OpenAiCompatChatModel implements ChatModel {
             throw new ModelException(ErrorCode.E_MODEL_RATE_LIMIT, "模型限流（HTTP 429），请退避后重试");
         }
         if (resp.statusCode() >= 400) {
-            String err = resp.body().reduce("", (a, b) -> a + b);
+            String err = readBounded(resp.body());
             log.warn("llm http fail model={} status={} duration_ms={} body={}",
                     name, resp.statusCode(), (System.nanoTime() - start) / 1_000_000L, cap(err));
             /* 4xx 除 408 外均为确定性拒绝（欠费、模型名错、参数不合法），重试只会刷同一张错误卡。 */
@@ -166,6 +147,7 @@ public class OpenAiCompatChatModel implements ChatModel {
                 try {
                     chunk = Json.readMap(data);
                 } catch (RuntimeException e) {
+                    log.debug("llm sse chunk parse fail msg={}", e.getMessage());
                     continue;
                 }
                 readUsage(chunk, out.usage);
@@ -242,33 +224,26 @@ public class OpenAiCompatChatModel implements ChatModel {
         List<ChatMessage> msgs = List.of(ChatMessage.system(systemPrompt), ChatMessage.user(bodyText));
         Map<String, Object> body = baseBody(msgs, null);
         body.put("max_tokens", maxTokens);
-        HttpResponse<String> resp = null;
-        for (int attempt = 1; ; attempt++) {
-            try {
-                resp = http.send(request(body), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            } catch (Exception e) {
-                if (attempt <= MAX_RETRIES) {
-                    sleepQuietly(backoffMs(attempt));
-                    continue;
-                }
-                log.warn("llm summarize fail model={} attempts={} msg={}", name, attempt, e.getMessage());
-                throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "摘要请求失败：" + e.getMessage());
-            }
-            if (retryable(resp.statusCode()) && attempt <= MAX_RETRIES) {
-                long wait = Math.max(backoffMs(attempt), retryAfterMs(resp));
-                log.warn("llm summarize retry model={} status={} attempt={} wait_ms={}",
-                        name, resp.statusCode(), attempt, wait);
-                sleepQuietly(wait);
-                continue;
-            }
-            break;
-        }
+        HttpResponse<InputStream> resp = sendWithRetry(request(body), HttpResponse.BodyHandlers.ofInputStream(),
+                "summarize", r -> closeQuietly(r.body()), "摘要请求失败");
         if (resp.statusCode() >= 400) {
-            log.warn("llm summarize http fail model={} status={} body={}", name, resp.statusCode(), cap(resp.body()));
+            String err;
+            try {
+                err = readBounded(resp.body());
+            } catch (IOException e) {
+                err = "读取错误响应失败：" + e.getMessage();
+            }
+            log.warn("llm summarize http fail model={} status={} body={}", name, resp.statusCode(), err);
             throw new ModelException(ErrorCode.E_MODEL_TIMEOUT,
-                    "摘要请求 HTTP " + resp.statusCode() + "：" + cap(resp.body()));
+                    "摘要请求 HTTP " + resp.statusCode() + "：" + err);
         }
-        Map<String, Object> root = Json.readMap(resp.body());
+        String raw;
+        try (InputStream in = resp.body()) {
+            raw = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, "摘要响应读取失败：" + e.getMessage());
+        }
+        Map<String, Object> root = Json.readMap(raw);
         ChatResponse out = new ChatResponse();
         readUsage(root, out.usage);
         out.usage.measured = true;
@@ -280,6 +255,107 @@ public class OpenAiCompatChatModel implements ChatModel {
             }
         }
         return out;
+    }
+
+    /** 统一传输/HTTP 重试：429/408/5xx 与网络抖动按退避重试，其他状态原样返回给调用方判别。 */
+    private <T> HttpResponse<T> sendWithRetry(HttpRequest req, HttpResponse.BodyHandler<T> handler, String op,
+                                              Consumer<HttpResponse<T>> onHttpRetry, String failPrefix)
+            throws ModelException {
+        long start = System.nanoTime();
+        for (int attempt = 1; ; attempt++) {
+            HttpResponse<T> resp;
+            try {
+                resp = http.send(req, handler);
+            } catch (Exception e) {
+                if (attempt <= MAX_RETRIES) {
+                    long wait = backoffMs(attempt);
+                    log.warn("llm {} transport retry model={} attempt={} wait_ms={} msg={}",
+                            op, name, attempt, wait, e.getMessage());
+                    sleepQuietly(wait);
+                    continue;
+                }
+                log.warn("llm {} transport fail model={} attempts={} duration_ms={} msg={}",
+                        op, name, attempt, (System.nanoTime() - start) / 1_000_000L, e.getMessage());
+                throw new ModelException(ErrorCode.E_MODEL_TIMEOUT, failPrefix + "：" + e.getMessage());
+            }
+            if (retryable(resp.statusCode()) && attempt <= MAX_RETRIES) {
+                long wait = Math.max(backoffMs(attempt), retryAfterMs(resp));
+                log.warn("llm {} retry model={} status={} attempt={} wait_ms={}",
+                        op, name, resp.statusCode(), attempt, wait);
+                if (onHttpRetry != null) {
+                    onHttpRetry.accept(resp);
+                }
+                sleepQuietly(wait);
+                continue;
+            }
+            return resp;
+        }
+    }
+
+    private static void closeQuietly(AutoCloseable c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            c.close();
+        } catch (Exception ignored) {
+            // 关闭失败不影响主流程
+        }
+    }
+
+    /** 边读边截断错误响应体（上限 800 字符），避免异常大响应占内存。 */
+    private static String readBounded(Stream<String> lines) {
+        StringBuilder sb = new StringBuilder();
+        boolean truncated = false;
+        try (Stream<String> s = lines) {
+            var it = s.iterator();
+            while (it.hasNext()) {
+                String line = it.next();
+                int room = 800 - sb.length();
+                if (room <= 0) {
+                    truncated = true;
+                    break;
+                }
+                if (line.length() <= room) {
+                    sb.append(line);
+                } else {
+                    sb.append(line, 0, room);
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if (truncated) {
+            sb.append('…');
+        }
+        return sb.toString();
+    }
+
+    private static String readBounded(InputStream in) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        boolean truncated = false;
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            char[] buf = new char[512];
+            int n;
+            while ((n = r.read(buf)) > 0) {
+                int room = 800 - sb.length();
+                if (room <= 0) {
+                    truncated = true;
+                    break;
+                }
+                if (n <= room) {
+                    sb.append(buf, 0, n);
+                } else {
+                    sb.append(buf, 0, room);
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if (truncated) {
+            sb.append('…');
+        }
+        return sb.toString();
     }
 
     private HttpRequest request(Map<String, Object> body) {
@@ -442,6 +518,7 @@ public class OpenAiCompatChatModel implements ChatModel {
         try {
             return Json.readMap(raw);
         } catch (RuntimeException e) {
+            log.debug("llm tool args parse fail msg={}", e.getMessage());
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("__unparsed_arguments__", raw);
             return m;
@@ -473,6 +550,7 @@ public class OpenAiCompatChatModel implements ChatModel {
             long sec = Long.parseLong(h.get().trim());
             return Math.min(30_000L, Math.max(0L, sec * 1000L));
         } catch (Exception e) {
+            log.debug("llm retry-after parse fail msg={}", e.getMessage());
             return 0;
         }
     }
@@ -493,6 +571,7 @@ public class OpenAiCompatChatModel implements ChatModel {
             String v = System.getenv(key);
             return v == null || v.isBlank() ? def : Math.max(0, Math.min(5, Integer.parseInt(v.trim())));
         } catch (Exception e) {
+            log.debug("llm env int parse fail key={} msg={}", key, e.getMessage());
             return def;
         }
     }

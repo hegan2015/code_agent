@@ -3,6 +3,8 @@ package com.codeagent.usage;
 import com.codeagent.config.AppProps;
 import com.codeagent.context.PricingTable;
 import com.codeagent.util.Json;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -23,6 +25,8 @@ import java.util.stream.Stream;
  */
 @Component
 public class UsageService {
+
+    private static final Logger log = LoggerFactory.getLogger(UsageService.class);
 
     private static final long CACHE_MS = 60_000L;
 
@@ -86,6 +90,7 @@ public class UsageService {
                     continue;
                 }
             } catch (Exception e) {
+                log.debug("usage file mtime fail file={} msg={}", f, e.getMessage());
                 continue;
             }
             Session s = new Session(f.getFileName().toString().replace(".jsonl", ""));
@@ -93,6 +98,7 @@ public class UsageService {
             try {
                 lines = Files.readAllLines(f);
             } catch (Exception e) {
+                log.debug("usage file read fail file={} msg={}", f, e.getMessage());
                 continue;
             }
             for (String line : lines) {
@@ -100,6 +106,7 @@ public class UsageService {
                 try {
                     r = Json.readMap(line);
                 } catch (Exception e) {
+                    log.debug("usage line parse skip file={} msg={}", f, e.getMessage());
                     continue;
                 }
                 String ev = String.valueOf(r.get("event"));
@@ -484,6 +491,7 @@ public class UsageService {
             try {
                 v = Json.readMap(s).get(key);
             } catch (Exception e) {
+                log.debug("usage arg parse fail key={} msg={}", key, e.getMessage());
                 return null;
             }
         }
@@ -503,6 +511,7 @@ public class UsageService {
                     .filter(p -> p.getFileName().toString().endsWith(".jsonl"))
                     .toList();
         } catch (Exception e) {
+            log.debug("usage dir walk fail root={} msg={}", root, e.getMessage());
             return List.of();
         }
     }

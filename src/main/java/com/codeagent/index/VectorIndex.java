@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.concurrent.ConcurrentHashMap;
 
 /** 每工作区一份向量索引，持久化在仓库外 {home}/index/&lt;ws-hash&gt;/；按 mtime+size+内容 hash 增量重建，线程安全。 */
@@ -140,8 +141,8 @@ public class VectorIndex {
                 if (resolveEmbedder(workspace).embedder().name().equals(ws.snap.embedder())) {
                     return toStatus(workspace, ws.snap);
                 }
-            } catch (Exception ignored) {
-                // 解析失败走慢路径，由慢路径统一抛错或给出回退说明
+            } catch (Exception e) {
+                log.debug("index embedder resolve fail in throttle fast-path workspace={} msg={}", workspace, e.getMessage());
             }
         }
         Path dir = dir(workspace);
@@ -288,56 +289,81 @@ public class VectorIndex {
             q = snap.engine().embed(query);
             queryCache.put(cacheKey, q);
         }
-        double qn = 0;
+        double normSq = 0;
         for (float x : q) {
-            qn += (double) x * x;
+            normSq += (double) x * x;
         }
-        qn = Math.sqrt(qn);
+        double qn = Math.sqrt(normSq);
         if (qn == 0) {
             return List.of();
         }
-        record Scored(Chunk chunk, double score) {
+        // query 归一化一次，内层只做乘加；分数与旧版 (q/qn)·c 完全一致
+        double[] qNorm = new double[q.length];
+        for (int i = 0; i < q.length; i++) {
+            qNorm[i] = q[i] / qn;
         }
-        List<Scored> scored = new ArrayList<>();
+        record Scored(Chunk chunk, double score, int order) {
+        }
+        // 按文件分桶后各自取 top（每文件 cap + 行区间重叠去重），再全局取 top-k 小顶堆。
+        // 文件内候选的相对顺序与旧全局排序一致，结果与「全量排序后贪心」等价，但不再全量排序。
+        Map<String, List<Scored>> byFile = new HashMap<>();
+        int order = 0;
         for (Chunk c : snap.chunks()) {
             if (c.vec() == null || c.vec().length != q.length) {
                 continue;
             }
             double dot = 0;
-            for (int i = 0; i < q.length; i++) {
-                dot += (double) q[i] / qn * c.vec()[i];
+            float[] cv = c.vec();
+            for (int i = 0; i < qNorm.length; i++) {
+                dot += qNorm[i] * cv[i];
             }
             if (dot > 0) {
-                scored.add(new Scored(c, Math.min(1.0, dot)));
+                byFile.computeIfAbsent(c.path(), x -> new ArrayList<>())
+                        .add(new Scored(c, Math.min(1.0, dot), order++));
             }
         }
-        scored.sort((a, b) -> Double.compare(b.score(), a.score()));
-        // 文件级多样性：每文件 cap + 行区间重叠合并。 chunk 现在首尾相接不重叠，
-        // 不能再按向量相似度丢弃「看着像」的段——长方法里样板代码占多数时，
-        // 带方法签名的首段会被纯 println 尾段判为近重复而消失，行覆盖与引用锚点一起丢。
-        List<Hit> out = new ArrayList<>();
-        Map<String, List<Chunk>> picked = new HashMap<>();
-        for (Scored s : scored) {
-            if (out.size() >= k) {
-                break;
-            }
-            Chunk c = s.chunk();
-            List<Chunk> mine = picked.getOrDefault(c.path(), List.of());
-            if (mine.size() >= PER_FILE_HITS) {
-                continue;
-            }
-            boolean dup = false;
-            for (Chunk p : mine) {
-                if (c.line() <= p.endLine() && c.endLine() >= p.line()) {
-                    dup = true;
+        java.util.Comparator<Scored> bestFirst = (a, b) -> {
+            int cmp = Double.compare(b.score(), a.score());
+            return cmp != 0 ? cmp : Integer.compare(a.order(), b.order());
+        };
+        int cap = Math.max(1, k);
+        PriorityQueue<Scored> top = new PriorityQueue<>(cap + 1, bestFirst.reversed());
+        for (List<Scored> fileHits : byFile.values()) {
+            fileHits.sort(bestFirst);
+            // 文件级多样性：每文件 cap + 行区间重叠合并。 chunk 现在首尾相接不重叠，
+            // 不能再按向量相似度丢弃「看着像」的段——长方法里样板代码占多数时，
+            // 带方法签名的首段会被纯 println 尾段判为近重复而消失，行覆盖与引用锚点一起丢。
+            List<Chunk> picked = new ArrayList<>(PER_FILE_HITS);
+            for (Scored s : fileHits) {
+                if (picked.size() >= PER_FILE_HITS) {
                     break;
                 }
+                Chunk c = s.chunk();
+                boolean dup = false;
+                for (Chunk p : picked) {
+                    if (c.line() <= p.endLine() && c.endLine() >= p.line()) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    continue;
+                }
+                picked.add(c);
+                if (top.size() < cap) {
+                    top.offer(s);
+                } else if (bestFirst.compare(s, top.peek()) < 0) {
+                    top.poll();
+                    top.offer(s);
+                }
             }
-            if (dup) {
-                continue;
-            }
+        }
+        List<Scored> best = new ArrayList<>(top);
+        best.sort(bestFirst);
+        List<Hit> out = new ArrayList<>(best.size());
+        for (Scored s : best) {
+            Chunk c = s.chunk();
             out.add(new Hit(c.path(), s.score(), c.text(), c.line(), c.endLine()));
-            picked.computeIfAbsent(c.path(), x -> new ArrayList<>()).add(c);
         }
         return out;
     }
@@ -452,8 +478,8 @@ public class VectorIndex {
             try {
                 files.put(workspace.relativize(f).toString(),
                         new long[]{Files.getLastModifiedTime(f).toMillis(), Files.size(f)});
-            } catch (Exception ignored) {
-                // 单文件属性读取失败跳过，不影响整体索引
+            } catch (Exception e) {
+                log.debug("index scan skip file={} msg={}", f, e.getMessage());
             }
         }
         return files;

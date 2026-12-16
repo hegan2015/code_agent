@@ -1,5 +1,7 @@
 package com.codeagent.index;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -21,6 +23,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Component
 public class ModuleIndex {
+
+    private static final Logger log = LoggerFactory.getLogger(ModuleIndex.class);
 
     private static final long TTL_MS = 60_000;
     private static final int KEY_TYPES_CAP = 8;
@@ -133,7 +137,8 @@ public class ModuleIndex {
             Path dir = workspace.resolve(".codeagent/knowledge").resolve(hash);
             Files.createDirectories(dir);
             Files.writeString(dir.resolve("modules.json"), com.codeagent.util.Json.write(cards));
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("module index export fail workspace={} msg={}", workspace, e.getMessage());
             // 只读工作区或磁盘错误时跳过导出
         }
     }
@@ -150,7 +155,7 @@ public class ModuleIndex {
         return n.endsWith("application.java") || n.equals("main.go") || n.equals("main.py")
                 || n.equals("main.rs") || n.equals("index.ts") || n.equals("index.js")
                 || n.equals("app.tsx") || n.equals("app.ts") || n.equals("main.ts")
-                || n.equals("main.tsx") || n.equals("app.js");
+                || n.equals("main.tsx") || n.equals("app.js") || n.equals("main.js");
     }
 
     private static boolean isTypeKind(String kind) {

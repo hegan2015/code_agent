@@ -3,14 +3,22 @@ package com.codeagent.web;
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.store.SessionStore;
 import com.codeagent.util.Json;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.core.type.TypeReference;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -293,7 +301,7 @@ public class SseHub {
     public SseEmitter open(String sessionId, String lastEventId, List<String> pendingApprovals,
                            List<String> pendingQuestions) {
         attach(sessionId);
-        SseEmitter emitter = new SseEmitter(0L);
+        SseEmitter emitter = newEmitter();
         Client client = new Client(emitter);
         List<Client> list = clients.computeIfAbsent(sessionId, k -> new CopyOnWriteArrayList<>());
         list.add(client);
@@ -333,6 +341,11 @@ public class SseHub {
         log.debug("sse open session={} last_event_id={} from_seq={} from_file_seq={} clients={}",
                 sessionId, lid, from, afterFileSeq, list.size());
         return emitter;
+    }
+
+    /** 测试可覆盖以捕获回放帧。 */
+    protected SseEmitter newEmitter() {
+        return new SseEmitter(0L);
     }
 
     private long parse(String lastEventId) {
@@ -383,7 +396,7 @@ public class SseHub {
 
     /**
      * 按轨迹序号续发尾段：客户端本地缓存了 "f<seq>"，只补 seq 之后的新帧。
-     * 轨迹文件的 seq 跨后端重启稳定，所以空闲会话也能零回放（缓存直接可用）。
+     * 从文件尾部倒读定位起点，只扫尾段；轨迹文件的 seq 跨后端重启稳定，所以空闲会话也能零回放。
      */
     private void replayFileTail(String sessionId, long afterSeq, SseEmitter emitter) throws IOException {
         Path f = store.file(sessionId);
@@ -391,83 +404,9 @@ public class SseHub {
         if (!Files.exists(f)) {
             return;
         }
-        Map<String, Long> lastProgress = new HashMap<>();
-        Map<Long, List<Map<String, Object>>> resultFiles = new HashMap<>();
-        LinkedHashMap<String, Map<String, Object>> turnFiles = new LinkedHashMap<>();
-        long tailLines = 0;
-        long progressLines = 0;
-        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
-            long lineNo = 0;
-            String line;
-            while ((line = reader.readLine()) != null) {
-                lineNo++;
-                if (line.isBlank()) {
-                    continue;
-                }
-                // 变更累计看全文件：尾段首个 result 可能属于接续前就开始的轮
-                accumulateTurnFiles(line, turnFiles, resultFiles);
-                long seq = lineSeq(line);
-                if (seq < 0 || seq <= afterSeq) {
-                    continue;
-                }
-                tailLines++;
-                if (line.contains("\"subagent_progress\"")) {
-                    progressLines++;
-                    String tid = taskId(line);
-                    if (tid != null) {
-                        lastProgress.put(tid, lineNo);
-                    }
-                }
-            }
-        }
-        emitter.send(SseEmitter.event().name("replay_notice").data(Json.write(Map.of(
-                "source", "session_file_tail",
-                "tail", true,
-                "from", afterSeq,
-                "total", tailLines - (progressLines - lastProgress.size()),
-                "note", "按本地快照续发轨迹尾段"))));
-        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
-            long lineNo = 0;
-            String line;
-            while ((line = reader.readLine()) != null) {
-                lineNo++;
-                if (line.isBlank()) {
-                    continue;
-                }
-                long seq = lineSeq(line);
-                if (seq < 0 || seq <= afterSeq) {
-                    continue;
-                }
-                if (line.contains("\"subagent_progress\"")) {
-                    String tid = taskId(line);
-                    Long last = tid == null ? null : lastProgress.get(tid);
-                    if (last != null && last != lineNo) {
-                        continue;
-                    }
-                }
-                if (line.contains("\"event\":\"result\"")) {
-                    emitter.send(frameOf(line, resultFiles.get(lineSeq(line))));
-                } else {
-                    emitter.send(frameOf(line));
-                }
-            }
-        }
-    }
-
-    private static long lineSeq(String line) {
-        String prefix = "{\"seq\":";
-        if (!line.startsWith(prefix)) {
-            return -1;
-        }
-        int comma = line.indexOf(',', prefix.length());
-        if (comma <= 0) {
-            return -1;
-        }
-        try {
-            return Long.parseLong(line.substring(prefix.length(), comma));
-        } catch (NumberFormatException e) {
-            return -1;
-        }
+        long start = tailStartOffset(f, afterSeq);
+        replayRange(f, start, afterSeq, emitter, "session_file_tail", true, afterSeq,
+                "按本地快照续发轨迹尾段");
     }
 
     private void replayFile(String sessionId, SseEmitter emitter) throws IOException {
@@ -475,15 +414,22 @@ public class SseHub {
         store.flush(sessionId);
         // subagent_progress 能占到历史总量的九成（一次回放 21 万里 18.6 万条），
         // 但前端每张子代理卡只认最新状态：补发时只保留每个 task_id 的最后一条。
-        // 两遍流式扫描：第一遍只记每个任务最后一行的行号，不再整份读入内存。
         // 同一遍顺带按轮累计 tool_result.change：旧轨迹的 result 没带变更清单，
         // 补发时按服务端口径补上，客户端重启/换机都能得到同一个「变更文件 · N」。
+        replayRange(f, 0, -1, emitter, "session_file", false, -1,
+                "从轨迹文件补发整段历史；token/thinking 增量不落盘，子代理进度每条任务只补最后一条");
+    }
+
+    /** 一段轨迹范围的统一回放：流式两遍扫描（统计去重/变更 → 发送），不整份读入内存。 */
+    private void replayRange(Path f, long startOffset, long afterSeq, SseEmitter emitter,
+                             String source, boolean tail, long from, String note) throws IOException {
         Map<String, Long> lastProgress = new HashMap<>();
         Map<Long, List<Map<String, Object>>> resultFiles = new HashMap<>();
         LinkedHashMap<String, Map<String, Object>> turnFiles = new LinkedHashMap<>();
         long totalLines = 0;
         long progressLines = 0;
-        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+        try (InputStream in = openAt(f, startOffset);
+             BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             long lineNo = 0;
             String line;
             while ((line = reader.readLine()) != null) {
@@ -491,25 +437,32 @@ public class SseHub {
                 if (line.isBlank()) {
                     continue;
                 }
-                accumulateTurnFiles(line, turnFiles, resultFiles);
+                LineInfo info = inspect(line);
+                if (info == null || info.seq() <= afterSeq) {
+                    continue;
+                }
                 totalLines++;
-                if (line.contains("\"subagent_progress\"")) {
+                accumulateTurnFiles(info, turnFiles, resultFiles);
+                if ("subagent_progress".equals(info.event()) && info.taskId() != null) {
                     progressLines++;
-                    String tid = taskId(line);
-                    if (tid != null) {
-                        lastProgress.put(tid, lineNo);
-                    }
+                    lastProgress.put(info.taskId(), lineNo);
                 }
             }
         }
         // total 是实际会发出的帧数：客户端（原生端）据此只保留尾部需要展示的历史，
         // 避免把注定被时间线截断的头部事件也逐条建模。
         long sentTotal = totalLines - (progressLines - lastProgress.size());
-        emitter.send(SseEmitter.event().name("replay_notice").data(Json.write(Map.of(
-                "source", "session_file",
-                "total", sentTotal,
-                "note", "从轨迹文件补发整段历史；token/thinking 增量不落盘，子代理进度每条任务只补最后一条"))));
-        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+        Map<String, Object> notice = new LinkedHashMap<>();
+        notice.put("source", source);
+        if (tail) {
+            notice.put("tail", true);
+            notice.put("from", from);
+        }
+        notice.put("total", sentTotal);
+        notice.put("note", note);
+        emitter.send(SseEmitter.event().name("replay_notice").data(Json.write(notice)));
+        try (InputStream in = openAt(f, startOffset);
+             BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
             long lineNo = 0;
             String line;
             while ((line = reader.readLine()) != null) {
@@ -517,40 +470,207 @@ public class SseHub {
                 if (line.isBlank()) {
                     continue;
                 }
-                if (line.contains("\"subagent_progress\"")) {
-                    String tid = taskId(line);
-                    Long last = tid == null ? null : lastProgress.get(tid);
+                LineInfo info = inspect(line);
+                if (info == null || info.seq() <= afterSeq) {
+                    continue;
+                }
+                if ("subagent_progress".equals(info.event()) && info.taskId() != null) {
+                    Long last = lastProgress.get(info.taskId());
                     if (last != null && last != lineNo) {
                         continue;
                     }
                 }
-                if (line.contains("\"event\":\"result\"")) {
-                    emitter.send(frameOf(line, resultFiles.get(lineSeq(line))));
-                } else {
-                    emitter.send(frameOf(line));
-                }
+                List<Map<String, Object>> changed = "result".equals(info.event())
+                        ? resultFiles.get(info.seq()) : null;
+                emitter.send(frameOf(info, line, changed));
             }
         }
     }
 
+    private static InputStream openAt(Path f, long offset) throws IOException {
+        InputStream in = Files.newInputStream(f);
+        try {
+            if (offset > 0) {
+                in.skipNBytes(offset);
+            }
+            return in;
+        } catch (IOException e) {
+            try {
+                in.close();
+            } catch (IOException ignored) {
+                // 关闭失败不覆盖原始异常
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * 从文件尾部倒读，找到第一个 seq &gt; afterSeq 的行起始字节偏移。
+     * 只读 ASCII 的 {"seq": 前缀与换行符，不会把 UTF-8 多字节字符切坏。
+     */
+    private static long tailStartOffset(Path f, long afterSeq) throws IOException {
+        long size = Files.size(f);
+        if (size == 0) {
+            return 0;
+        }
+        try (FileChannel ch = FileChannel.open(f, StandardOpenOption.READ)) {
+            long end = size;
+            while (end > 0) {
+                long lineEnd = end;
+                if (lineEnd > 0 && byteAt(ch, lineEnd - 1) == '\n') {
+                    lineEnd--;
+                }
+                if (lineEnd > 0 && byteAt(ch, lineEnd - 1) == '\r') {
+                    lineEnd--;
+                }
+                long prevNl = prevNewline(ch, lineEnd);
+                long lineStart = prevNl + 1;
+                long seq = prefixSeq(ch, lineStart, lineEnd);
+                if (seq >= 0 && seq <= afterSeq) {
+                    return end;
+                }
+                if (lineStart == 0) {
+                    break;
+                }
+                end = lineStart;
+            }
+        }
+        return 0;
+    }
+
+    private static int byteAt(FileChannel ch, long pos) throws IOException {
+        ByteBuffer one = ByteBuffer.allocate(1);
+        readFully(ch, one, pos);
+        return one.get(0) & 0xff;
+    }
+
+    private static long prevNewline(FileChannel ch, long before) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(8192);
+        long pos = before;
+        while (pos > 0) {
+            long start = Math.max(0, pos - buf.capacity());
+            int len = (int) (pos - start);
+            buf.clear();
+            buf.limit(len);
+            readFully(ch, buf, start);
+            for (int i = len - 1; i >= 0; i--) {
+                if (buf.get(i) == '\n') {
+                    return start + i;
+                }
+            }
+            pos = start;
+        }
+        return -1;
+    }
+
+    private static void readFully(FileChannel ch, ByteBuffer buf, long pos) throws IOException {
+        long p = pos;
+        while (buf.hasRemaining()) {
+            int n = ch.read(buf, p);
+            if (n < 0) {
+                break;
+            }
+            p += n;
+        }
+    }
+
+    private static long prefixSeq(FileChannel ch, long start, long end) throws IOException {
+        if (end - start < 8) {
+            return -1;
+        }
+        int len = (int) Math.min(48, end - start);
+        ByteBuffer buf = ByteBuffer.allocate(len);
+        readFully(ch, buf, start);
+        byte[] b = buf.array();
+        byte[] prefix = {'{', '"', 's', 'e', 'q', '"', ':'};
+        for (int i = 0; i < prefix.length; i++) {
+            if (b[i] != prefix[i]) {
+                return -1;
+            }
+        }
+        long seq = 0;
+        boolean any = false;
+        for (int i = prefix.length; i < b.length; i++) {
+            byte c = b[i];
+            if (c >= '0' && c <= '9') {
+                seq = seq * 10 + (c - '0');
+                any = true;
+            } else if (c == ',' || c == '}') {
+                break;
+            } else {
+                return -1;
+            }
+        }
+        return any ? seq : -1;
+    }
+
+    /** 轻量事件记录：每行只解析一次，字段顺序无关，替代裸字符串 contains。 */
+    private record LineInfo(long seq, String event, String taskId, boolean hasChangedFiles,
+                            Map<String, Object> change, boolean standard, int payloadStart) {
+    }
+
+    private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {
+    };
+
+    private static LineInfo inspect(String line) {
+        long seq = -1;
+        String event = null;
+        String taskId = null;
+        boolean hasChangedFiles = false;
+        Map<String, Object> change = null;
+        try (JsonParser p = Json.mapper().getFactory().createParser(line)) {
+            if (p.nextToken() != JsonToken.START_OBJECT) {
+                return null;
+            }
+            while (p.nextToken() == JsonToken.FIELD_NAME) {
+                String name = p.currentName();
+                JsonToken v = p.nextToken();
+                if ("seq".equals(name) && v != null && v.isNumeric()) {
+                    seq = p.getLongValue();
+                } else if ("event".equals(name) && v == JsonToken.VALUE_STRING) {
+                    event = p.getText();
+                } else if ("task_id".equals(name) && v == JsonToken.VALUE_STRING) {
+                    taskId = p.getText();
+                } else if ("changed_files".equals(name)) {
+                    hasChangedFiles = true;
+                    p.skipChildren();
+                } else if ("change".equals(name) && v == JsonToken.START_OBJECT) {
+                    change = Json.mapper().readValue(p, MAP_TYPE);
+                } else {
+                    p.skipChildren();
+                }
+            }
+        } catch (Exception e) {
+            log.debug("sse inspect line fail msg={}", e.getMessage());
+            return null;
+        }
+        if (seq < 0 || event == null) {
+            return null;
+        }
+        int payloadStart = -1;
+        if (line.startsWith("{\"seq\":")) {
+            int comma = line.indexOf(',', 7);
+            if (comma > 7) {
+                payloadStart = comma;
+            }
+        }
+        return new LineInfo(seq, event, taskId, hasChangedFiles, change, payloadStart > 0, payloadStart);
+    }
+
     /** 旧轨迹的 result 不带变更清单：按本轮 tool_result.change 累计，补发时附到 result 帧上。 */
-    private static void accumulateTurnFiles(String line, LinkedHashMap<String, Map<String, Object>> cur,
+    private static void accumulateTurnFiles(LineInfo info, LinkedHashMap<String, Map<String, Object>> cur,
                                             Map<Long, List<Map<String, Object>>> byResult) {
-        if (line.contains("\"event\":\"result\"")) {
-            long seq = lineSeq(line);
-            if (seq >= 0 && !line.contains("\"changed_files\"") && !cur.isEmpty()) {
-                byResult.put(seq, new ArrayList<>(cur.values()));
+        if ("result".equals(info.event())) {
+            if (!info.hasChangedFiles() && !cur.isEmpty()) {
+                byResult.put(info.seq(), new ArrayList<>(cur.values()));
             }
             cur.clear();
             return;
         }
-        if (!line.contains("\"event\":\"tool_result\"") || !line.contains("\"change\":{")) {
+        if (!"tool_result".equals(info.event()) || info.change() == null) {
             return;
         }
-        Map<String, Object> rec = Json.readMap(line);
-        if (!(rec.get("change") instanceof Map<?, ?> ch)) {
-            return;
-        }
+        Map<?, ?> ch = info.change();
         Object p = ch.get("path");
         if (!(p instanceof String path) || path.isBlank()) {
             return;
@@ -563,64 +683,31 @@ public class SseHub {
 
     /**
      * 轨迹行 → SSE 帧：标准头 {"seq":N,...} 走字符串拼接（去掉 seq、插入 replayed），
-     * 避免每行 Json.readMap/Json.write 往返；非标准行回落解析，行为与旧版一致。
+     * 避免每行 Json.readMap/Json.write 往返；事件名已由 inspect 解析，顺序无关。
      */
-    private static SseEmitter.SseEventBuilder frameOf(String line) {
-        String prefix = "{\"seq\":";
-        if (line.startsWith(prefix)) {
-            int comma = line.indexOf(',', prefix.length());
-            if (comma > 0) {
-                long seq = 0;
-                try {
-                    seq = Long.parseLong(line.substring(prefix.length(), comma));
-                } catch (NumberFormatException ignored) {
-                    seq = 0;
-                }
-                int ev = line.indexOf("\"event\":\"", comma);
-                if (ev > comma) {
-                    int q1 = ev + 9;
-                    int q2 = line.indexOf('"', q1);
-                    if (q2 > q1) {
-                        String event = line.substring(q1, q2);
-                        String json = "{\"replayed\":true" + line.substring(comma);
-                        return SseEmitter.event().id("f" + seq).name(event).data(json);
-                    }
-                }
-            }
-        }
-        Map<String, Object> rec = Json.readMap(line);
-        long seq = rec.get("seq") instanceof Number n ? n.longValue() : 0;
-        String event = String.valueOf(rec.get("event"));
-        rec.remove("seq");
-        rec.put("replayed", true);
-        return SseEmitter.event().id("f" + seq).name(event).data(Json.write(rec));
-    }
-
-    /** 补发旧 result 帧时把按轮重算的变更清单插进去（已有 changed_files 的新帧不走到这里）。 */
-    private static SseEmitter.SseEventBuilder frameOf(String line, List<Map<String, Object>> changedFiles) {
+    private static SseEmitter.SseEventBuilder frameOf(LineInfo info, String line,
+                                                      List<Map<String, Object>> changedFiles) {
+        long seq = info.seq() < 0 ? 0 : info.seq();
         if (changedFiles == null || changedFiles.isEmpty()) {
-            return frameOf(line);
+            if (info.standard()) {
+                String json = "{\"replayed\":true" + line.substring(info.payloadStart());
+                return SseEmitter.event().id("f" + seq).name(info.event()).data(json);
+            }
+            return frameOfFallback(line);
         }
         Map<String, Object> rec = Json.readMap(line);
-        long seq = rec.get("seq") instanceof Number n ? n.longValue() : 0;
-        String event = String.valueOf(rec.get("event"));
         rec.remove("seq");
         rec.put("replayed", true);
         rec.put("changed_files", changedFiles);
-        return SseEmitter.event().id("f" + seq).name(event).data(Json.write(rec));
+        return SseEmitter.event().id("f" + seq).name(info.event()).data(Json.write(rec));
     }
 
-    private static String taskId(String line) {
-        int i = line.indexOf("\"task_id\"");
-        if (i < 0) {
-            return null;
-        }
-        int colon = line.indexOf(':', i + 9);
-        int q1 = colon < 0 ? -1 : line.indexOf('"', colon + 1);
-        if (q1 < 0) {
-            return null;
-        }
-        int q2 = line.indexOf('"', q1 + 1);
-        return q2 > q1 ? line.substring(q1 + 1, q2) : null;
+    private static SseEmitter.SseEventBuilder frameOfFallback(String line) {
+        Map<String, Object> rec = Json.readMap(line);
+        long seq = rec.get("seq") instanceof Number n ? n.longValue() : 0;
+        String event = String.valueOf(rec.get("event"));
+        rec.remove("seq");
+        rec.put("replayed", true);
+        return SseEmitter.event().id("f" + seq).name(event).data(Json.write(rec));
     }
 }

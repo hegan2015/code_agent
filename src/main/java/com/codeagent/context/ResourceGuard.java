@@ -2,6 +2,8 @@ package com.codeagent.context;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.FileVisitResult;
@@ -20,6 +22,8 @@ import java.util.Map;
  */
 @Component
 public class ResourceGuard {
+
+    private static final Logger log = LoggerFactory.getLogger(ResourceGuard.class);
 
     private final AppProps props;
 
@@ -65,7 +69,8 @@ public class ResourceGuard {
                     return FileVisitResult.CONTINUE;
                 }
             });
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("disk estimate fail dir={} msg={}", repo, e.getMessage());
             // 估算失败按已知大小返回，宁可低估也不误拒
         }
         return total[0];
@@ -79,6 +84,7 @@ public class ResourceGuard {
             }
             return Files.getFileStore(dir).getUsableSpace();
         } catch (Exception e) {
+            log.debug("disk usable fail path={} msg={}", p, e.getMessage());
             return -1;
         }
     }
@@ -104,6 +110,7 @@ public class ResourceGuard {
         try (var st = Files.walk(dir)) {
             return (int) st.filter(Files::isRegularFile).count();
         } catch (Exception e) {
+            log.debug("count files fail dir={} msg={}", dir, e.getMessage());
             return 0;
         }
     }
@@ -127,7 +134,8 @@ public class ResourceGuard {
                     out.add(m);
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("expired exports scan fail dir={} msg={}", exportsDir, e.getMessage());
             // 目录不存在视为无过期项
         }
         return out;
@@ -142,7 +150,8 @@ public class ResourceGuard {
         Path pRoot = sessionsDir.resolve("p");
         try (var st = Files.list(pRoot)) {
             st.filter(Files::isDirectory).forEach(roots::add);
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("expired sessions project dir scan fail dir={} msg={}", pRoot, e.getMessage());
             // 无项目目录时只扫 legacy 顶层
         }
         for (Path root : roots) {
@@ -150,7 +159,8 @@ public class ResourceGuard {
                 st.filter(p -> p.toString().endsWith(".jsonl")).forEach(p -> {
                     byWorkspace.computeIfAbsent(workspaceOf(p), k -> new ArrayList<>()).add(p);
                 });
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                log.debug("expired sessions scan fail dir={} msg={}", root, e.getMessage());
                 // 目录不存在跳过
             }
         }
@@ -168,6 +178,7 @@ public class ResourceGuard {
                 try {
                     m.put("bytes", Files.size(f));
                 } catch (Exception e) {
+                    log.debug("session size read fail file={} msg={}", f, e.getMessage());
                     m.put("bytes", 0);
                 }
                 m.put("basis", overCount ? "超出每工作区最近 N 个" : "超过保留天数");
@@ -193,6 +204,7 @@ public class ResourceGuard {
                     .filter(s -> !s.isEmpty())
                     .findFirst().orElse("");
         } catch (Exception e) {
+            log.debug("workspace of trajectory fail file={} msg={}", trajectory, e.getMessage());
             return "";
         }
     }
@@ -210,6 +222,7 @@ public class ResourceGuard {
                 freed += bytes;
                 deleted.add(Map.of("path", p.toString(), "bytes", bytes, "basis", it.get("basis")));
             } catch (Exception e) {
+                log.debug("clean file fail path={} msg={}", p, e.getMessage());
                 failed.add(Map.of("path", p.toString(), "error", String.valueOf(e.getMessage())));
             }
         }

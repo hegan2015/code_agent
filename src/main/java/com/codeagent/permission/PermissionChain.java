@@ -13,6 +13,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
@@ -20,6 +22,8 @@ import org.springframework.stereotype.Component;
  */
 @Component
 public class PermissionChain {
+
+    private static final Logger log = LoggerFactory.getLogger(PermissionChain.class);
 
     private static final String[] SENSITIVE_GLOBS = {"**/.git/**", "**/.ssh/**", "**/.env", "**/*.pem", "**/id_rsa"};
     private static final String[] PATH_ARGS = {"path", "file_path", "cwd", "notebook_path"};
@@ -485,6 +489,7 @@ public class PermissionChain {
             }
             return probe.toRealPath().startsWith(root.toRealPath());
         } catch (Exception e) {
+            log.debug("permission realpath escape check fail target={} msg={}", target, e.getMessage());
             return false;
         }
     }
@@ -568,6 +573,7 @@ public class PermissionChain {
         try {
             p = ctx.workspaceRoot.toAbsolutePath().normalize().resolve(raw).normalize();
         } catch (Exception e) {
+            log.debug("permission path resolve fail raw={} msg={}", raw, e.getMessage());
             return false;
         }
         if (!ctx.insideWorkspace(p)) {
@@ -584,6 +590,7 @@ public class PermissionChain {
                 return false;
             }
         } catch (Exception e) {
+            log.debug("permission path realpath fail path={} msg={}", p, e.getMessage());
             return false;
         }
         return true;

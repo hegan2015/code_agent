@@ -8,17 +8,9 @@ import com.codeagent.agent.SessionState;
 import com.codeagent.command.Command;
 import com.codeagent.command.CommandRegistry;
 import com.codeagent.config.AppProps;
-import com.codeagent.config.SettingsStore;
-import com.codeagent.index.FileIndex;
-import com.codeagent.index.VectorIndex;
-import com.codeagent.llm.ModelCatalog;
-import com.codeagent.llm.ModelRouter;
-import com.codeagent.lsp.LspManager;
-import com.codeagent.mcp.McpManager;
-import com.codeagent.skill.SkillMeta;
-import com.codeagent.skill.SkillsLoader;
+import com.codeagent.permission.PermissionMode;
 import com.codeagent.store.SessionStore;
-import com.codeagent.team.TeamRunner;
+import com.codeagent.subagent.WorktreeManager;
 import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.tool.builtin.TodoListTool;
 import com.codeagent.util.Json;
@@ -46,12 +38,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Stream;
 
-/** HTTP/SSE 传输层。不含任何编排逻辑：一律转交内核（架构红线 1）。 */
+/** 会话生命周期、对话输入、审批/提问、设置、命令、检查点、git 与工作树。 */
 @RestController
 @RequestMapping("/api")
-public class ApiController {
+public class SessionController {
+
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SessionController.class);
 
     private final SessionManager sessions;
     private final AgentLoop loop;
@@ -59,48 +52,28 @@ public class ApiController {
     private final SessionEventBus bus;
     private final CommandRegistry commands;
     private final SessionStore store;
-    private final SkillsLoader skills;
-    private final McpManager mcp;
-    private final ModelCatalog models;
-    private final TeamRunner teams;
     private final AppProps props;
-    private final FileIndex fileIndex;
-    private final SettingsStore settings;
     private final com.codeagent.checkpoint.CheckpointService checkpoints;
     private final com.codeagent.git.GitService git;
-    private final com.codeagent.subagent.WorktreeManager worktrees;
+    private final WorktreeManager worktrees;
     private final com.codeagent.context.CostAccountant accountant;
-    private final VectorIndex vectorIndex;
-    private final LspManager lsp;
-    private final ModelRouter router;
 
-    public ApiController(SessionManager sessions, AgentLoop loop, SseHub hub, SessionEventBus bus,
-                         CommandRegistry commands, SessionStore store, SkillsLoader skills, McpManager mcp,
-                         ModelCatalog models, TeamRunner teams, AppProps props, FileIndex fileIndex,
-                         SettingsStore settings, com.codeagent.checkpoint.CheckpointService checkpoints,
-                         com.codeagent.git.GitService git, com.codeagent.subagent.WorktreeManager worktrees,
-                         com.codeagent.context.CostAccountant accountant, VectorIndex vectorIndex,
-                         LspManager lsp, ModelRouter router) {
+    public SessionController(SessionManager sessions, AgentLoop loop, SseHub hub, SessionEventBus bus,
+                             CommandRegistry commands, SessionStore store, AppProps props,
+                             com.codeagent.checkpoint.CheckpointService checkpoints,
+                             com.codeagent.git.GitService git, WorktreeManager worktrees,
+                             com.codeagent.context.CostAccountant accountant) {
         this.sessions = sessions;
         this.loop = loop;
         this.hub = hub;
         this.bus = bus;
         this.commands = commands;
         this.store = store;
-        this.skills = skills;
-        this.mcp = mcp;
-        this.models = models;
-        this.teams = teams;
         this.props = props;
-        this.fileIndex = fileIndex;
-        this.settings = settings;
         this.checkpoints = checkpoints;
         this.git = git;
         this.worktrees = worktrees;
         this.accountant = accountant;
-        this.vectorIndex = vectorIndex;
-        this.lsp = lsp;
-        this.router = router;
     }
 
     @PostMapping("/sessions")
@@ -155,13 +128,13 @@ public class ApiController {
         }
         List<Map<String, Object>> persisted = store.list().stream()
                 .filter(row -> !liveIds.contains(String.valueOf(row.get("session_id"))))
-                .filter(ApiController::visibleSessionRow)
-                .map(ApiController::withUpdatedAt)
+                .filter(SessionController::visibleSessionRow)
+                .map(SessionController::withUpdatedAt)
                 .map(this::withSummary)
                 .toList();
         return Map.of("live", live, "persisted", persisted,
                 "archived", store.listArchived().stream()
-                        .filter(ApiController::visibleSessionRow)
+                        .filter(SessionController::visibleSessionRow)
                         .map(this::withSummary)
                         .toList());
     }
@@ -171,8 +144,8 @@ public class ApiController {
         Map<String, Object> m = new LinkedHashMap<>(row);
         try {
             m.putAll(store.summary(String.valueOf(row.get("session_id"))));
-        } catch (Exception ignored) {
-            // 摘要读不到时保持原行，不影响列表
+        } catch (Exception e) {
+            log.debug("session summary join fail msg={}", e.getMessage());
         }
         return m;
     }
@@ -184,8 +157,8 @@ public class ApiController {
             if (Files.exists(f)) {
                 return Math.max(s.createdAt, Files.getLastModifiedTime(f).toMillis());
             }
-        } catch (Exception ignored) {
-            // 读不到元信息就退回创建时间
+        } catch (Exception e) {
+            log.debug("session mtime read fail msg={}", e.getMessage());
         }
         return s.createdAt;
     }
@@ -196,8 +169,8 @@ public class ApiController {
         if (modified != null) {
             try {
                 m.put("updated_at", java.time.Instant.parse(String.valueOf(modified)).toEpochMilli());
-            } catch (Exception ignored) {
-                // modified 非 ISO 时不下发 updated_at
+            } catch (Exception e) {
+                log.debug("modified parse fail msg={}", e.getMessage());
             }
         }
         return m;
@@ -279,8 +252,8 @@ public class ApiController {
                     "session_id", id,
                     "message", message == null ? "" : message,
                     "recoverable", false))));
-        } catch (java.io.IOException ignored) {
-            // 对端已断开
+        } catch (java.io.IOException e) {
+            log.debug("sse error frame send fail msg={}", e.getMessage());
         }
         em.complete();
         return em;
@@ -356,8 +329,8 @@ public class ApiController {
             try {
                 TaskLedger.clear(Path.of(workspace), id);
                 TodoListTool.clear(Path.of(workspace), id);
-            } catch (Exception ignored) {
-                // 台账/步骤清理失败不影响归档删除结果
+            } catch (Exception e) {
+                log.debug("archived task cleanup fail session={} msg={}", id, e.getMessage());
             }
         }
         return Map.of("session_id", id, "deleted", true);
@@ -578,67 +551,6 @@ public class ApiController {
         return r;
     }
 
-    /** 全局设置（用户级 + 项目级 + 合并视图），供压缩/索引/MCP 等配置界面读取。 */
-    @GetMapping("/settings")
-    public Map<String, Object> globalSettings() {
-        Path ws = Path.of(props.getWorkspace());
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("user", settings.read(settings.userSettings()));
-        out.put("project", settings.read(settings.projectSettings(ws)));
-        out.put("merged", settings.merged(ws));
-        return out;
-    }
-
-    /** 写用户级设置段：仅开放 compact / index / embedding，其余段走各自专用端点。 */
-    @PostMapping("/settings")
-    @SuppressWarnings("unchecked")
-    public Map<String, Object> updateGlobalSettings(@RequestBody Map<String, Object> body) {
-        for (Map.Entry<String, Object> e : body.entrySet()) {
-            if (!List.of("compact", "index", "embedding", "reasoning").contains(e.getKey())) {
-                throw new IllegalArgumentException("不可经此端点写入设置段：" + e.getKey());
-            }
-            if (!(e.getValue() instanceof Map<?, ?>)) {
-                throw new IllegalArgumentException("设置段 " + e.getKey() + " 必须是对象");
-            }
-            Map<String, Object> sec = (Map<String, Object>) e.getValue();
-            if ("compact".equals(e.getKey())) {
-                validateCompact(sec);
-            }
-            if ("index".equals(e.getKey()) && sec.get("embedder") instanceof String em
-                    && !List.of("auto", "local", "remote").contains(em)) {
-                throw new IllegalArgumentException("index.embedder 须为 auto/local/remote");
-            }
-            if ("embedding".equals(e.getKey()) && sec.get("base_url") instanceof String u
-                    && !u.isBlank() && !u.matches("https?://.+")) {
-                throw new IllegalArgumentException("embedding.base_url 须为 http(s) 地址");
-            }
-            settings.updateUserSection(e.getKey(), sec);
-        }
-        return globalSettings();
-    }
-
-    private void validateCompact(Map<String, Object> sec) {
-        if (sec.containsKey("enabled") && !(sec.get("enabled") instanceof Boolean)
-                && !String.valueOf(sec.get("enabled")).matches("true|false")) {
-            throw new IllegalArgumentException("compact.enabled 须为布尔");
-        }
-        Double ev = ratioOrNull(sec.get("evict_ratio"), "evict_ratio");
-        Double su = ratioOrNull(sec.get("summary_ratio"), "summary_ratio");
-        if (ev != null && su != null && ev >= su) {
-            throw new IllegalArgumentException("compact.evict_ratio 须小于 summary_ratio");
-        }
-    }
-
-    private Double ratioOrNull(Object o, String key) {
-        if (o == null) {
-            return null;
-        }
-        if (o instanceof Number n && n.doubleValue() >= 0.5 && n.doubleValue() <= 0.95) {
-            return n.doubleValue();
-        }
-        throw new IllegalArgumentException("compact." + key + " 须为 0.5..0.95 的数值");
-    }
-
     @GetMapping("/commands")
     public Map<String, Object> commandCatalog(@RequestParam("session_id") String id) {
         AgentSession s = sessions.get(id);
@@ -699,355 +611,6 @@ public class ApiController {
         bus.emit(id, "command_result", out);
         out.put("submit", sessions.submit(id, ex.text(), false, List.of()));
         return out;
-    }
-
-    @GetMapping("/skills")
-    public Map<String, Object> skillCatalog(@RequestParam("session_id") String id) {
-        AgentSession s = sessions.get(id);
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (SkillMeta m : skills.scan(s).values()) {
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("name", m.name());
-            row.put("description", m.description());
-            row.put("scope", m.scope());
-            row.put("loaded", s.loadedSkills.contains(m.name()));
-            row.put("allowed_tools", m.allowedTools());
-            row.put("provides_tools", m.providesTools());
-            row.put("resources", m.resources());
-            out.add(row);
-        }
-        return Map.of("skills", out, "resident", skills.l1(s));
-    }
-
-    @GetMapping("/mcp")
-    public Map<String, Object> mcpStatus() {
-        return Map.of("servers", mcp.status(), "warnings", mcp.warnings(),
-                "lazy", mcp.lazy(), "tool_count", mcp.toolCount(), "lazy_threshold", mcp.lazyThreshold());
-    }
-
-    @PostMapping("/mcp/{server}/reconnect")
-    public Map<String, Object> reconnect(@PathVariable String server) {
-        return Map.of("server", server, "result", mcp.reconnect(server));
-    }
-
-    /** 界面化增改 MCP server：写用户级 settings 并热加载。 */
-    @PostMapping("/mcp")
-    @SuppressWarnings("unchecked")
-    public Map<String, Object> upsertMcp(@RequestBody Map<String, Object> body) {
-        String name = str(body.get("name"));
-        Map<String, Object> config;
-        if (body.get("config") instanceof Map<?, ?> m) {
-            config = (Map<String, Object>) m;
-        } else {
-            config = new LinkedHashMap<>(body);
-            config.remove("name");
-        }
-        if (config.isEmpty()) {
-            throw new IllegalArgumentException("config 不能为空");
-        }
-        return mcp.upsertServer(name, config);
-    }
-
-    @DeleteMapping("/mcp/{server}")
-    public Map<String, Object> deleteMcp(@PathVariable String server) {
-        return mcp.removeServer(server);
-    }
-
-    @GetMapping("/models")
-    public Map<String, Object> modelList(@RequestParam(value = "session_id", required = false) String id) {
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("models", models.describe());
-        out.put("key_dir", models.keyDir().toString());
-        out.put("note", "Key 只从 " + models.keyDir() + "/<name>.key 或环境变量读取，仓库内不存任何凭据");
-        out.put("auto", autoRouting(id));
-        return out;
-    }
-
-    /** auto 路由透明化：强模型、默认模型，以及（有会话时）按当前实测成本算出的选择与降档判断。 */
-    private Map<String, Object> autoRouting(String sessionId) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("strong", models.strongModel());
-        m.put("default", models.strongDefault());
-        AgentSession s = null;
-        if (sessionId != null && !sessionId.isBlank()) {
-            try {
-                s = sessions.get(sessionId);
-            } catch (Exception ignored) {
-                // 会话不存在时只返回静态信息
-            }
-        }
-        if (s == null) {
-            m.put("note", "传 session_id 可看按当前会话实测成本算出的实际候选与降档判断");
-            return m;
-        }
-        m.put("spent", accountant.gateAmount(s));
-        m.put("work", decisionMap(router.route(s, 0, Set.of())));
-        m.put("plan", decisionMap(router.routeStrong(s, 0, Set.of())));
-        m.put("light", decisionMap(router.routeLight(s, 0, Set.of())));
-        return m;
-    }
-
-    private static Map<String, Object> decisionMap(ModelRouter.Decision d) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("model", d.model());
-        m.put("reason", d.reason());
-        m.put("fallbacks", d.fallbacks());
-        return m;
-    }
-
-    @GetMapping("/index/status")
-    public Map<String, Object> indexStatus(@RequestParam(value = "session_id", required = false) String id) {
-        Path ws = workspaceOf(id);
-        return indexPayload(ws, vectorIndex.status(ws));
-    }
-
-    @PostMapping("/index/refresh")
-    public Map<String, Object> indexRefresh(@RequestBody(required = false) Map<String, Object> body) {
-        Path ws = workspaceOf(body == null ? null : str(body.get("session_id")));
-        return indexPayload(ws, vectorIndex.refresh(ws));
-    }
-
-    private Map<String, Object> indexPayload(Path ws, VectorIndex.Status st) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("workspace", ws.toString());
-        m.put("enabled", st.enabled());
-        m.put("embedder", st.embedder());
-        m.put("files", st.files());
-        m.put("chunks", st.chunks());
-        m.put("built_at", st.builtAt() == 0 ? null : java.time.Instant.ofEpochMilli(st.builtAt()).toString());
-        m.put("dir", vectorIndex.dir(ws).toString());
-        m.put("note", st.note());
-        return m;
-    }
-
-    /** 代码库百科状态：.codeagent/wiki.md 是否存在、新鲜度与刷新提示。 */
-    @GetMapping("/wiki")
-    public Map<String, Object> wikiStatus(@RequestParam(value = "session_id", required = false) String id) {
-        Path ws = workspaceOf(id);
-        Path file = ws.resolve(".codeagent/wiki.md");
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("workspace", ws.toString());
-        m.put("path", file.toString());
-        boolean exists = Files.isRegularFile(file);
-        m.put("exists", exists);
-        m.put("plan_exists", Files.isRegularFile(ws.resolve(".codeagent/wiki-plan.json")));
-        if (exists) {
-            try {
-                long mtime = Files.getLastModifiedTime(file).toMillis();
-                long ageHours = Math.max(0, (System.currentTimeMillis() - mtime) / 3_600_000L);
-                m.put("bytes", Files.size(file));
-                m.put("modified_at", java.time.Instant.ofEpochMilli(mtime).toString());
-                m.put("age_hours", ageHours);
-                m.put("hint", ageHours > 24 * 7
-                        ? "百科已超过 7 天，结构变化后建议重新调用 CodebaseWiki 刷新"
-                        : "百科较新，可直接作为参考；结构大改后再刷新");
-            } catch (Exception e) {
-                m.put("hint", "读取百科属性失败：" + e.getMessage());
-            }
-        } else {
-            m.put("hint", "尚未生成：在会话里让模型调用 CodebaseWiki 生成 .codeagent/wiki.md");
-        }
-        return m;
-    }
-
-    /** LSP 生效服务：settings 显式配置优先，未配置时按 PATH 自动发现；附运行中连接。 */
-    @GetMapping("/lsp/status")
-    public Map<String, Object> lspStatus(@RequestParam(value = "session_id", required = false) String id) {
-        Path ws = workspaceOf(id);
-        Set<String> running = new HashSet<>(lsp.runningNames());
-        List<Map<String, Object>> servers = new ArrayList<>();
-        for (LspManager.Effective e : lsp.effective(ws)) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("name", e.name());
-            m.put("command", e.command());
-            m.put("extensions", e.extensions());
-            m.put("source", e.source());
-            m.put("running", running.contains(e.name()));
-            servers.add(m);
-        }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("workspace", ws.toString());
-        out.put("servers", servers);
-        out.put("running", lsp.runningNames());
-        if (servers.isEmpty()) {
-            out.put("hint", "未配置 lsp.servers 且 PATH 未发现语言服务；安装 jdtls/clangd/gopls 等或显式配置后重试");
-        }
-        return out;
-    }
-
-    /** 会话工作区；session_id 缺失或不存在时退回默认工作区。 */
-    private Path workspaceOf(String sessionId) {
-        if (sessionId != null && !sessionId.isBlank()) {
-            try {
-                return sessions.get(sessionId).root().toAbsolutePath().normalize();
-            } catch (Exception ignored) {
-                // 退回默认工作区
-            }
-        }
-        return Path.of(props.getWorkspace()).toAbsolutePath().normalize();
-    }
-
-    /** 新增/更新自定义模型。只收连接配置，不收密钥本身。 */
-    @PostMapping("/models")
-    public Map<String, Object> upsertModel(@RequestBody Map<String, Object> body) {
-        Map<String, Object> m = models.upsert(body);
-        return Map.of("model", m, "models", models.describe());
-    }
-
-    @DeleteMapping("/models/{name}")
-    public Map<String, Object> deleteModel(@PathVariable String name) {
-        models.delete(name);
-        return Map.of("deleted", name, "models", models.describe());
-    }
-
-    @GetMapping("/teams")
-    public List<Map<String, Object>> teamList() {
-        return teams.status();
-    }
-
-    /** @ 文件补全：只列工作区内、不跟随符号链接越界。 */
-    @GetMapping("/files")
-    public Map<String, Object> files(@RequestParam("session_id") String id,
-                                     @RequestParam(value = "prefix", required = false) String prefix) {
-        AgentSession s = sessions.get(id);
-        String p = prefix == null ? "" : prefix;
-        Path base = s.root();
-        Path dir = p.contains("/") ? base.resolve(p.substring(0, p.lastIndexOf('/') + 1)).normalize() : base;
-        String stem = p.contains("/") ? p.substring(p.lastIndexOf('/') + 1) : p;
-        List<String> out = new ArrayList<>();
-        if (!dir.startsWith(base) || !Files.isDirectory(dir)) {
-            return Map.of("prefix", p, "entries", out);
-        }
-        try (Stream<Path> st = Files.list(dir)) {
-            st.sorted().limit(400).forEach(f -> {
-                String n = f.getFileName().toString();
-                if (!n.startsWith(stem) || n.startsWith(".git")) {
-                    return;
-                }
-                String rel = base.relativize(f).toString();
-                out.add(Files.isDirectory(f) ? rel + "/" : rel);
-            });
-        } catch (Exception e) {
-            return Map.of("prefix", p, "entries", out, "error", String.valueOf(e.getMessage()));
-        }
-        return Map.of("prefix", p, "entries", out);
-    }
-
-    /** 文件树：本地索引缓存，path 下 depth 层（1..4），目录可懒加载展开。 */
-    @GetMapping("/files/tree")
-    public Map<String, Object> fileTree(@RequestParam("session_id") String id,
-                                        @RequestParam(value = "path", required = false) String path,
-                                        @RequestParam(value = "depth", defaultValue = "2") int depth,
-                                        @RequestParam(value = "refresh", defaultValue = "false") boolean refresh) {
-        AgentSession s = sessions.get(id);
-        String p = path == null ? "" : path;
-        Path base = s.root();
-        if (refresh) {
-            fileIndex.invalidate(base);
-        }
-        if (!p.isEmpty()) {
-            Path dir = base.resolve(p).normalize();
-            if (!dir.startsWith(base) || !Files.isDirectory(dir)) {
-                throw new IllegalArgumentException("目录不存在或越界：" + p);
-            }
-        }
-        return fileIndex.tree(base, p, Math.max(1, Math.min(4, depth)));
-    }
-
-    /** 文件名搜索：索引子串匹配，供浏览面板过滤。 */
-    @GetMapping("/files/search")
-    public Map<String, Object> fileSearch(@RequestParam("session_id") String id,
-                                          @RequestParam("q") String q) {
-        AgentSession s = sessions.get(id);
-        if (q == null || q.isBlank()) {
-            return Map.of("q", "", "entries", List.of());
-        }
-        return Map.of("q", q, "entries", fileIndex.search(s.root(), q, 100));
-    }
-
-    /** 文件预览：默认 200KB，可按 cap 提升至 1MB；二进制与越界拒绝。 */
-    @GetMapping("/files/content")
-    public Map<String, Object> fileContent(@RequestParam("session_id") String id,
-                                           @RequestParam("path") String path,
-                                           @RequestParam(name = "cap", defaultValue = "200000") int requestedCap) throws Exception {
-        AgentSession s = sessions.get(id);
-        Path base = s.root().toRealPath();
-        Path f = base.resolve(path).normalize();
-        if (!f.startsWith(base) || !Files.isRegularFile(f)) {
-            throw new IllegalArgumentException("文件不存在或越界：" + path);
-        }
-        if (!f.toRealPath().startsWith(base)) {
-            throw new IllegalArgumentException("符号链接越界：" + path);
-        }
-        long size = Files.size(f);
-        int cap = Math.max(200_000, Math.min(1_000_000, requestedCap));
-        byte[] bytes;
-        try (var in = Files.newInputStream(f)) {
-            bytes = in.readNBytes(cap + 1);
-        }
-        for (int i = 0; i < Math.min(bytes.length, 8000); i++) {
-            if (bytes[i] == 0) {
-                throw new IllegalArgumentException("二进制文件不支持预览：" + path);
-            }
-        }
-        boolean truncated = bytes.length > cap;
-        String text;
-        try {
-            text = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
-                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                    .decode(java.nio.ByteBuffer.wrap(bytes, 0, Math.min(bytes.length, cap))).toString();
-        } catch (java.nio.charset.CharacterCodingException e) {
-            throw new IllegalArgumentException("文件不是有效的 UTF-8 文本，不支持预览：" + path);
-        }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("path", path);
-        out.put("bytes", size);
-        out.put("cap", cap);
-        out.put("truncated", truncated);
-        out.put("content", text);
-        return out;
-    }
-
-    /** 原始字节预览：图片/PDF 交给浏览器按格式渲染；扩展名白名单 + 与 content 相同的越界守卫。 */
-    @GetMapping("/files/raw")
-    public ResponseEntity<byte[]> fileRaw(@RequestParam("session_id") String id,
-                                          @RequestParam("path") String path) throws Exception {
-        AgentSession s = sessions.get(id);
-        Path base = s.root().toRealPath();
-        Path f = base.resolve(path).normalize();
-        if (!f.startsWith(base) || !Files.isRegularFile(f)) {
-            throw new IllegalArgumentException("文件不存在或越界：" + path);
-        }
-        if (!f.toRealPath().startsWith(base)) {
-            throw new IllegalArgumentException("符号链接越界：" + path);
-        }
-        String name = f.getFileName().toString().toLowerCase();
-        int dot = name.lastIndexOf('.');
-        String ext = dot < 0 ? "" : name.substring(dot + 1);
-        String type = switch (ext) {
-            case "png" -> "image/png";
-            case "jpg", "jpeg" -> "image/jpeg";
-            case "gif" -> "image/gif";
-            case "webp" -> "image/webp";
-            case "bmp" -> "image/bmp";
-            case "ico" -> "image/x-icon";
-            case "svg" -> "image/svg+xml";
-            case "pdf" -> "application/pdf";
-            default -> throw new IllegalArgumentException("该格式不支持原始预览：" + path);
-        };
-        if (Files.size(f) > 10_000_000L) {
-            throw new IllegalArgumentException("文件超过 10MB 原始预览上限：" + path);
-        }
-        HttpHeaders headers = new HttpHeaders();
-        headers.set("Content-Type", type);
-        headers.set("X-Content-Type-Options", "nosniff");
-        headers.set("Content-Disposition", "inline");
-        if ("svg".equals(ext)) {
-            // SVG 可携带脚本，sandbox 使其即使被直接打开也不执行
-            headers.set("Content-Security-Policy", "sandbox");
-        }
-        return new ResponseEntity<>(Files.readAllBytes(f), headers, HttpStatus.OK);
     }
 
     /** 检查点清单：按全局轮次分组，供回退界面选择。 */
@@ -1160,48 +723,17 @@ public class ApiController {
         return out;
     }
 
-    /** 工作区可隔离性检查：是否仓库根、基线是否干净。 */
-    @GetMapping("/workspace/status")
-    public Map<String, Object> workspaceStatus(@RequestParam(value = "workspace", required = false) String workspace) {
-        Path ws = Path.of(workspace == null || workspace.isBlank() ? props.getWorkspace() : workspace)
-                .toAbsolutePath().normalize();
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("workspace", ws.toString());
-        m.put("exists", Files.isDirectory(ws));
-        if (!Files.isDirectory(ws)) {
-            m.put("is_repo_root", false);
-            return m;
-        }
-        com.codeagent.subagent.WorktreeManager.SessionRepoProbe probe = worktrees.probe(ws);
-        m.put("is_repo_root", probe.repoRoot());
-        m.put("clean", probe.clean());
-        m.put("dirty", probe.dirty());
-        m.put("message", probe.message());
-        return m;
-    }
-
-    /** 为工作区建立 git 基线（写 .gitignore 并提交），之后可启用会话隔离。 */
-    @PostMapping("/workspace/git-init")
-    public Map<String, Object> workspaceGitInit(@RequestBody(required = false) Map<String, Object> body) {
-        Path ws = Path.of(body == null || str(body.get("workspace")) == null || str(body.get("workspace")).isBlank()
-                ? props.getWorkspace() : str(body.get("workspace"))).toAbsolutePath().normalize();
-        if (!Files.isDirectory(ws)) {
-            throw new IllegalArgumentException("工作区不存在：" + ws);
-        }
-        return worktrees.initRepo(ws);
-    }
-
     /** 计划确认：PLAN → ASK 由用户显式点击触发，然后立即提交执行指令。 */
     @PostMapping("/sessions/{id}/plan/approve")
     public Map<String, Object> planApprove(@PathVariable String id, @RequestBody(required = false) Map<String, Object> body) {
         AgentSession s = sessions.get(id);
-        if (s.mode != com.codeagent.permission.PermissionMode.PLAN) {
+        if (s.mode != PermissionMode.PLAN) {
             throw new IllegalStateException("当前不是 PLAN 模式（" + s.mode + "），无需确认计划");
         }
         if (s.state == SessionState.RUNNING || s.state == SessionState.AWAITING_APPROVAL) {
             throw new IllegalStateException("会话正在运行，无法确认计划");
         }
-        s.mode = com.codeagent.permission.PermissionMode.ASK;
+        s.mode = PermissionMode.ASK;
         String text = body != null && str(body.get("text")) != null && !str(body.get("text")).isBlank()
                 ? str(body.get("text")) : "已确认上一条计划，按计划开始执行。";
         bus.emit(id, "plan_approved", Map.of("session_id", id, "mode", s.mode.name(), "text", text));
@@ -1254,20 +786,13 @@ public class ApiController {
         return new ResponseEntity<>(Files.readAllBytes(f), headers, HttpStatus.OK);
     }
 
-    @GetMapping("/health")
-    public Map<String, Object> health() {
-        return Map.of("ok", true, "home", props.getHome(), "workspace", props.getWorkspace(),
-                "default_model", props.getModel(), "sessions", sessions.all().size(),
-                "mcp_servers", mcp.serverNames());
-    }
-
     @GetMapping("/sessions/{id}/export")
     public ResponseEntity<String> export(@PathVariable String id) throws Exception {
         String path = store.export(sessions.get(id), Path.of(props.getHome(), "exports"));
         return ResponseEntity.ok(Json.write(Map.of("file", path)));
     }
 
-    private String str(Object o) {
+    private static String str(Object o) {
         return o == null ? null : String.valueOf(o);
     }
 }

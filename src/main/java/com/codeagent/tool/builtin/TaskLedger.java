@@ -11,11 +11,11 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 会话任务台账：跨轮稳定、只增改/标记放弃，不存在整体覆盖删除的入口。
@@ -24,11 +24,21 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class TaskLedger {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TaskLedger.class);
+
     public static final int MAX_TASKS = 200;
     public static final int MAX_TEXT = 500;
     public static final List<String> STATUSES = List.of("pending", "in_progress", "completed", "dropped");
 
-    private static final Map<String, Object> LOCKS = new ConcurrentHashMap<>();
+    /** 分段锁替代按文件路径无限增长的锁表：会话再多也只有固定数量的锁对象。 */
+    private static final int LOCK_STRIPES = 64;
+    private static final Object[] LOCKS = new Object[LOCK_STRIPES];
+
+    static {
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            LOCKS[i] = new Object();
+        }
+    }
 
     private TaskLedger() {
     }
@@ -68,7 +78,17 @@ public final class TaskLedger {
     }
 
     private static Object lock(Path file) {
-        return LOCKS.computeIfAbsent(file.toAbsolutePath().normalize().toString(), k -> new Object());
+        String key = file.toAbsolutePath().normalize().toString();
+        return LOCKS[(key.hashCode() & 0x7fffffff) % LOCK_STRIPES];
+    }
+
+    /** 会话归档/取消后释放内存态：清掉该会话台账的读缓存，锁表本身已固定大小。 */
+    public static void release(Path workspace, String sessionId) {
+        try {
+            invalidateRead(file(workspace, sessionId));
+        } catch (IllegalArgumentException ignored) {
+            // 非法 id 不可能在缓存中有条目
+        }
     }
 
     public static Ledger load(Path workspace, String sessionId) {
@@ -98,8 +118,8 @@ public final class TaskLedger {
                 Files.createDirectories(dir(workspace));
                 Files.writeString(marker, Instant.now().toString(),
                         StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
-            } catch (Exception ignored) {
-                // 迁移失败不阻断会话：下次访问会重试
+            } catch (Exception e) {
+                log.debug("task ledger migrate fail workspace={} msg={}", workspace, e.getMessage());
             }
         }
     }
@@ -437,8 +457,8 @@ public final class TaskLedger {
                     return c.ledger();
                 }
             }
-        } catch (Exception ignored) {
-            // 读不到属性就走完整解析
+        } catch (Exception e) {
+            log.debug("task ledger stat fail file={} msg={}", f, e.getMessage());
         }
         Ledger ledger = readUncached(f);
         if (mtime >= 0) {
@@ -450,7 +470,15 @@ public final class TaskLedger {
     private record CachedLedger(long mtime, long size, Ledger ledger) {
     }
 
-    private static final Map<String, CachedLedger> READ_CACHE = new ConcurrentHashMap<>();
+    private static final int READ_CACHE_MAX = 256;
+    /** 读缓存用访问序 LRU 并设上限，避免长期运行后按会话文件数无限堆积。 */
+    private static final Map<String, CachedLedger> READ_CACHE =
+            Collections.synchronizedMap(new LinkedHashMap<>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedLedger> eldest) {
+                    return size() > READ_CACHE_MAX;
+                }
+            });
 
     private static void invalidateRead(Path f) {
         READ_CACHE.remove(f.toAbsolutePath().normalize().toString());
@@ -508,8 +536,8 @@ public final class TaskLedger {
         try {
             Files.move(f, f.resolveSibling(f.getFileName() + ".corrupt-" + System.currentTimeMillis()),
                     StandardCopyOption.REPLACE_EXISTING);
-        } catch (Exception ignored) {
-            // 隔离失败也不阻断
+        } catch (Exception e) {
+            log.debug("task ledger quarantine move fail file={} msg={}", f, e.getMessage());
         }
         return new Ledger(0, List.of(), "任务台账文件损坏已隔离（" + reason
                 + "），从空台账继续；原文件保留在同目录 .corrupt-*");

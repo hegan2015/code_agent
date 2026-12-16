@@ -2,6 +2,8 @@ package com.codeagent.tool.builtin;
 
 import com.codeagent.tool.ToolContext;
 import com.codeagent.util.Json;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -27,6 +29,8 @@ import java.util.Set;
  * 落盘 <workspace>/.codeagent/evidence/<sessionId>.jsonl。
  */
 public final class Evidence {
+
+    private static final Logger log = LoggerFactory.getLogger(Evidence.class);
 
     private static final int MAX_TAIL = 600;
 
@@ -67,7 +71,8 @@ public final class Evidence {
             Files.createDirectories(f.getParent());
             Files.writeString(f, Json.write(line) + "\n", StandardCharsets.UTF_8,
                     StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("evidence append fail session={} item={} msg={}", ctx.sessionId(), itemId, e.getMessage());
             // 写证据失败不阻断：台账侧会因查不到通过记录而拒绝 completed
         }
     }
@@ -127,9 +132,9 @@ public final class Evidence {
                 }
             });
         } catch (Exception e) {
+            log.debug("evidence fingerprint walk fail workspace={} msg={}", workspace, e.getMessage());
             return "";
         }
-        Collections.sort(entries);
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             for (String e : entries) {
@@ -138,6 +143,7 @@ public final class Evidence {
             }
             return HexFormat.of().formatHex(md.digest());
         } catch (Exception e) {
+            log.debug("evidence fingerprint digest fail workspace={} msg={}", workspace, e.getMessage());
             return "";
         }
     }
@@ -151,6 +157,7 @@ public final class Evidence {
         try {
             lines = Files.readAllLines(f, StandardCharsets.UTF_8);
         } catch (Exception e) {
+            log.debug("evidence read fail file={} msg={}", f, e.getMessage());
             return null;
         }
         for (int i = lines.size() - 1; i >= 0; i--) {
@@ -165,7 +172,8 @@ public final class Evidence {
                     m.forEach((k, v) -> e.put(String.valueOf(k), v));
                     return e;
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                log.debug("evidence line parse skip file={} msg={}", f, e.getMessage());
                 // 跳过损坏行
             }
         }

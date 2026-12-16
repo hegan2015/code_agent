@@ -22,6 +22,8 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class SkillsLoader {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SkillsLoader.class);
+
     private record Cached(long mdMtime, long mdSize, long refsMtime, SkillMeta meta) {
     }
 
@@ -48,6 +50,86 @@ public class SkillsLoader {
         return out;
     }
 
+    /** 仅用户级技能（无活动会话时供设置页展示）。 */
+    public Map<String, SkillMeta> scanUser() {
+        Map<String, SkillMeta> out = new LinkedHashMap<>();
+        loadDir(userDir(), "user", out);
+        return out;
+    }
+
+    /** 写入用户级技能（新建或覆盖同名用户级技能），返回新解析结果。 */
+    public SkillMeta saveUserSkill(String name, String description, String body) {
+        String n = name == null ? "" : name.trim();
+        if (n.length() > 64 || !n.matches("[a-z0-9]+(-[a-z0-9]+)*")) {
+            throw new IllegalArgumentException("技能名须为小写字母/数字/连字符，且不超过 64 字符");
+        }
+        String desc = description == null ? "" : description.replaceAll("\\s+", " ").trim();
+        if (desc.isEmpty()) {
+            throw new IllegalArgumentException("description 不能为空");
+        }
+        if (desc.length() > 500) {
+            throw new IllegalArgumentException("description 最长 500 字符");
+        }
+        String b = body == null ? "" : body.trim();
+        if (b.isEmpty()) {
+            throw new IllegalArgumentException("技能正文不能为空");
+        }
+        if (b.length() > 200_000) {
+            throw new IllegalArgumentException("技能正文过长（上限 200000 字符）");
+        }
+        Path root = userDir().toAbsolutePath().normalize();
+        Path dir = root.resolve(n).normalize();
+        if (!root.equals(dir.getParent())) {
+            throw new IllegalArgumentException("非法技能名：" + n);
+        }
+        try {
+            Files.createDirectories(dir);
+            Path md = dir.resolve("SKILL.md");
+            String text = "---\nname: " + n + "\ndescription: " + desc + "\n---\n\n" + b + "\n";
+            Path tmp = Files.createTempFile(dir, ".SKILL-", ".tmp");
+            Files.writeString(tmp, text);
+            try {
+                Files.move(tmp, md, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(tmp, md, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            dirCache.remove(dir.toString());
+            SkillMeta meta = parse(dir, "user", text);
+            if (meta == null) {
+                throw new IllegalStateException("技能写入后解析失败");
+            }
+            return meta;
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("写入技能失败：" + e.getMessage(), e);
+        }
+    }
+
+    /** 删除用户级技能目录；不存在返回 false。项目级同名技能不在管理范围。 */
+    public boolean deleteUserSkill(String name) {
+        String n = name == null ? "" : name.trim();
+        if (!n.matches("[a-z0-9]+(-[a-z0-9]+)*")) {
+            throw new IllegalArgumentException("非法技能名：" + n);
+        }
+        Path root = userDir().toAbsolutePath().normalize();
+        Path dir = root.resolve(n).normalize();
+        if (!root.equals(dir.getParent())) {
+            throw new IllegalArgumentException("非法技能名：" + n);
+        }
+        if (!Files.isDirectory(dir)) {
+            return false;
+        }
+        try (var st = Files.walk(dir)) {
+            for (Path p : st.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("删除技能失败：" + e.getMessage(), e);
+        }
+        dirCache.remove(dir.toString());
+        return true;
+    }
+
     private void loadDir(Path dir, String scope, Map<String, SkillMeta> out) {
         if (!Files.isDirectory(dir)) {
             return;
@@ -63,8 +145,8 @@ public class SkillsLoader {
                     out.put(meta.name(), meta);
                 }
             }
-        } catch (Exception ignored) {
-            // 单个技能目录读失败不影响其他技能
+        } catch (Exception e) {
+            log.debug("skill dir scan fail dir={} msg={}", dir, e.getMessage());
         }
     }
 
@@ -126,8 +208,8 @@ public class SkillsLoader {
         if (Files.isDirectory(refs)) {
             try (var st = Files.walk(refs)) {
                 st.filter(Files::isRegularFile).forEach(p -> resources.add(refs.relativize(p).toString()));
-            } catch (Exception ignored) {
-                // 资源列举失败不影响 L1/L2
+            } catch (Exception e) {
+                log.debug("skill references list fail dir={} msg={}", refs, e.getMessage());
             }
         }
         return new SkillMeta(name, description, allowed, provides, dir, scope, body, resources);
@@ -139,7 +221,7 @@ public class SkillsLoader {
         if (all.isEmpty()) {
             return "";
         }
-        StringBuilder sb = new StringBuilder("[可用技能] 按 description 自主判断是否 LoadSkill，一次只加载相关的那一个，禁止全量加载。\n");
+        StringBuilder sb = new StringBuilder("[可用技能] 动手前先核对下列 description；任务命中任一技能时，第一步必须调用 LoadSkill 读取该技能正文后再执行，不要跳过技能凭记忆作答。一次只加载相关的那一个，禁止全量加载。\n");
         if (all.size() > 30) {
             sb.append("技能数 ").append(all.size()).append(" 超 30，L1 改为目录：用 SearchSkills 检索后再 LoadSkill。\n");
             int i = 0;

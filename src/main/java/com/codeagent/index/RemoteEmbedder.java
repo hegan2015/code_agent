@@ -89,6 +89,7 @@ public final class RemoteEmbedder implements Embedder {
         try {
             return Files.exists(f) ? Files.readString(f).trim() : null;
         } catch (Exception e) {
+            log.debug("embedder key read fail file={} msg={}", f, e.getMessage());
             return null;
         }
     }

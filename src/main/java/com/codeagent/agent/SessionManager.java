@@ -383,6 +383,7 @@ public class SessionManager {
             try {
                 bytes = Base64.getMimeDecoder().decode(m.group(2));
             } catch (IllegalArgumentException e) {
+                log.debug("attachment base64 decode fail index={} msg={}", index, e.getMessage());
                 continue;
             }
             if (bytes.length == 0 || bytes.length > MAX_ATTACHMENT_BYTES) {
@@ -415,6 +416,7 @@ public class SessionManager {
             }
             return sb.toString();
         } catch (Exception e) {
+            log.debug("content hash fail msg={}", e.getMessage());
             return UUID.randomUUID().toString().substring(0, 16);
         }
     }
@@ -656,6 +658,7 @@ public class SessionManager {
             bus.emit(id, "worktree", w);
         }
         sessions.remove(id);
+        com.codeagent.tool.builtin.TaskLedger.release(s.workspace, id);
         try {
             store.archive(id);
             return true;

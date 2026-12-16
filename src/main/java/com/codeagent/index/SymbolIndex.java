@@ -123,6 +123,7 @@ public class SymbolIndex {
                 mtime = Files.getLastModifiedTime(f).toMillis();
                 size = Files.size(f);
             } catch (Exception e) {
+                log.debug("symbol index stat fail file={} msg={}", f, e.getMessage());
                 continue;
             }
             Parsed prev = parsed.get(fileKey);

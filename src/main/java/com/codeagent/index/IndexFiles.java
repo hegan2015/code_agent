@@ -1,5 +1,8 @@
 package com.codeagent.index;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -20,6 +23,8 @@ import java.util.Set;
 
 /** 可索引文件筛选：文本扩展名白名单 + 跳过构建目录 + 大小上限 + 二进制探测，向量与字面召回共用。 */
 public final class IndexFiles {
+
+    private static final Logger log = LoggerFactory.getLogger(IndexFiles.class);
 
     public static final Set<String> SKIP_DIRS = Set.of(".git", ".codeagent", "node_modules", "target", "build", "dist");
     public static final long MAX_FILE_BYTES = 200 * 1024L;
@@ -74,7 +79,8 @@ public final class IndexFiles {
                     return FileVisitResult.CONTINUE;
                 }
             });
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("index files walk fail root={} msg={}", root, e.getMessage());
             // 遍历失败按已收集部分处理，索引/检索尽力而为
         }
         // 预计算优先级避免比较器里反复 relativize；同优先级内按路径排序保证确定性
@@ -117,6 +123,7 @@ public final class IndexFiles {
             }
             return false;
         } catch (Exception e) {
+            log.debug("index binary probe fail file={} msg={}", f, e.getMessage());
             return true;
         }
     }
@@ -133,8 +140,10 @@ public final class IndexFiles {
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
                     .decode(ByteBuffer.wrap(bytes)).toString();
         } catch (CharacterCodingException e) {
+            log.debug("index read non-utf8 file={}", f);
             return null;
         } catch (Exception e) {
+            log.debug("index read fail file={} msg={}", f, e.getMessage());
             return null;
         }
     }

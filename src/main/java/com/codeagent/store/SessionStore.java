@@ -119,7 +119,8 @@ public class SessionStore {
         }
         try {
             w.out.flush();
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("session flush fail file={} msg={}", w.path, e.getMessage());
             // 下一次写入会用 store_error 反馈
         }
         w.pending = 0;
@@ -233,7 +234,8 @@ public class SessionStore {
                     }
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("session layout migrate fail msg={}", e.getMessage());
             // 迁移失败保留旧布局可读，不阻断启动
         }
     }
@@ -254,6 +256,7 @@ public class SessionStore {
                     .filter(s -> !s.isEmpty())
                     .findFirst().orElse("");
         } catch (Exception e) {
+            log.debug("workspace of trajectory fail file={} msg={}", f, e.getMessage());
             return "";
         }
     }
@@ -453,8 +456,8 @@ public class SessionStore {
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             rowCaches.clear();
             invalidateLists();
-        } catch (Exception ignored) {
-            // 标题落盘失败不影响会话运行
+        } catch (Exception e) {
+            log.debug("title write fail session={} msg={}", sessionId, e.getMessage());
         }
     }
 
@@ -468,8 +471,8 @@ public class SessionStore {
                 String t = Files.readString(f).trim();
                 return t.isBlank() ? null : t;
             }
-        } catch (Exception ignored) {
-            // 读不到标题回退默认
+        } catch (Exception e) {
+            log.debug("title read fail session={} msg={}", sessionId, e.getMessage());
         }
         return null;
     }
@@ -599,26 +602,26 @@ public class SessionStore {
     }
 
     @SuppressWarnings("unchecked")
-    private void parseRecord(List<Map<String, Object>> records, List<String> warnings,
-                             String line, long lineNo, boolean last) {
+    private Map<String, Object> parseRecordLine(String line, List<String> warnings, long lineNo, boolean last) {
         if (line.isBlank()) {
-            return;
+            return null;
         }
         try {
             Object o = Json.read(line);
             if (o instanceof Map<?, ?> m) {
-                records.add((Map<String, Object>) m);
+                return (Map<String, Object>) m;
             }
+            return null;
         } catch (RuntimeException e) {
             if (last) {
                 warnings.add("末尾半截行已丢弃（崩溃时写一半）：行 " + lineNo);
             } else {
                 warnings.add("轨迹第 " + lineNo + " 行损坏已跳过");
             }
+            return null;
         }
     }
 
-    @SuppressWarnings("unchecked")
     public Restored restore(String sessionId) {
         Path f = file(sessionId);
         if (!Files.exists(f)) {
@@ -628,57 +631,43 @@ public class SessionStore {
             throw new IllegalArgumentException(ErrorCode.E_SESSION_NOT_FOUND + ": " + sessionId);
         }
         flush(sessionId);
-        List<Map<String, Object>> records = new ArrayList<>();
-        List<String> warnings = new ArrayList<>();
+        RestoreState st = new RestoreState();
         try (java.io.BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
-            // 流式逐行解析：原来 readAllLines 先把整份轨迹（GB 级）装进内存再解析
-            String prev = null;
-            long prevNo = 0;
+            // 单遍流式恢复：逐行解析并直接聚合，不再把整份轨迹的 Map 全部留在内存里
+            String pendingLine = null;
+            long pendingNo = 0;
             long lineNo = 0;
             String cur;
             while ((cur = reader.readLine()) != null) {
                 lineNo++;
-                if (prev != null) {
-                    parseRecord(records, warnings, prev, prevNo, false);
+                if (pendingLine != null) {
+                    st.accept(parseRecordLine(pendingLine, st.warnings, pendingNo, false));
                 }
-                prev = cur;
-                prevNo = lineNo;
+                pendingLine = cur;
+                pendingNo = lineNo;
             }
-            if (prev != null) {
-                parseRecord(records, warnings, prev, prevNo, true);
+            if (pendingLine != null) {
+                st.accept(parseRecordLine(pendingLine, st.warnings, pendingNo, true));
             }
         } catch (Exception e) {
             log.error("restore fail session={} msg={}", sessionId, e.getMessage());
             throw new IllegalStateException(ErrorCode.E_SESSION_CORRUPT + ": " + e.getMessage(), e);
         }
-        if (!warnings.isEmpty()) {
-            log.warn("restore warnings session={} count={} first={}", sessionId, warnings.size(), warnings.get(0));
+        if (!st.warnings.isEmpty()) {
+            log.warn("restore warnings session={} count={} first={}",
+                    sessionId, st.warnings.size(), st.warnings.get(0));
         }
+        seqs.put(sessionId, new AtomicLong(st.expected - 1));
+        return st.finish();
+    }
+
+    /** 单遍恢复的可变聚合状态：每条记录读进来就消化掉，不保留记录列表。 */
+    private final class RestoreState {
+        final List<String> warnings = new ArrayList<>();
         boolean incomplete = false;
         long expected = 1;
-        for (Map<String, Object> r : records) {
-            long seq = r.get("seq") instanceof Number n ? n.longValue() : expected;
-            if (seq != expected) {
-                incomplete = true;
-                warnings.add("seq 不连续：期望 " + expected + " 实际 " + seq + "，轨迹不完整但尽力恢复");
-            }
-            expected = seq + 1;
-        }
-
-        int baseline = -1;
         String summary = null;
-        for (int i = 0; i < records.size(); i++) {
-            Map<String, Object> r = records.get(i);
-            if ("compressed".equals(r.get("event")) && "summary".equals(r.get("kind"))
-                    && r.get("summary") instanceof String s) {
-                baseline = i;
-                summary = s;
-            }
-        }
-        List<ChatMessage> history = new ArrayList<>();
-        if (baseline >= 0) {
-            history.add(ChatMessage.user("[早前会话摘要] " + summary));
-        }
+        List<ChatMessage> afterBaseline = new ArrayList<>();
         long prompt = 0;
         long completion = 0;
         long hit = 0;
@@ -695,20 +684,36 @@ public class SessionStore {
         String worktreeBase = null;
         List<String> skills = new ArrayList<>();
         java.util.Set<String> costCurrencies = new java.util.LinkedHashSet<>();
-        for (int i = 0; i < records.size(); i++) {
-            Map<String, Object> r = records.get(i);
+        boolean openTurn = false;
+        java.util.Set<String> asked = new java.util.LinkedHashSet<>();
+        java.util.Set<String> answered = new java.util.HashSet<>();
+        java.util.Set<String> askedQuestions = new java.util.LinkedHashSet<>();
+        java.util.Set<String> answeredQuestions = new java.util.HashSet<>();
+
+        @SuppressWarnings("unchecked")
+        void accept(Map<String, Object> r) {
+            if (r == null) {
+                return;
+            }
+            long seq = r.get("seq") instanceof Number n ? n.longValue() : expected;
+            if (seq != expected) {
+                incomplete = true;
+                warnings.add("seq 不连续：期望 " + expected + " 实际 " + seq + "，轨迹不完整但尽力恢复");
+            }
+            expected = seq + 1;
             String event = String.valueOf(r.get("event"));
             switch (event) {
                 case "session_start" -> {
-                    mode = r.get("mode") instanceof String s ? s : mode;
-                    model = r.get("model") instanceof String s ? s : model;
-                    workspace = r.get("workspace") instanceof String s ? s : workspace;
-                    worktreePath = r.get("worktree_path") instanceof String s ? s : worktreePath;
-                    worktreeBranch = r.get("worktree_branch") instanceof String s ? s : worktreeBranch;
-                    worktreeRepo = r.get("worktree_repo") instanceof String s ? s : worktreeRepo;
-                    worktreeBase = r.get("worktree_base") instanceof String s ? s : worktreeBase;
+                    mode = r.get("mode") instanceof String x ? x : mode;
+                    model = r.get("model") instanceof String x ? x : model;
+                    workspace = r.get("workspace") instanceof String x ? x : workspace;
+                    worktreePath = r.get("worktree_path") instanceof String x ? x : worktreePath;
+                    worktreeBranch = r.get("worktree_branch") instanceof String x ? x : worktreeBranch;
+                    worktreeRepo = r.get("worktree_repo") instanceof String x ? x : worktreeRepo;
+                    worktreeBase = r.get("worktree_base") instanceof String x ? x : worktreeBase;
                 }
                 case "result" -> {
+                    openTurn = false;
                     prompt += longVal(r.get("prompt_tokens"));
                     completion += longVal(r.get("completion_tokens"));
                     hit += longVal(r.get("cache_hit_tokens"));
@@ -727,89 +732,89 @@ public class SessionStore {
                     }
                 }
                 case "message" -> {
-                    if (i > baseline) {
-                        history.add(ChatMessage.fromMap(r));
+                    if ("user".equals(String.valueOf(r.get("role")))) {
+                        openTurn = true;
                     }
+                    afterBaseline.add(ChatMessage.fromMap(r));
                 }
                 case "tool_call" -> {
                     if ("LoadSkill".equals(r.get("name")) && r.get("args") instanceof Map<?, ?> am) {
                         Object skill = ((Map<String, Object>) am).get("skill");
-                        if (skill instanceof String s && !skills.contains(s)) {
-                            skills.add(s);
+                        if (skill instanceof String x && !skills.contains(x)) {
+                            skills.add(x);
                         }
+                    }
+                }
+                case "compressed" -> {
+                    if ("summary".equals(r.get("kind")) && r.get("summary") instanceof String x) {
+                        summary = x;
+                        afterBaseline = new ArrayList<>();
+                    }
+                }
+                case "permission_ask" -> {
+                    if (r.get("request_id") instanceof String rid) {
+                        asked.add(rid);
+                    }
+                }
+                case "permission_result" -> {
+                    if (r.get("request_id") instanceof String rid) {
+                        answered.add(rid);
+                    }
+                }
+                case "question_ask" -> {
+                    if (r.get("request_id") instanceof String rid) {
+                        askedQuestions.add(rid);
+                    }
+                }
+                case "question_result" -> {
+                    if (r.get("request_id") instanceof String rid) {
+                        answeredQuestions.add(rid);
                     }
                 }
                 default -> {
                 }
             }
         }
-        // 任务级断点：最后一个用户消息之后没有 result，说明崩溃/强退在轮中，台账与需求仍可接续
-        boolean openTurn = false;
-        for (Map<String, Object> r : records) {
-            String event = String.valueOf(r.get("event"));
-            if ("message".equals(event) && "user".equals(String.valueOf(r.get("role")))) {
-                openTurn = true;
-            } else if ("result".equals(event)) {
-                openTurn = false;
+
+        Restored finish() {
+            List<ChatMessage> history = new ArrayList<>();
+            if (summary != null) {
+                history.add(ChatMessage.user("[早前会话摘要] " + summary));
             }
-        }
-        if (openTurn) {
-            warnings.add("检测到上一轮未收尾（崩溃或进程退出）：工具配对已修复，台账/需求原文/验收证据均保留，"
-                    + "直接发消息即可从断点继续，无需重建会话");
-        }
-        int fixed = repairPairing(history);
-        if (fixed > 0) {
-            warnings.add("修复 " + fixed + " 个孤立工具调用，补「结果未知」合成结果（不声称成功也不声称失败）");
-        }
-        java.util.Set<String> asked = new java.util.LinkedHashSet<>();
-        java.util.Set<String> answered = new java.util.HashSet<>();
-        for (Map<String, Object> r : records) {
-            Object rid = r.get("request_id");
-            if (!(rid instanceof String rs)) {
-                continue;
+            history.addAll(afterBaseline);
+            // 任务级断点：最后一个用户消息之后没有 result，说明崩溃/强退在轮中，台账与需求仍可接续
+            if (openTurn) {
+                warnings.add("检测到上一轮未收尾（崩溃或进程退出）：工具配对已修复，台账/需求原文/验收证据均保留，"
+                        + "直接发消息即可从断点继续，无需重建会话");
             }
-            if ("permission_ask".equals(r.get("event"))) {
-                asked.add(rs);
-            } else if ("permission_result".equals(r.get("event"))) {
-                answered.add(rs);
+            int fixed = repairPairing(history);
+            if (fixed > 0) {
+                warnings.add("修复 " + fixed + " 个孤立工具调用，补「结果未知」合成结果（不声称成功也不声称失败）");
             }
-        }
-        asked.removeAll(answered);
-        if (!asked.isEmpty()) {
-            warnings.add("恢复时挂起审批一律按拒绝处理（未执行）：" + asked
-                    + "。副作用未发生，需要就重新发起并由用户重新裁决。");
-        }
-        java.util.Set<String> askedQuestions = new java.util.LinkedHashSet<>();
-        java.util.Set<String> answeredQuestions = new java.util.HashSet<>();
-        for (Map<String, Object> r : records) {
-            Object rid = r.get("request_id");
-            if (!(rid instanceof String rs)) {
-                continue;
+            asked.removeAll(answered);
+            if (!asked.isEmpty()) {
+                warnings.add("恢复时挂起审批一律按拒绝处理（未执行）：" + asked
+                        + "。副作用未发生，需要就重新发起并由用户重新裁决。");
             }
-            if ("question_ask".equals(r.get("event"))) {
-                askedQuestions.add(rs);
-            } else if ("question_result".equals(r.get("event"))) {
-                answeredQuestions.add(rs);
+            askedQuestions.removeAll(answeredQuestions);
+            if (!askedQuestions.isEmpty()) {
+                warnings.add("恢复时挂起提问按未作答处理（未记录答案）：" + askedQuestions
+                        + "。若需要该决定，请重新提问或按正文中的默认方案继续。");
             }
+            if (!skills.isEmpty()) {
+                warnings.add("按轨迹重建技能注册：" + skills);
+            }
+            String costCurrency = null;
+            if (costCurrencies.size() == 1) {
+                costCurrency = costCurrencies.iterator().next();
+            } else if (costCurrencies.size() > 1) {
+                costCurrency = "MIXED";
+                warnings.add("历史金额混用多种币种 " + costCurrencies + "，cost_total 为不同币种数值直接累加，不可当作金额总量");
+            }
+            return new Restored(history, prompt, completion, hit, miss, cost, active, rounds, skills, mode, model,
+                    workspace, worktreePath, worktreeBranch, worktreeRepo, worktreeBase, warnings, incomplete,
+                    costCurrency);
         }
-        askedQuestions.removeAll(answeredQuestions);
-        if (!askedQuestions.isEmpty()) {
-            warnings.add("恢复时挂起提问按未作答处理（未记录答案）：" + askedQuestions
-                    + "。若需要该决定，请重新提问或按正文中的默认方案继续。");
-        }
-        if (!skills.isEmpty()) {
-            warnings.add("按轨迹重建技能注册：" + skills);
-        }
-        String costCurrency = null;
-        if (costCurrencies.size() == 1) {
-            costCurrency = costCurrencies.iterator().next();
-        } else if (costCurrencies.size() > 1) {
-            costCurrency = "MIXED";
-            warnings.add("历史金额混用多种币种 " + costCurrencies + "，cost_total 为不同币种数值直接累加，不可当作金额总量");
-        }
-        seqs.put(sessionId, new AtomicLong(expected - 1));
-        return new Restored(history, prompt, completion, hit, miss, cost, active, rounds, skills, mode, model, workspace,
-                worktreePath, worktreeBranch, worktreeRepo, worktreeBase, warnings, incomplete, costCurrency);
     }
 
     /** 孤立 tool_use_id 补合成结果。内容刻意不猜成败。 */
@@ -856,8 +861,8 @@ public class SessionStore {
         Path pRoot = dir().resolve("p");
         try (var st = Files.list(pRoot)) {
             st.filter(Files::isDirectory).forEach(p -> out.addAll(scan(p)));
-        } catch (Exception ignored) {
-            // p/ 不存在返回 legacy 扫描结果
+        } catch (Exception e) {
+            log.debug("session list scan p/ skip msg={}", e.getMessage());
         }
         out.sort((a, b) -> String.valueOf(b.get("modified")).compareTo(String.valueOf(a.get("modified"))));
         List<Map<String, Object>> rows = List.copyOf(out);
@@ -874,8 +879,8 @@ public class SessionStore {
         Path pRoot = dir().resolve("p");
         try (var st = Files.list(pRoot)) {
             st.filter(Files::isDirectory).forEach(p -> out.addAll(scan(p.resolve("archive"))));
-        } catch (Exception ignored) {
-            // p/ 不存在返回 legacy 扫描结果
+        } catch (Exception e) {
+            log.debug("session list scan p/ skip msg={}", e.getMessage());
         }
         out.sort((a, b) -> String.valueOf(b.get("modified")).compareTo(String.valueOf(a.get("modified"))));
         List<Map<String, Object>> rows = List.copyOf(out);
@@ -911,6 +916,7 @@ public class SessionStore {
             statsCaches.put(sessionId, new StatsCache(mtime, size, stats));
             return stats;
         } catch (Exception e) {
+            log.debug("session summary fail session={} msg={}", sessionId, e.getMessage());
             return Map.of();
         }
     }
@@ -925,7 +931,8 @@ public class SessionStore {
                 if (scanResultLine(f, from, size, out)) {
                     return out;
                 }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                log.debug("session summary window fail file={} from={} msg={}", f, from, e.getMessage());
                 // 该窗口读不到就继续放大
             }
             if (from == 0) {
@@ -971,7 +978,8 @@ public class SessionStore {
                         }
                         return true;
                     }
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    log.debug("session summary line skip file={} msg={}", f, e.getMessage());
                     // 残行/异常行跳过，继续向前找
                 }
             }
@@ -1024,7 +1032,8 @@ public class SessionStore {
                     && rec.get("model") instanceof String model && !model.isBlank()) {
                 out.put("model", model);
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("session start model read fail file={} msg={}", f, e.getMessage());
             // 首行缺失/异常不影响金额摘要
         }
     }
@@ -1038,7 +1047,8 @@ public class SessionStore {
                     out.add(m);
                 }
             });
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("session scan fail dir={} msg={}", d, e.getMessage());
             // 目录不存在返回空列表
         }
         return out;
@@ -1089,6 +1099,7 @@ public class SessionStore {
             rowCaches.put(key, new RowCache(mtime, size, titleM, metaM, m));
             return m;
         } catch (Exception e) {
+            log.debug("session row build fail file={} msg={}", p, e.getMessage());
             return null;
         }
     }
@@ -1129,7 +1140,8 @@ public class SessionStore {
                     return new LinkedHashMap<>((Map<String, Object>) m);
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("session meta read fail session={} msg={}", sessionId, e.getMessage());
             // 元数据读不到按空处理
         }
         return new LinkedHashMap<>();
@@ -1143,7 +1155,8 @@ public class SessionStore {
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             rowCaches.clear();
             invalidateLists();
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.debug("session meta write fail session={} msg={}", sessionId, e.getMessage());
             // 元数据落盘失败不影响会话运行
         }
     }

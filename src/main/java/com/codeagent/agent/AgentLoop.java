@@ -88,20 +88,6 @@ public class AgentLoop {
     /** 每轮自动验证上限：首次 + 修复后最多重跑 2 次，防止「验证-失败-再验证」空转。 */
     static final int AUTO_VERIFY_MAX_RUNS = 3;
 
-    private static final Pattern ACCEPTANCE_CMD = Pattern.compile(
-            "(?i)(?:\\bmvnw?\\b|\\bgradlew?\\b|\\bnpm\\b|\\bpnpm\\b|\\byarn\\b|\\bpytest\\b"
-                    + "|\\bgo test\\b|\\bjavac\\b|\\bcurl\\b|\\bmake\\b)");
-    private static final Pattern FILE_PATH = Pattern.compile(
-            "[\\w./-]+\\.[A-Za-z0-9]{1,8}\\b");
-    private static final Pattern BROAD_CHANGE = Pattern.compile(
-            "所有|全部|统一|批量|全仓|整个项目|各处|各调用点");
-    /** 用户明确只要分析/方案时的止损措辞：这类原话不弹规格确认卡。 */
-    private static final Pattern ANALYSIS_SKIP = Pattern.compile(
-            "(?s).*(先分析|只分析|先给方案|只给方案|出个方案|给个方案|不要动工|先不要|暂时不要"
-                    + "|只讨论|别改|不要改|不改代码|先规划|先评估|评估一下|先调研|可行性).*");
-    /** 规格卡只对含明确写动作的原话触发，避免「优化/调整」这类模糊措辞也弹卡。 */
-    private static final Pattern WRITE_ACTION = Pattern.compile(
-            "(?s).*(改|修复|实现|新增|添加|删除|移除|重构|重命名|迁移).*");
 
     private final AppProps props;
     private final ToolRegistry registry;
@@ -129,6 +115,11 @@ public class AgentLoop {
     /** 可选：写前检查点服务，用于失败时给出可回退的检查点轮次。 */
     private volatile CheckpointService checkpoints;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    private final TurnBudgetGuard budget;
+    private final EvidencePrefetcher evidence;
+    private final SpecCardFlow specCards;
+    private final ConvergenceGuard convergence;
+    private final TurnFinalizer finalizer;
 
     public AgentLoop(AppProps props, ToolRegistry registry, ToolExecutor executor, ContextManager context,
                      CostAccountant cost, ResourceGuard guard, SessionStore store, HookBus hooks,
@@ -160,6 +151,13 @@ public class AgentLoop {
         this.modelProfile = router == null ? null : router.profile();
         this.autoVerifier = new AutoVerifier(executor, writeGate, bus, this.modelProfile);
         this.citationVerifier = new CitationVerifier(fileIndex);
+        this.budget = new TurnBudgetGuard(props, cost, bus);
+        this.evidence = new EvidencePrefetcher(registry, store, bus, pool);
+        this.specCards = new SpecCardFlow(questionHost, bus);
+        this.convergence = new ConvergenceGuard(bus, modelSelector, autoVerifier, () -> failureMemory,
+                (tt, why) -> blockAndDrain(tt, why));
+        this.finalizer = new TurnFinalizer(writeGate, hooks, bus, citationVerifier, cost, memory, props,
+                distill, () -> checkpoints);
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -208,7 +206,7 @@ public class AgentLoop {
         m.put("queued", s.queue.size());
         m.put("queued_messages", s.queuedMessages());
         m.put("tools_withdrawn", s.toolsWithdrawn);
-        m.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem, windowModel(s))));
+        m.put("breakdown", TurnBudgetGuard.breakdownMap(context.budget(s, system, schemas, skillMeta, mem, windowModel(s))));
         m.put("cost", cost.summary(s));
         m.put("active_ms", s.activeMillis());
         m.put("elapsed_ms", s.elapsedMillis());
@@ -256,7 +254,7 @@ public class AgentLoop {
             error(t.out, ErrorCode.E_TOOL_EXEC, "循环内部异常：" + e);
             t.reason = StopReason.error;
         } finally {
-            finishTurn(t);
+            finalizer.finishTurn(t);
         }
         return new Turn(t.reason, t.finalText, t.turnRounds);
     }
@@ -321,7 +319,7 @@ public class AgentLoop {
         if (!t.internal) {
             Requirements.record(s.workspace, s.id, s.turnStartRound, t.userText);
         }
-        prefetchEvidence(t);
+        evidence.prefetch(t);
     }
 
     /**
@@ -343,7 +341,7 @@ public class AgentLoop {
             warnRoundThreshold(t);
             withdrawToolsAtRoundLimit(t);
             /* 预调用硬闸：金额在组轮前已触顶时不再白付一次模型调用，直接摘工具转文本收敛 */
-            preCallHardCostGate(t);
+            budget.preCallHardCostGate(t);
             /* 歧义前置澄清：只读缺目标/缺指代/不可逆范围不清时先问一张卡，避免整轮返工。 */
             if (t.turnRounds == 0) {
                 String halt = maybeClarifyAmbiguity(t);
@@ -354,7 +352,7 @@ public class AgentLoop {
             }
             /* 规格卡要等模型自述 EDIT 后才判：首轮先让它声明计划（round 0 只有宿主锁定，不弹卡）。 */
             if (t.turnRounds <= 1 && t.turnFiles.isEmpty()) {
-                String halt = maybeAskSpecCard(s, t.userText, t.effectiveKind(), t.out);
+                String halt = specCards.maybeAskSpecCard(t, t.userText, t.effectiveKind(), t.out);
                 if (halt != null) {
                     t.reason = StopReason.interrupted;
                     break;
@@ -397,15 +395,15 @@ public class AgentLoop {
             if (answerGate(t)) {
                 continue;
             }
-            applyToolBudgetLimit(t);
-            applyTimeCap(t);
-            if (checkDroppedTasks(t)) {
+            convergence.applyToolBudgetLimit(t);
+            convergence.applyTimeCap(t);
+            if (convergence.checkDroppedTasks(t)) {
                 continue;
             }
-            if (convergenceGuard(t, assistant, results)) {
+            if (convergence.convergenceGuard(t, assistant, results)) {
                 continue;
             }
-            applyTurnSoftBudget(t);
+            budget.applyTurnSoftBudget(t);
 
             // 轮次边界是唯一的消息安全注入点：此刻 tool 结果已全部回填，配对完整
             drainSteering(s, t.out);
@@ -468,7 +466,7 @@ public class AgentLoop {
     /** 组好本轮上下文：系统提示、工具表、选模、压缩与预算事件。压缩被拒返回 null（本轮终止）。 */
     private RoundContext prepareRound(TurnState t) {
         AgentSession s = t.s;
-        escalateIfPackEmpty(t);
+        evidence.escalateIfPackEmpty(t);
         String skillMeta = skillMeta(s);
         String mem = memory.inject(s);
         // 工具表按轮类型冻结：逐轮重排会打断服务端前缀缓存，整段上下文按未命中重计。
@@ -535,8 +533,8 @@ public class AgentLoop {
         BudgetBreakdown b = context.budget(s, system, schemas, skillMeta, mem, model);
         log.debug("round session={} round={}/{} tools={} ctx_tokens={}",
                 s.id, t.turnRounds + 1, t.maxRounds, schemas.size(), b.total());
-        emitBudgetEvent(t, b);
-        emitCostEstimate(t, model, b.total());
+        budget.emitBudgetEvent(t, b);
+        budget.emitCostEstimate(t, model, b.total());
 
         t.turnRounds++;
         s.rounds.incrementAndGet();
@@ -595,114 +593,6 @@ public class AgentLoop {
         }
     }
 
-    /** 预调用硬闸：组轮前已超硬闸时直接摘工具转文本收敛，避免再付一次模型调用。 */
-    private void preCallHardCostGate(TurnState t) {
-        AgentSession s = t.s;
-        if (s.toolsWithdrawn) {
-            return;
-        }
-        double hard = s.hardCost > 0 ? s.hardCost : props.getSessionHardCost();
-        if (hard > 0 && cost.gateAmount(s) >= hard) {
-            error(t.out, ErrorCode.E_COST_BUDGET_EXCEEDED,
-                    "累计金额已触硬闸 " + hard + "（调用前检查），已摘工具强制收敛。可调闸或新开会话。");
-            s.toolsWithdrawn = true;
-            s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
-            t.reason = StopReason.cost_exceeded;
-        }
-    }
-
-    /**
-     * 单轮软预算：过半提示收敛，到顶按 turnStopTools 决定只提示还是摘工具转文本；
-     * 配置了多项阈值（金额/轮次/token）时任一命中即触发。默认只提示不摘工具。
-     */
-    private void applyTurnSoftBudget(TurnState t) {
-        AgentSession s = t.s;
-        if (s.toolsWithdrawn || !t.workTurn() || Boolean.TRUE.equals(s.extra.get("turn_budget_exempt"))) {
-            return;
-        }
-        double softCost = props.getTurnSoftCost();
-        int softRounds = props.getTurnSoftRounds();
-        long softTokens = props.getTurnSoftTokens();
-        double spentCost = Math.max(0, cost.gateAmount(s) - t.turnStartCost);
-        long spentTokens = Math.max(0, (s.promptTokens - t.startPrompt)
-                + (s.completionTokens - t.startCompletion));
-        boolean costOn = softCost > 0;
-        boolean roundsOn = softRounds > 0;
-        boolean tokensOn = softTokens > 0;
-        boolean full = (costOn && spentCost >= softCost)
-                || (roundsOn && t.turnRounds >= softRounds)
-                || (tokensOn && spentTokens >= softTokens);
-        boolean half = (costOn && spentCost >= softCost / 2d)
-                || (roundsOn && t.turnRounds >= Math.max(1, softRounds / 2))
-                || (tokensOn && spentTokens >= softTokens / 2d);
-        if (full && !t.turnSoftFullWarned) {
-            t.turnSoftHalfWarned = true;
-            t.turnSoftFullWarned = true;
-            s.history.add(ChatMessage.user(SystemPrompts.TURN_SOFT_CONVERGE));
-            if (props.isTurnStopTools()) {
-                s.toolsWithdrawn = true;
-                t.turnSoftConverged = true;
-                t.reason = StopReason.cost_exceeded;
-            }
-            emitTurnBudget(t, "full", spentCost, spentTokens, softCost, softRounds, softTokens);
-        } else if (half && !t.turnSoftHalfWarned) {
-            t.turnSoftHalfWarned = true;
-            s.history.add(ChatMessage.user(SystemPrompts.TURN_SOFT_HALF));
-            emitTurnBudget(t, "half", spentCost, spentTokens, softCost, softRounds, softTokens);
-        }
-    }
-
-    private void emitTurnBudget(TurnState t, String level, double spentCost, long spentTokens,
-                                double softCost, int softRounds, long softTokensLimit) {
-        Map<String, Object> ev = new LinkedHashMap<>();
-        ev.put("level", level);
-        ev.put("round", t.turnRounds);
-        ev.put("spent_cost", Math.round(spentCost * 1_000_000d) / 1_000_000d);
-        ev.put("spent_tokens", spentTokens);
-        ev.put("soft_cost", softCost);
-        ev.put("soft_rounds", softRounds);
-        ev.put("soft_tokens", softTokensLimit);
-        ev.put("tools_withdrawn", t.s.toolsWithdrawn);
-        bus.emit(t.s.id, "turn_budget", ev);
-    }
-
-    private void emitBudgetEvent(TurnState t, BudgetBreakdown b) {
-        AgentSession s = t.s;
-        Map<String, Object> budgetPayload = breakdownMap(b);
-        budgetPayload.put("turn_rounds", t.turnRounds);
-        budgetPayload.put("max_rounds", t.maxRounds);
-        // 即将执行的这一轮计入累计（下面才自增）：前端不用等快照就能刷「累计 N」
-        budgetPayload.put("rounds", s.rounds.get() + 1);
-        // 本轮起始轮次每轮都下发：没有 TaskUpdate 的轮次也要让客户端把「本轮任务」窗口翻到新轮，
-        // 否则会一直停留在上一次 tasks 事件带来的旧窗口（历史任务被当本轮展示）
-        budgetPayload.put("turn_start_round", s.turnStartRound);
-        budgetPayload.put("round_warning", t.roundWarnAt > 0 && t.turnRounds >= t.roundWarnAt);
-        bus.emit(s.id, "budget", budgetPayload);
-    }
-
-    /** 开轮前成本预估：按当前占用、历史缓存命中率与近几轮输出估算本轮金额，只作提示不阻断。 */
-    private void emitCostEstimate(TurnState t, ChatModel model, int occupancy) {
-        AgentSession s = t.s;
-        CostAccountant.Estimate est = cost.estimateNextRound(s, model.name(), occupancy);
-        Map<String, Object> ep = new LinkedHashMap<>();
-        ep.put("round", t.turnRounds);
-        ep.put("priced", est.priced());
-        ep.put("amount", Math.round(est.amount() * 1_000_000d) / 1_000_000d);
-        ep.put("currency", est.currency());
-        ep.put("hit_rate", est.hitRate());
-        ep.put("assumed_output_tokens", est.assumedOutputTokens());
-        ep.put("occupancy_tokens", occupancy);
-        ep.put("spent", cost.gateAmount(s));
-        double hard = s.hardCost > 0 ? s.hardCost : props.getSessionHardCost();
-        if (hard > 0) {
-            ep.put("hard", hard);
-        }
-        if (est.warning() != null) {
-            ep.put("warning", est.warning());
-        }
-        bus.emit(s.id, "cost_estimate", ep);
-    }
-
     /** 有实际节省、产生摘要或带告警才发压缩卡；零节省的淘汰不进时间线，避免每轮刷屏。 */
     private void announceCompaction(TurnState t, String system, List<Map<String, Object>> schemas,
                                     String skillMeta, String mem, ContextManager.CompressResult cr,
@@ -719,7 +609,7 @@ public class AgentLoop {
         cp.put("after_tokens", cr.after());
         cp.put("summary", cr.summary());
         cp.put("warnings", cr.warnings());
-        cp.put("breakdown", breakdownMap(context.budget(s, system, schemas, skillMeta, mem, model)));
+        cp.put("breakdown", TurnBudgetGuard.breakdownMap(context.budget(s, system, schemas, skillMeta, mem, model)));
         /* 压缩保真：需求原文存在轨迹之外的独立文件，压缩后仍能取回才算没丢 */
         String req = Requirements.since(s.workspace, s.id, s.turnStartRound);
         String probe = t.userText.length() > 40 ? t.userText.substring(0, 40) : t.userText;
@@ -858,7 +748,7 @@ public class AgentLoop {
             wire.add(ChatMessage.user(SystemPrompts.TURN_PLAN_NUDGE));
             bus.emit(s.id, "turn_plan_nudge", Map.of("round", t.turnRounds));
         } else {
-            if (shouldNudgePlan(s, t.ctx, t.userText, t.turnRounds)) {
+            if (shouldNudgePlan(t, t.ctx, t.userText, t.turnRounds)) {
                 wire.add(ChatMessage.user(SystemPrompts.PLAN_NUDGE));
                 s.extra.put("plan_nudged", true);
                 bus.emit(s.id, "plan_nudge", Map.of("round", t.turnRounds));
@@ -882,111 +772,16 @@ public class AgentLoop {
         return wire;
     }
 
-    private static final int EVIDENCE_PACK_CHARS = 1800;
-    private static final long EVIDENCE_PACK_TIMEOUT_MS = 8_000;
     /** 问答轮的取证上限与收口线：宿主证据包命中时 2~3 轮就该出结论，不允许无界取证。 */
     private static final int QUESTION_ROUND_CAP = 6;
     private static final int QUESTION_NUDGE_AT = 3;
     /** 验证轮允许比问答多跑两步（可能真要跑一次探针），但仍须在个位数轮次内收口。 */
     private static final int VERIFY_ROUND_CAP = 8;
     private static final int VERIFY_NUDGE_AT = 4;
+    private static final Pattern BROAD_CHANGE = Pattern.compile(
+            "所有|全部|统一|批量|全仓|整个项目|各处|各调用点");
     private static final Pattern HEDGE = Pattern.compile(
             "需要(你|用户)?(手动|自己)?确认|(无法|不能|难以)(确定|确认|判断|断言)|请你(手动)?确认|待(你|用户)确认|有待确认");
-
-    /**
-     * Qoder UserPromptSubmit 式宿主预取：每条用户消息开轮即做一次混合检索，
-     * 命中位置作为证据包紧跟用户消息注入——不依赖模型自述 TurnPlan，模型不申报也拿得到证据。
-     * 仅宿主抢占的机械收尾轮（提交/汇报）跳过；超时/失败一律放行，不拖住主循环。
-     */
-    private void prefetchEvidence(TurnState t) {
-        AgentSession s = t.s;
-        if (t.latchKind == TurnPlan.Kind.COMMIT || t.latchKind == TurnPlan.Kind.REPORT) {
-            return;
-        }
-        // wiki_plan 式知识预干预：用户维护的权威事实先于检索结论注入，检索为空也照样到达现场
-        String facts = com.codeagent.index.WikiPlan.factsBlock(s.workspace);
-        Tool search = registry.find(t.ctx, "SemanticSearch");
-        if (search == null) {
-            if (!facts.isEmpty()) {
-                injectEvidencePack(t, facts);
-            }
-            return;
-        }
-        s.extra.put("evidence_pack_done", true);
-        List<String> queries = EvidencePrefetch.queries(s, t.userText);
-        long deadline = System.currentTimeMillis() + EVIDENCE_PACK_TIMEOUT_MS;
-        List<String> bodies = new ArrayList<>();
-        boolean anyResult = false;
-        for (String q : queries) {
-            long remaining = deadline - System.currentTimeMillis();
-            if (remaining <= 0) {
-                break;
-            }
-            ToolResult r = runPrefetch(search, t.ctx, q, remaining);
-            if (r == null) {
-                continue;
-            }
-            anyResult = true;
-            if (r.ok && !r.text.contains("[无结果]")) {
-                bodies.add(r.text);
-            }
-        }
-        String searchBody = EvidencePrefetch.mergeSearchBodies(bodies);
-        if (facts.isEmpty() && searchBody.isEmpty()) {
-            List<String> focus;
-            synchronized (s.focusFiles) {
-                focus = List.copyOf(s.focusFiles);
-            }
-            String focusBody = EvidencePrefetch.focusSnippets(s.root(), focus);
-            if (!focusBody.isEmpty()) {
-                injectEvidencePack(t, focusBody);
-                return;
-            }
-            if (anyResult) {
-                s.extra.put("evidence_pack_empty", true);
-                bus.emit(s.id, "evidence_pack", Map.of("round", 0, "chars", 0, "escalate", false));
-            }
-            return;
-        }
-        String body = facts.isEmpty() ? searchBody
-                : (searchBody.isEmpty() ? facts : facts + "\n\n" + searchBody);
-        injectEvidencePack(t, body);
-    }
-
-    private void injectEvidencePack(TurnState t, String body) {
-        AgentSession s = t.s;
-        if (body.length() > EVIDENCE_PACK_CHARS) {
-            body = body.substring(0, EVIDENCE_PACK_CHARS) + "\n…（已截断）";
-        }
-        ChatMessage msg = ChatMessage.user(SystemPrompts.EVIDENCE_PACK_HEADER + "\n" + body);
-        s.history.add(msg);
-        store.recordMessage(s, msg, "u_" + shortId());
-        bus.emit(s.id, "evidence_pack", Map.of("round", 0,
-                "chars", body.length(), "escalate", false));
-    }
-
-    /**
-     * 预取为空时的升级判定：等模型声明计划后，只有取证类轮（问答/定位/验证且无写入）
-     * 才升能力档——写入轮检索为空可能是新仓库无索引，不该因此换贵模型。
-     */
-    private void escalateIfPackEmpty(TurnState t) {
-        AgentSession s = t.s;
-        if (!s.extra.containsKey("evidence_pack_empty")) {
-            return;
-        }
-        TurnPlan.Kind kind = TurnPlan.declared(s);
-        if (kind == null) {
-            return;
-        }
-        s.extra.remove("evidence_pack_empty");
-        boolean evidenceTurn = (kind == TurnPlan.Kind.QUESTION || kind == TurnPlan.Kind.VERIFY
-                || kind == TurnPlan.Kind.LOCATE)
-                && !Boolean.TRUE.equals(s.extra.get(TurnPlan.WRITE_NEEDED));
-        if (evidenceTurn) {
-            s.extra.put("escalate_turn", true);
-            bus.emit(s.id, "evidence_pack", Map.of("round", t.turnRounds, "chars", 0, "escalate", true));
-        }
-    }
 
     /**
      * PreCompact 式提前蒸馏：压缩会物理删历史，修复经验必须在删除前落盘。
@@ -1002,25 +797,6 @@ public class AgentLoop {
         } catch (RuntimeException e) {
             log.warn("distill observe fail session={} msg={}", t.s.id, e.getMessage());
             return 0;
-        }
-    }
-
-    /** 预取放在虚拟线程里限时执行：索引刷新再慢也不能拖住主循环，超时即放弃（不升级）。 */
-    private ToolResult runPrefetch(Tool search, ToolContext ctx, String query, long timeoutMs) {
-        Future<ToolResult> f = pool.submit(() -> search.execute(ctx,
-                Map.of("query", query, "max_results", 6)));
-        try {
-            return f.get(Math.max(1L, timeoutMs), TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            f.cancel(true);
-            log.warn("evidence prefetch timeout query={}", query);
-            return null;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
-        } catch (ExecutionException e) {
-            log.warn("evidence prefetch failed query={}", query, e.getCause());
-            return null;
         }
     }
 
@@ -1051,7 +827,7 @@ public class AgentLoop {
         }
         List<Map<String, Object>> questions = new ArrayList<>();
         for (AmbiguityDetector.Ambiguity a : detected) {
-            questions.add(specQuestion(a.question(), a.header(), a.options()));
+            questions.add(SpecCardFlow.specQuestion(a.question(), a.header(), a.options()));
         }
         long askStarted = System.currentTimeMillis();
         QuestionHost.Outcome o = host.ask(s, questions);
@@ -1077,7 +853,7 @@ public class AgentLoop {
         for (int i = 0; i < detected.size(); i++) {
             AmbiguityDetector.Ambiguity a = detected.get(i);
             String fallback = a.options().isEmpty() ? "" : a.options().get(0)[0];
-            String chosen = pick(o.answers(), i, fallback);
+            String chosen = SpecCardFlow.pick(o.answers(), i, fallback);
             sb.append("\n- ").append(a.header()).append("：").append(chosen);
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("code", a.code());
@@ -1181,9 +957,9 @@ public class AgentLoop {
             // 汇报/提交轮是收尾，不因历史遗留项被拖回施工；纯问答/验证同理，台账不决定回答
             boolean ledgerGateApplies = t.workTurn() && !answerKind(s);
             // 只有「本轮确实干过活」才把台账开口当作未完成：纯问答不被历史遗留项打扰
-            boolean ledgerTouched = TaskLedger.load(s.workspace, s.id).rev() != t.ledgerRevAtStart;
+            boolean ledgerTouched = t.ledger().rev() != t.ledgerRevAtStart;
             String open = ledgerGateApplies && (t.usedToolsThisTurn || ledgerTouched)
-                    ? openLedgerItems(s) : null;
+                    ? openLedgerItems(t.ledger()) : null;
             if (open == null) {
                 t.reason = StopReason.completed;
             } else if (t.unfinishedNudges < 2 && t.turnRounds < t.maxRounds) {
@@ -1355,7 +1131,7 @@ public class AgentLoop {
                 t.searchCallsThisTurn++;
             }
         }
-        int ledgerRevNow = TaskLedger.load(s.workspace, s.id).rev();
+        int ledgerRevNow = t.syncLedger();
         t.ledgerProgress = ledgerRevNow != t.lastProgressRev;
         if (t.ledgerProgress) {
             t.lastProgressRev = ledgerRevNow;
@@ -1410,321 +1186,6 @@ public class AgentLoop {
         return false;
     }
 
-    /** 计划预算：达到本轮工具调用上限即摘工具收敛。 */
-    private void applyToolBudgetLimit(TurnState t) {
-        AgentSession s = t.s;
-        if (s.turnToolBudget <= 0 || t.toolCallsThisTurn < s.turnToolBudget || s.toolsWithdrawn) {
-            return;
-        }
-        s.toolsWithdrawn = true;
-        TurnPlan.Kind kind = t.effectiveKind();
-        boolean reportClosing = TurnPlan.closingAsReport(kind);
-        error(t.out, ErrorCode.E_LOOP_WARN, "本轮已用 " + t.toolCallsThisTurn + " 次工具，达到"
-                + TurnPlan.label(kind) + "预算 " + s.turnToolBudget + "，已摘工具收敛");
-        String closing = kind == TurnPlan.Kind.ANALYZE
-                ? SystemPrompts.ANALYZE_CONVERGE : SystemPrompts.REPORT_CONVERGE;
-        s.history.add(ChatMessage.user(reportClosing ? closing : SystemPrompts.CONVERGE));
-        t.reason = reportClosing ? StopReason.completed : StopReason.unfinished;
-    }
-
-    /** 单轮活跃时长上限：超限强制收敛，遗留项留到下一轮。 */
-    private void applyTimeCap(TurnState t) {
-        AgentSession s = t.s;
-        long turnCap = s.extra.get("max_turn_active_ms") instanceof Number tn
-                ? tn.longValue() : TURN_ACTIVE_CAP_MS;
-        if (!t.workTurn() || s.toolsWithdrawn || s.activeMillis() - t.turnStartActiveMs < turnCap) {
-            return;
-        }
-        s.toolsWithdrawn = true;
-        error(t.out, ErrorCode.E_TIME_BUDGET_EXCEEDED, "本轮活跃时长已超 " + (turnCap / 60_000)
-                + " 分钟，已摘工具强制收敛；遗留项可下一轮继续");
-        s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
-        t.reason = StopReason.time_exceeded;
-    }
-
-    /** 本轮连续放弃台账任务 → 止损；全局放弃过多 → 提醒一次。返回 true 表示已止损（应 continue）。 */
-    private boolean checkDroppedTasks(TurnState t) {
-        AgentSession s = t.s;
-        int droppedNow = countDropped(s);
-        if (t.workTurn() && !s.toolsWithdrawn && droppedNow - t.droppedAtStart >= 2) {
-            blockAndDrain(t, "本轮连续放弃 " + (droppedNow - t.droppedAtStart) + " 项台账任务");
-            return true;
-        }
-        if (t.workTurn() && !t.dropWarned && droppedNow >= 2) {
-            t.dropWarned = true;
-            error(t.out, ErrorCode.E_LOOP_WARN, "台账已放弃 " + droppedNow
-                    + " 项：如属主线，请停止并输出阻塞卡，把决定权交还用户");
-        }
-        return false;
-    }
-
-    /**
-     * 收敛增强：焦点指代、重复调用、权限连拒、写后验证、依赖重规划。
-     * 任一止损条件命中返回 true（应 continue），否则继续走轮末的转向消息与资源闸门。
-     */
-    private boolean convergenceGuard(TurnState t, ChatMessage assistant, List<ToolResult> results) {
-        AgentSession s = t.s;
-        updateFocus(s, assistant.toolCalls, results);
-        boolean permDenied = false;
-        boolean verifiedNow = t.verifyProgress;
-        boolean verifyFailedNow = false;
-        String verifyFailSig = null;
-        String verifyFailCmd = null;
-        String verifyOkCmd = null;
-        String verifyFailSummary = null;
-        com.codeagent.build.FailureTriage.Result verifyTriage = null;
-        for (int i = 0; i < assistant.toolCalls.size(); i++) {
-            ToolCall c = assistant.toolCalls.get(i);
-            ToolResult r = results.get(i);
-            if (!r.ok && isPermissionDenial(r.text)) {
-                permDenied = true;
-            }
-            if (r.ok && "Bash".equals(c.name) && isVerificationRun(s, t, c.arguments, r.text)) {
-                verifiedNow = true;
-                verifyOkCmd = c.arguments != null && c.arguments.get("command") instanceof String cs
-                        ? cs : null;
-            }
-            if (!r.ok && "Bash".equals(c.name) && isVerificationRun(s, t, c.arguments, r.text)) {
-                verifyFailedNow = true;
-                String outSig = BuildOutputParser.signature(c.name, r.text);
-                String cmd = c.arguments != null && c.arguments.get("command") instanceof String cs ? cs : c.name;
-                verifyFailSig = cmd.strip() + "|" + (outSig == null ? String.valueOf(r.text == null ? "" : r.text.hashCode()) : outSig);
-                verifyFailCmd = cmd;
-                verifyFailSummary = BuildOutputParser.summary(r.text);
-                verifyTriage = com.codeagent.build.FailureTriage.classify(cmd, r.text);
-            }
-        }
-        if (verifiedNow) {
-            t.lastVerifyFailSig = null;
-            t.verifyFailStreak = 0;
-            t.verificationSeen = true;
-            if (verifyOkCmd != null && !verifyOkCmd.isBlank()) {
-                t.lastVerifyCommand = verifyOkCmd.strip();
-            } else if (t.verifyFailKind != null) {
-                // 仅 VerifyItem 通过但拿不到具体命令时，避免沿用上一轮失败命令
-                t.lastVerifyCommand = null;
-            }
-            t.verifyFailKind = null;
-            t.lastVerifyFailSummary = null;
-            t.verifyFailHint = null;
-        } else if (verifyFailedNow && t.workTurn() && !s.toolsWithdrawn) {
-            if (verifyFailCmd != null && !verifyFailCmd.isBlank()) {
-                t.lastVerifyCommand = verifyFailCmd.strip();
-            }
-            if (verifyTriage != null) {
-                t.verifyFailKind = verifyTriage.kind();
-                t.verifyFailHint = verifyTriage.hint();
-            }
-            if (verifyFailSummary != null) {
-                t.lastVerifyFailSummary = verifyFailSummary;
-            }
-            if (verifyFailSig != null && t.verifyTriageInjected.add(verifyFailSig)) {
-                s.history.add(ChatMessage.user(SystemPrompts.verifyTriageHint(verifyFailCmd, verifyTriage)));
-                Map<String, Object> tp = new LinkedHashMap<>();
-                tp.put("round", t.turnRounds);
-                tp.put("kind", verifyTriage == null ? "other" : verifyTriage.kind());
-                tp.put("command", verifyFailCmd == null ? "" : verifyFailCmd);
-                tp.put("signature", verifyFailSig);
-                bus.emit(s.id, "verify_triage", tp);
-            }
-            if (verifyFailSig != null && verifyFailSig.equals(t.lastVerifyFailSig)) {
-                t.verifyFailStreak++;
-            } else {
-                t.lastVerifyFailSig = verifyFailSig;
-                t.verifyFailStreak = 1;
-            }
-            if (t.verifyFailStreak >= 2) {
-                if (ModelCatalog.AUTO.equals(s.modelName) && !t.verifySecondOpinionTried) {
-                    t.verifySecondOpinionTried = true;
-                    s.extra.put("second_opinion_pending", "验证连续失败");
-                    s.history.add(ChatMessage.user(SystemPrompts.secondOpinionHint(
-                            "验证连续失败", verifyTriage, verifyFailCmd)));
-                    Map<String, Object> sp = new LinkedHashMap<>();
-                    sp.put("round", t.turnRounds);
-                    sp.put("reason", "verify_failed");
-                    sp.put("streak", t.verifyFailStreak);
-                    sp.put("command", verifyFailCmd == null ? "" : verifyFailCmd);
-                    sp.put("signature", String.valueOf(t.lastVerifyFailSig));
-                    if (verifyTriage != null) {
-                        sp.put("kind", verifyTriage.kind());
-                        sp.put("hint", verifyTriage.hint());
-                    }
-                    bus.emit(s.id, "second_opinion_request", sp);
-                    return true;
-                }
-                s.history.add(ChatMessage.user(SystemPrompts.verifyStreakStop(verifyTriage)));
-                Map<String, Object> sp = new LinkedHashMap<>();
-                sp.put("round", t.turnRounds);
-                sp.put("streak", t.verifyFailStreak);
-                sp.put("signature", String.valueOf(t.lastVerifyFailSig));
-                if (verifyTriage != null) {
-                    sp.put("kind", verifyTriage.kind());
-                    sp.put("hint", verifyTriage.hint());
-                }
-                bus.emit(s.id, "verify_streak", sp);
-                blockAndDrain(t, "同一验证连续 " + t.verifyFailStreak + " 轮失败且失败签名一致，已暂停施工避免重复计费");
-                return true;
-            }
-        }
-        t.permissionDeniedStreak = t.anyOkThisRound ? 0 : (permDenied ? t.permissionDeniedStreak + 1 : 0);
-        if (t.fileProgress || t.ledgerProgress || verifiedNow) {
-            t.repeatCounts.clear();
-            t.repeatWarned.clear();
-            t.failureCounts.clear();
-            t.failureWarned.clear();
-        }
-        if (t.fileProgress && !verifiedNow) {
-            t.dirtySinceVerify = true;
-        }
-        if (verifiedNow) {
-            t.dirtySinceVerify = false;
-            s.extra.remove("verify_failed_turn");
-        }
-        if (t.workTurn() && !s.toolsWithdrawn) {
-            String warnTool = null;
-            String warnSummary = null;
-            String memoryHint = null;
-            String memorySig = null;
-            for (int i = 0; i < assistant.toolCalls.size(); i++) {
-                ToolResult r = results.get(i);
-                if (r.ok) {
-                    continue;
-                }
-                ToolCall c = assistant.toolCalls.get(i);
-                String sig = BuildOutputParser.signature(c.name, r.text);
-                if (sig == null) {
-                    continue;
-                }
-                if ("Bash".equals(c.name) && failureMemory != null) {
-                    String cmd = c.arguments != null && c.arguments.get("command") instanceof String cs ? cs : "";
-                    String kind = com.codeagent.build.FailureTriage.classify(cmd, r.text).kind();
-                    FailureMemory.Advice advice = failureMemory.recordAndLookup(
-                            s.workspace.toString(), cmd, sig, kind, BuildOutputParser.summary(r.text));
-                    if (advice != null && advice.priorCount() > 0 && memoryHint == null
-                            && t.failureMemoryInjected.add(sig)) {
-                        memoryHint = SystemPrompts.failureMemoryHint(advice);
-                        memorySig = sig;
-                    }
-                }
-                int n = t.failureCounts.merge(sig, 1, Integer::sum);
-                if (n == 2 && t.failureWarned.add(sig)) {
-                    warnTool = c.name;
-                    warnSummary = BuildOutputParser.summary(r.text);
-                }
-            }
-            if (warnTool != null) {
-                s.history.add(ChatMessage.user(SystemPrompts.failureHint(warnTool, warnSummary)));
-                bus.emit(s.id, "failure_hint", Map.of("tool", warnTool, "round", t.turnRounds));
-            }
-            if (memoryHint != null) {
-                s.history.add(ChatMessage.user(memoryHint));
-                Map<String, Object> mp = new LinkedHashMap<>();
-                mp.put("round", t.turnRounds);
-                mp.put("signature", memorySig);
-                bus.emit(s.id, "failure_memory", mp);
-            }
-        }
-        if (t.workTurn() && !s.toolsWithdrawn) {
-            String repeatedTool = null;
-            for (ToolCall c : assistant.toolCalls) {
-                String key = fingerprint(c);
-                int n = t.repeatCounts.merge(key, 1, Integer::sum);
-                if (n == 2 && t.repeatWarned.add(key)) {
-                    s.history.add(ChatMessage.user(SystemPrompts.repeatHint(c.name)));
-                    bus.emit(s.id, "repeat_hint", Map.of("tool", c.name, "round", t.turnRounds));
-                }
-                if (n >= 3) {
-                    repeatedTool = c.name;
-                }
-            }
-            if (repeatedTool != null) {
-                blockAndDrain(t, "同一工具同参数已重复调用 3 次且状态没有变化（"
-                        + repeatedTool + "），换方案或交给用户决定");
-                return true;
-            }
-        }
-        if (t.workTurn() && !s.toolsWithdrawn && t.permissionDeniedStreak >= 2) {
-            blockAndDrain(t, "权限链连续两轮拒绝本次操作，不要换写法绕行；请说明被拒原因并交还用户决定");
-            return true;
-        }
-        if (t.workTurn() && !s.toolsWithdrawn && t.dirtySinceVerify) {
-            String command = TestMap.verifyCommand(s.workspace, changedPaths(s.turnFiles));
-            boolean auto = AutoVerifier.autoVerifyEnabled() && s.mode == PermissionMode.AUTO
-                    && command != null && !command.isBlank();
-            String sig = command + "|" + AutoVerifier.verifySignature(s.workspace, s.turnFiles);
-            // 首轮必发提示；自动验证失败后，仅当文件自上次失败又被改过才重跑（上限 3 次）
-            boolean due = !t.verifyNudged || (auto && t.autoVerifyRuns < AUTO_VERIFY_MAX_RUNS
-                    && !sig.equals(t.lastAutoVerifySig));
-            if (due) {
-                t.verifyNudged = true;
-                Boolean passed = auto ? autoVerifier.autoVerify(s, t.ctx, t.out, t.turnRounds, command) : null;
-                if (passed == null) {
-                    if (!auto) {
-                        s.history.add(ChatMessage.user(SystemPrompts.verifyHint(command)));
-                        bus.emit(s.id, "verify_nudge", Map.of("round", t.turnRounds));
-                    }
-                } else {
-                    t.autoVerifyRuns++;
-                    t.lastAutoVerifySig = sig;
-                    t.dirtySinceVerify = !passed;
-                    t.lastVerifyCommand = command;
-                    if (passed) {
-                        t.verificationSeen = true;
-                        t.verifyFailKind = null;
-                        t.lastVerifyFailSummary = null;
-                        t.verifyFailHint = null;
-                    } else {
-                        if (t.verifyFailKind == null || t.verifyFailKind.isBlank()) {
-                            t.verifyFailKind = "验证未通过";
-                        }
-                        bus.emit(s.id, "verify_retry", Map.of("round", t.turnRounds,
-                                "attempt", t.autoVerifyRuns, "max", AUTO_VERIFY_MAX_RUNS));
-                    }
-                }
-            }
-        }
-        if (t.workTurn() && t.ledgerProgress && t.replanNudges < 2) {
-            List<Map<String, Object>> tasksNow = TaskLedger.load(s.workspace, s.id).tasks();
-            Set<String> droppedNowIds = new HashSet<>();
-            for (Map<String, Object> task : tasksNow) {
-                if ("dropped".equals(String.valueOf(task.get("status")))) {
-                    droppedNowIds.add(String.valueOf(task.get("id")));
-                }
-            }
-            droppedNowIds.removeAll(t.droppedSeen);
-            t.droppedSeen.addAll(droppedNowIds);
-            List<String> dependents = TaskLedger.dependents(tasksNow, droppedNowIds);
-            if (!droppedNowIds.isEmpty() && !dependents.isEmpty()) {
-                t.replanNudges++;
-                s.history.add(ChatMessage.user(SystemPrompts.replanHint(dependents)));
-                bus.emit(s.id, "replan_hint", Map.of("round", t.turnRounds, "dependents", dependents.size()));
-            }
-        }
-        if (t.workTurn() && !s.toolsWithdrawn && !t.planReviewDone) {
-            TaskLedger.Ledger ledgerNow = TaskLedger.load(s.workspace, s.id);
-            if (!ledgerNow.tasks().isEmpty()) {
-                t.planReviewDone = true;
-                boolean hasOpen = ledgerNow.tasks().stream().anyMatch(task -> {
-                    String st = String.valueOf(task.get("status"));
-                    return "pending".equals(st) || "in_progress".equals(st);
-                });
-                if (hasOpen) {
-                    String planText = String.valueOf(s.extra.getOrDefault(TurnPlan.GOAL, ""));
-                    List<String> issues = PlanReviewer.review(ledgerNow.tasks(), planText);
-                    if (!issues.isEmpty()) {
-                        t.planReviewInjected = true;
-                        s.history.add(ChatMessage.user(SystemPrompts.planReviewHint(issues)));
-                        Map<String, Object> pv = new LinkedHashMap<>();
-                        pv.put("round", t.turnRounds);
-                        pv.put("issues", issues);
-                        bus.emit(s.id, "plan_review", pv);
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
     /** 摘工具 + 阻塞提示；循环继续一轮让模型把阻塞卡写出来。 */
     private void blockAndDrain(TurnState t, String why) {
         t.reason = block(t.s, t.out, why);
@@ -1732,270 +1193,6 @@ public class AgentLoop {
     }
 
     // ==================== 轮次收尾 ====================
-
-    private void finishTurn(TurnState t) {
-        AgentSession s = t.s;
-        if (t.gateHeld) {
-            writeGate.release(s);
-        }
-        s.lastTurnRounds = t.turnRounds;
-        s.lastMaxRounds = t.maxRounds;
-        s.lastStopReason = t.reason.name();
-        hooks.fire(HookEvent.STOP, s, Map.of("stop_reason", t.reason.name(), "rounds", t.turnRounds));
-        SessionState next = t.reason == StopReason.error || t.reason == StopReason.breaker
-                ? SessionState.FAILED : SessionState.IDLE;
-        s.leaveRunning(next);
-        bus.emit(s.id, "phase", Map.of("state", next.name()));
-
-        TaskLedger.Ledger finalLedger = TaskLedger.load(s.workspace, s.id);
-        // 收尾台账行由宿主生成并追加到正文：不经过模型，无法被「总结掉」
-        String ledgerReport = TaskLedger.reportLine(finalLedger);
-        if (!ledgerReport.isEmpty()) {
-            t.finalText = t.finalText == null || t.finalText.isBlank()
-                    ? ledgerReport : t.finalText + "\n\n" + ledgerReport;
-        }
-        if (t.reason == StopReason.blocked) {
-            String why = s.blockedReason == null ? "需要用户决定" : s.blockedReason;
-            t.finalText = (t.finalText == null || t.finalText.isBlank() ? "" : t.finalText + "\n\n")
-                    + "⛔ 已暂停施工：" + why + "。处理后回复「继续」即可接着做。";
-        }
-
-        Map<String, Object> citations = citationVerifier.summary(s, t.finalText);
-        Map<String, Object> rp = buildResultPayload(t, finalLedger, ledgerReport, citations);
-        bus.emit(s.id, "result", rp);
-        if (next == SessionState.FAILED) {
-            s.leaveRunning(SessionState.IDLE);
-            bus.emit(s.id, "phase", Map.of("state", SessionState.IDLE.name()));
-        }
-    }
-
-    private Map<String, Object> buildResultPayload(TurnState t, TaskLedger.Ledger finalLedger,
-                                                   String ledgerReport, Map<String, Object> citations) {
-        AgentSession s = t.s;
-        Map<String, Object> rp = new LinkedHashMap<>();
-        rp.put("status", t.reason.status().name());
-        rp.put("stop_reason", t.reason.name());
-        rp.put("rounds", s.rounds.get());
-        rp.put("turn_rounds", t.turnRounds);
-        rp.put("prompt_tokens", s.promptTokens - t.startPrompt);
-        rp.put("completion_tokens", s.completionTokens - t.startCompletion);
-        rp.put("cache_hit_tokens", s.cacheHitTokens - t.startHit);
-        rp.put("cache_miss_tokens", s.cacheMissTokens - t.startMiss);
-        rp.put("cost_total", s.totalCost());
-        if (s.costCurrency != null) {
-            rp.put("currency", s.costCurrency);
-        }
-        rp.put("turn_cost", Math.round(Math.max(0, cost.gateAmount(s) - t.turnStartCost) * 1_000_000d) / 1_000_000d);
-        rp.put("turn_tokens", Math.max(0, (s.promptTokens - t.startPrompt) + (s.completionTokens - t.startCompletion)));
-        if (t.turnSoftHalfWarned || t.turnSoftFullWarned) {
-            Map<String, Object> soft = new LinkedHashMap<>();
-            soft.put("half_warned", t.turnSoftHalfWarned);
-            soft.put("full_warned", t.turnSoftFullWarned);
-            soft.put("tools_withdrawn", t.turnSoftConverged);
-            rp.put("turn_soft_budget", soft);
-        }
-        rp.put("active_ms", s.activeMillis());
-        log.info("turn end session={} status={} stop={} turn_rounds={} rounds={} prompt_tokens={}"
-                        + " completion_tokens={} cache_hit={} cache_miss={} cost={} active_ms={}",
-                s.id, t.reason.status().name(), t.reason.name(), t.turnRounds, s.rounds.get(),
-                s.promptTokens - t.startPrompt, s.completionTokens - t.startCompletion,
-                s.cacheHitTokens - t.startHit, s.cacheMissTokens - t.startMiss,
-                s.totalCost(), s.activeMillis());
-        maybeAttachRollback(t, rp);
-        rp.put("final_text", t.finalText);
-        rp.put("citations", citations);
-        if (!((List<?>) citations.get("missing")).isEmpty()) {
-            bus.emit(s.id, "citation_warning", Map.of("missing", citations.get("missing")));
-        }
-        rp.put("turn_kind", t.turnKind);
-        rp.put("intent", t.effectiveKind().name());
-        rp.put("tool_calls", t.toolCallsThisTurn);
-        rp.put("tool_budget", s.turnToolBudget);
-        Map<String, Object> confirm = new LinkedHashMap<>();
-        confirm.put("question_cards", s.sessionAskCards.get());
-        confirm.put("spec_cards", intExtra(s, "spec_cards_asked"));
-        confirm.put("plan_cards", planCardShown(s, t.effectiveKind(), t.finalText) ? 1 : 0);
-        confirm.put("wait_ms", s.askWaitMs.get());
-        rp.put("confirm", confirm);
-        if (t.reason == StopReason.blocked) {
-            rp.put("blocked", true);
-            rp.put("blocked_reason", s.blockedReason == null ? "需要用户决定" : s.blockedReason);
-        }
-        Map<String, Object> ledgerPayload = new LinkedHashMap<>();
-        ledgerPayload.put("rev", finalLedger.rev());
-        ledgerPayload.put("tasks", finalLedger.tasks());
-        ledgerPayload.put("report", ledgerReport);
-        rp.put("ledger", ledgerPayload);
-        rp.put("changed_files", new ArrayList<>(t.turnFiles.values()));
-        rp.put("models_used", new ArrayList<>(t.modelsUsed));
-        if (s.lastModelUsed != null) {
-            rp.put("model_used", s.lastModelUsed);
-        }
-        Object autoReason = s.extra.get("auto_reason");
-        if (autoReason != null) {
-            rp.put("model_reason", autoReason);
-        }
-        rp.put("empty_retries", t.emptyRetries);
-        Map<String, Object> verify = verifySummary(s, finalLedger);
-        rp.put("verify", verify);
-        String stage = deriveStage(t.reason, verify);
-        rp.put("stage", stage);
-        bus.emit(s.id, "stage", Map.of("stage", stage, "round", t.turnRounds));
-        applyEndArtifacts(t, rp, finalLedger);
-        return rp;
-    }
-
-    /** 失败回滚建议：只给可执行恢复命令/检查点提示，绝不自动执行破坏性回退。 */
-    private void maybeAttachRollback(TurnState t, Map<String, Object> rp) {
-        if (t.turnFiles.isEmpty() || t.reason.status() == ResultStatus.success) {
-            return;
-        }
-        AgentSession s = t.s;
-        List<String> files = changedPaths(List.copyOf(t.turnFiles.values()));
-        Integer cpRound = checkpointRound(s);
-        boolean gitRepo = Files.exists(s.root().resolve(".git"));
-        RollbackAdvisor.Suggestion sug = RollbackAdvisor.suggest(s.root(), s.id, files, cpRound, gitRepo);
-        rp.put("rollback", sug.toMap());
-        if (t.finalText == null || !t.finalText.contains(sug.summary())) {
-            t.finalText = (t.finalText == null || t.finalText.isBlank() ? "" : t.finalText + "\n\n")
-                    + "↩ 回滚建议：" + sug.summary();
-        }
-        Map<String, Object> ev = new LinkedHashMap<>(sug.toMap());
-        ev.put("round", t.turnRounds);
-        bus.emit(s.id, "rollback_suggestion", ev);
-    }
-
-    private Integer checkpointRound(AgentSession s) {
-        if (checkpoints == null) {
-            return null;
-        }
-        try {
-            Integer min = null;
-            for (Map<String, Object> row : checkpoints.list(s.id)) {
-                int r = row.get("round") instanceof Number n ? n.intValue() : -1;
-                if (r > s.turnStartRound && (min == null || r < min)) {
-                    min = r;
-                }
-            }
-            return min;
-        } catch (RuntimeException e) {
-            log.debug("checkpoint round lookup fail session={} msg={}", s.id, e.getMessage());
-            return null;
-        }
-    }
-
-    /** 轮末产物：自动记忆萃取、只读污染检测、蒸馏观察、未完成清单。 */
-    private void applyEndArtifacts(TurnState t, Map<String, Object> rp, TaskLedger.Ledger finalLedger) {
-        AgentSession s = t.s;
-        /* 自动记忆萃取：用户新说的约束落项目记忆，下次会话直接继承。
-           约束是用户意图而非本轮成果，失败/部分完成的轮次同样要落盘，否则重启即丢。 */
-        if (s.depth == 0 && !t.internal) {
-            List<String> fresh = new ArrayList<>(s.pinnedConstraints);
-            fresh.removeAll(t.constraintsBefore);
-            if (!fresh.isEmpty()) {
-                try {
-                    String body = "- " + String.join("\n- ", fresh);
-                    String title = "约束-" + Integer.toHexString(body.hashCode());
-                    String path = memory.remember(s, "project", "约束", title, body);
-                    rp.put("memory_written", path);
-                } catch (Exception e) {
-                    log.debug("auto memory fail session={} msg={}", s.id, e.getMessage());
-                }
-            }
-        }
-        /* 长期经验沉淀：本轮通过的验证命令或失败归类写成短项目记忆，跨会话经记忆索引继承。 */
-        if (s.depth == 0 && !t.internal && props.isLessonMemoryEnabled()) {
-            try {
-                List<String> changed = changedPaths(List.copyOf(t.turnFiles.values()));
-                boolean success = t.reason.status() == ResultStatus.success;
-                String verifiedCmd = t.verificationSeen && !t.dirtySinceVerify ? t.lastVerifyCommand : null;
-                ExperienceSediment.Lesson lesson = ExperienceSediment.extract(
-                        s.root().toString(), verifiedCmd, changed,
-                        t.lastVerifyCommand, t.verifyFailKind, t.lastVerifyFailSummary, t.verifyFailHint, success);
-                if (lesson != null) {
-                    String path = memory.remember(s, "project", "经验", lesson.title(), lesson.body());
-                    rp.put("lesson_saved", path);
-                    Map<String, Object> lp = new LinkedHashMap<>();
-                    lp.put("title", lesson.title());
-                    lp.put("path", path);
-                    bus.emit(s.id, "lesson_saved", lp);
-                }
-            } catch (Exception e) {
-                log.debug("lesson sediment fail session={} msg={}", s.id, e.getMessage());
-            }
-        }
-        /* 只读/规划轮的运行时污染检测：宿主当场发现并广播，不再只靠评测脚本事后 diff */
-        if (t.pollutionBefore != null) {
-            String pollutionAfter = gitStatusSnapshot(s.root());
-            if (!t.pollutionBefore.equals(pollutionAfter)) {
-                String delta = statusDelta(t.pollutionBefore, pollutionAfter);
-                log.warn("read-only pollution session={} delta={}", s.id, delta);
-                Map<String, Object> pv = new LinkedHashMap<>();
-                pv.put("delta", delta);
-                pv.put("round", t.turnRounds);
-                bus.emit(s.id, "pollution", pv);
-                rp.put("pollution", delta);
-            }
-        }
-        int learned = distillIncremental(t);
-        if (learned > 0) {
-            rp.put("distill_learned", learned);
-        }
-        if (t.reason.status() == ResultStatus.partial) {
-            rp.put("completed", t.turnDone);
-            Map<String, Object> remaining = new LinkedHashMap<>();
-            remaining.put("failed_tools", t.turnFailed);
-            List<Map<String, Object>> todos = TodoListTool.load(TodoListTool.todoFile(t.ctx));
-            remaining.put("open_todos", todos.stream()
-                    .filter(x -> !"completed".equals(String.valueOf(x.get("status")))).toList());
-            remaining.put("open_tasks", TaskLedger.openItems(finalLedger.tasks()));
-            remaining.put("reason", t.reason.name());
-            rp.put("remaining", remaining);
-        }
-    }
-
-    /** 轻量阶段机：execute → verify（有未验证验收）→ verified（全部通过）→ done（无验收的成功轮）。 */
-    private static String deriveStage(StopReason reason, Map<String, Object> verify) {
-        int withAcceptance = verify.get("with_acceptance") instanceof Number n ? n.intValue() : 0;
-        int passed = verify.get("passed") instanceof Number n ? n.intValue() : 0;
-        if (withAcceptance > 0 && passed < withAcceptance) {
-            return "verify";
-        }
-        if (reason.status() == ResultStatus.success) {
-            return withAcceptance > 0 ? "verified" : "done";
-        }
-        return "execute";
-    }
-
-    /** 验收摘要：声明了 acceptance 的台账项各有多少有通过证据，未验证项直接进结果。 */
-    private static Map<String, Object> verifySummary(AgentSession s, TaskLedger.Ledger led) {
-        int withAcceptance = 0;
-        int passed = 0;
-        List<Map<String, Object>> unverified = new ArrayList<>();
-        for (Map<String, Object> t : led.tasks()) {
-            String acceptance = String.valueOf(t.getOrDefault("acceptance", "")).trim();
-            if (acceptance.isBlank()) {
-                continue;
-            }
-            withAcceptance++;
-            String id = String.valueOf(t.get("id"));
-            if (Evidence.passed(s.workspace, s.id, id, acceptance)) {
-                passed++;
-            } else {
-                Map<String, Object> row = new LinkedHashMap<>();
-                row.put("id", id);
-                row.put("content", t.get("content"));
-                row.put("acceptance", acceptance);
-                row.put("status", t.get("status"));
-                unverified.add(row);
-            }
-        }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("with_acceptance", withAcceptance);
-        out.put("passed", passed);
-        out.put("unverified", unverified);
-        return out;
-    }
 
     // ==================== 轮末闸门与转向消息 ====================
 
@@ -2091,7 +1288,8 @@ public class AgentLoop {
     // ==================== 提示注入判定 ====================
 
     /** 多步任务却还没建台账：第二轮起注入一次计划提示（只一次，不进历史）。 */
-    private boolean shouldNudgePlan(AgentSession s, ToolContext ctx, String userText, int turnRounds) {
+    private boolean shouldNudgePlan(TurnState t, ToolContext ctx, String userText, int turnRounds) {
+        AgentSession s = t.s;
         if (turnRounds != 2 || s.toolsWithdrawn || !s.mode.writesAllowed()
                 || answerKind(s) || s.extra.containsKey("plan_nudged")) {
             return false;
@@ -2099,7 +1297,7 @@ public class AgentLoop {
         if (!looksMultiStep(userText)) {
             return false;
         }
-        if (!TaskLedger.load(s.workspace, s.id).tasks().isEmpty()) {
+        if (!t.ledger().tasks().isEmpty()) {
             return false;
         }
         return registry.find(ctx, "TaskUpdate") != null;
@@ -2190,7 +1388,7 @@ public class AgentLoop {
     }
 
     /** 与前端计划卡渲染条件保持一致：PLAN 模式、非只读计划、正文含三件套。 */
-    private static boolean planCardShown(AgentSession s, TurnPlan.Kind kind, String text) {
+    static boolean planCardShown(AgentSession s, TurnPlan.Kind kind, String text) {
         if (s.mode != PermissionMode.PLAN || text == null || text.isBlank()) {
             return false;
         }
@@ -2199,203 +1397,25 @@ public class AgentLoop {
         return !readOnly && text.contains("验收标准") && text.contains("影响文件") && text.contains("风险");
     }
 
-    private static int intExtra(AgentSession s, String key) {
+    static int intExtra(AgentSession s, String key) {
         Object v = s.extra.get(key);
         return v instanceof Number n ? n.intValue() : 0;
     }
 
     /** 保守触发：模型已自述编辑计划、原话含明确写动作、未给验收命令，且从原话能看出改动面 ≥3 文件。 */
     static boolean needsSpecConfirmation(String text, TurnPlan.Kind kind) {
-        if (kind != TurnPlan.Kind.EDIT || text == null || text.isBlank()) {
-            return false;
-        }
-        if (ANALYSIS_SKIP.matcher(text).find() || !WRITE_ACTION.matcher(text).find()) {
-            return false;
-        }
-        if (ACCEPTANCE_CMD.matcher(text).find()) {
-            return false;
-        }
-        Set<String> paths = new LinkedHashSet<>();
-        Matcher m = FILE_PATH.matcher(text);
-        while (m.find()) {
-            String p = m.group();
-            if (!p.startsWith("http")) {
-                paths.add(p);
-            }
-        }
-        if (paths.size() >= 3) {
-            return true;
-        }
-        if (!BROAD_CHANGE.matcher(text).find()) {
-            return false;
-        }
-        return paths.size() >= 2 || text.matches("(?s).*(调用点|所有引用|全仓|整个项目|各处).*");
-    }
-
-    /** 首轮编辑规格卡；返回非 null 表示本轮应中断（用户打断提问）。 */
-    private String maybeAskSpecCard(AgentSession s, String userText, TurnPlan.Kind kind,
-                                    AgentEventListener out) {
-        if (!needsSpecConfirmation(userText, kind)) {
-            return null;
-        }
-        if (!s.mode.writesAllowed()) {
-            return null;
-        }
-        if (s.extra.putIfAbsent("spec_card_asked", Boolean.TRUE) != null) {
-            return null;
-        }
-        QuestionHost host = questionHost.getIfAvailable();
-        if (host == null) {
-            return null;
-        }
-        Map<String, Object> scope = specQuestion("这次改动预计涉及多个文件，执行范围按哪种？", "改动范围",
-                List.of(new String[]{"最小必要改动", "只改必须改的文件，不顺手重构"},
-                        new String[]{"覆盖所有调用点", "调用方与相关测试一起同步，改动面更大"},
-                        new String[]{"先改一个文件给我看", "验证方向后再继续，返工风险最低"}));
-        Map<String, Object> verify = specQuestion("完成后用哪条命令验收？", "验收方式",
-                List.of(new String[]{"./mvnw test（全量测试）", "跑全量单测，最稳但慢"},
-                        new String[]{"./mvnw -q compile（仅编译）", "只验证能编过，最快"},
-                        new String[]{"先不验收，改完再说", "未验证的项不能标记完成，风险最高"}));
-        long askStarted = System.currentTimeMillis();
-        QuestionHost.Outcome o = host.ask(s, List.of(scope, verify));
-        s.askWaitMs.addAndGet(System.currentTimeMillis() - askStarted);
-        s.extra.merge("spec_cards_asked", 1,
-                (a, b) -> ((Number) a).intValue() + ((Number) b).intValue());
-        if ("interrupted".equals(o.status())) {
-            return "interrupted";
-        }
-        if (!"answered".equals(o.status())) {
-            log.info("spec card {} session={}", o.status(), s.id);
-            return null;
-        }
-        String scopePick = pick(o.answers(), 0, "最小必要改动");
-        String verifyPick = pick(o.answers(), 1, "未指定（完成后如实标注是否验证）");
-        String verifyCmd = extractVerifyCommand(verifyPick);
-        if (verifyCmd != null) {
-            s.extra.put("default_acceptance", verifyCmd);
-        }
-        String seeded = verifyCmd == null ? "" : seedLedgerAcceptance(s, verifyCmd);
-        s.history.add(ChatMessage.user("[规格确认] 用户已确认本轮编辑规格：\n- 范围：" + scopePick
-                + "\n- 验收：" + verifyPick
-                + (seeded.isBlank() ? "" : "\n- 宿主：" + seeded)
-                + "\n按此执行；验收命令写进台账 acceptance，无法验证的要如实标注「未验证」。"));
-        // 规格落盘成可审阅产物：确认卡不再只是对话里的一段文字
-        String specFile = writeSpecArtifact(s, scopePick, verifyPick, verifyCmd);
-        Map<String, Object> specPayload = new LinkedHashMap<>();
-        specPayload.put("scope", scopePick);
-        specPayload.put("verify", verifyPick);
-        specPayload.put("round", 0);
-        if (specFile != null) {
-            specPayload.put("spec_file", specFile);
-            s.extra.put("spec_file", specFile);
-        }
-        bus.emit(s.id, "spec_card", specPayload);
-        return null;
-    }
-
-    /** 把已确认的规格写成 .codeagent/specs/<session>-r<round>.md，作为可审阅、可回放的交付凭据。 */
-    private static String writeSpecArtifact(AgentSession s, String scope, String verify, String command) {
-        try {
-            Path dir = s.workspace.resolve(".codeagent").resolve("specs");
-            Files.createDirectories(dir);
-            Path file = dir.resolve(s.id + "-r" + s.rounds.get() + ".md");
-            TaskLedger.Ledger led = TaskLedger.load(s.workspace, s.id);
-            StringBuilder sb = new StringBuilder();
-            sb.append("# 本轮编辑规格\n\n");
-            sb.append("- 会话：").append(s.id).append('\n');
-            sb.append("- 范围：").append(scope).append('\n');
-            sb.append("- 验收：").append(verify).append('\n');
-            if (command != null) {
-                sb.append("- 验收命令：`").append(command).append("`\n");
-            }
-            sb.append("- 生成时间：").append(Instant.now()).append('\n');
-            sb.append("\n## 台账\n\n");
-            for (Map<String, Object> t : led.tasks()) {
-                sb.append("- [").append(t.get("status")).append("] ")
-                        .append(t.get("id")).append(' ').append(t.get("content"));
-                String acceptance = String.valueOf(t.getOrDefault("acceptance", "")).trim();
-                if (!acceptance.isBlank()) {
-                    sb.append("（验收：").append(acceptance).append("）");
-                }
-                sb.append('\n');
-            }
-            Files.writeString(file, sb.toString());
-            return file.toString();
-        } catch (Exception e) {
-            log.warn("spec artifact fail session={} msg={}", s.id, e.getMessage());
-            return null;
-        }
+        return SpecCardFlow.needsSpecConfirmation(text, kind);
     }
 
     /** 规格卡选项文字里提取验收命令（括号前部分）；识别不出可执行命令返回 null。 */
     static String extractVerifyCommand(String label) {
-        if (label == null || label.isBlank()) {
-            return null;
-        }
-        String cmd = label.split("[（(]", 2)[0].strip();
-        return cmd.isEmpty() || !ACCEPTANCE_CMD.matcher(cmd).find() ? null : cmd;
-    }
-
-    /** 验收契约闭环：规格卡确认的验收命令写进台账；台账为空时补一条占位任务，避免验收只停在口头。 */
-    private String seedLedgerAcceptance(AgentSession s, String command) {
-        try {
-            TaskLedger.Ledger led = TaskLedger.load(s.workspace, s.id);
-            boolean active = led.tasks().stream().anyMatch(t -> {
-                String st = String.valueOf(t.get("status"));
-                return !"dropped".equals(st) && !"completed".equals(st);
-            });
-            if (active) {
-                return "";
-            }
-            ToolContext ctx = new ToolContext(s, s.workspace, s.additionalDirectories);
-            Map<String, Object> op = new LinkedHashMap<>();
-            op.put("op", "add");
-            op.put("content", "完成本轮改动并按验收命令验证");
-            op.put("acceptance", command);
-            TaskLedger.apply(ctx, List.of(op));
-            return "已按确认的验收命令建立台账项（acceptance=" + command
-                    + "），完成后须先用 VerifyItem 跑通才能标 completed。";
-        } catch (Exception e) {
-            log.warn("seed ledger acceptance fail session={} msg={}", s.id, e.getMessage());
-            return "";
-        }
-    }
-
-    private static Map<String, Object> specQuestion(String question, String header, List<String[]> options) {
-        List<Map<String, Object>> opts = new ArrayList<>();
-        for (String[] o : options) {
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("label", o[0]);
-            m.put("description", o[1]);
-            opts.add(m);
-        }
-        Map<String, Object> q = new LinkedHashMap<>();
-        q.put("question", question);
-        q.put("header", header);
-        q.put("multi_select", false);
-        q.put("options", opts);
-        return q;
-    }
-
-    private static String pick(List<Map<String, Object>> answers, int idx, String fallback) {
-        if (answers == null || idx >= answers.size() || answers.get(idx) == null) {
-            return fallback;
-        }
-        Map<String, Object> a = answers.get(idx);
-        String other = a.get("other") instanceof String s && !s.isBlank() ? s.strip() : null;
-        if (other != null) {
-            return other;
-        }
-        if (a.get("selected") instanceof List<?> l && !l.isEmpty()) {
-            return String.valueOf(l.get(0));
-        }
-        return fallback;
+        return SpecCardFlow.extractVerifyCommand(label);
     }
 
     // ==================== 工具结果工具方法 ====================
 
     /** 只读/写工具成功执行后登记会话焦点文件，供「它/这个文件」指代。 */
-    private static void updateFocus(AgentSession s, List<ToolCall> calls, List<ToolResult> results) {
+    static void updateFocus(AgentSession s, List<ToolCall> calls, List<ToolResult> results) {
         for (int i = 0; i < calls.size() && i < results.size(); i++) {
             if (!results.get(i).ok) {
                 continue;
@@ -2414,7 +1434,7 @@ public class AgentLoop {
         }
     }
 
-    private static boolean isPermissionDenial(String text) {
+    static boolean isPermissionDenial(String text) {
         return text != null && (text.contains("层拒绝") || text.startsWith("审批未通过")
                 || text.contains("已被拒绝") || text.contains("权限链"));
     }
@@ -2450,12 +1470,13 @@ public class AgentLoop {
         return TEST_RUNNER.matcher(lower).matches() && output != null && TEST_EVIDENCE.matcher(output).matches();
     }
 
-    private static List<String> acceptanceCommands(AgentSession s, TurnState t) {
+    static List<String> acceptanceCommands(AgentSession s, TurnState t) {
+        t.syncLedger();
         List<String> out = new ArrayList<>();
         if (s.extra.get("default_acceptance") instanceof String d && !d.isBlank()) {
             out.add(d);
         }
-        for (Map<String, Object> task : TaskLedger.load(s.workspace, s.id).tasks()) {
+        for (Map<String, Object> task : t.ledger().tasks()) {
             if (task.get("acceptance") instanceof String a && !a.isBlank()) {
                 out.add(a);
             }
@@ -2467,7 +1488,7 @@ public class AgentLoop {
         return out;
     }
 
-    private static String fingerprint(ToolCall c) {
+    static String fingerprint(ToolCall c) {
         return c.name + " " + canonical(c.arguments);
     }
 
@@ -2519,9 +1540,9 @@ public class AgentLoop {
         }
     }
 
-    static int countDropped(AgentSession s) {
+    static int countDropped(TaskLedger.Ledger ledger) {
         int n = 0;
-        for (Map<String, Object> t : TaskLedger.load(s.workspace, s.id).tasks()) {
+        for (Map<String, Object> t : ledger.tasks()) {
             if ("dropped".equals(String.valueOf(t.get("status")))) {
                 n++;
             }
@@ -2582,7 +1603,7 @@ public class AgentLoop {
      * 行数不在这里统计：客户端按本轮首写前 → 末写后的正文现算，
      * 列表与详情共用同一份 diff；服务端只固化清单成员与类型，避免两套口径打架。
      */
-    private static List<String> changedPaths(List<Map<String, Object>> files) {
+    static List<String> changedPaths(List<Map<String, Object>> files) {
         List<String> out = new ArrayList<>();
         if (files != null) {
             for (Map<String, Object> f : files) {
@@ -2676,7 +1697,7 @@ public class AgentLoop {
     }
 
     /** 只读轮的污染基线：git 仓库取 porcelain，非仓库返回 null（不检查）。 */
-    private static String gitStatusSnapshot(Path root) {
+    static String gitStatusSnapshot(Path root) {
         if (root == null) {
             return null;
         }
@@ -2705,11 +1726,12 @@ public class AgentLoop {
             }
             return sb.toString();
         } catch (Exception e) {
+            log.debug("workspace status read fail root={} msg={}", root, e.getMessage());
             return null;
         }
     }
 
-    private static String statusDelta(String before, String after) {
+    static String statusDelta(String before, String after) {
         Set<String> b = new LinkedHashSet<>(List.of(before.split("\\R")));
         Set<String> a = new LinkedHashSet<>(List.of(after.split("\\R")));
         List<String> parts = new ArrayList<>();
@@ -2728,8 +1750,7 @@ public class AgentLoop {
     }
 
     /** 台账开口清单；全部收敛返回 null（完成闸门与最终报告共用台账这一个判据）。 */
-    private static String openLedgerItems(AgentSession s) {
-        TaskLedger.Ledger led = TaskLedger.load(s.workspace, s.id);
+    private static String openLedgerItems(TaskLedger.Ledger led) {
         List<Map<String, Object>> open = TaskLedger.openItems(led.tasks());
         if (open.isEmpty()) {
             return null;
@@ -2764,21 +1785,6 @@ public class AgentLoop {
         return sb.toString();
     }
 
-    private Map<String, Object> breakdownMap(BudgetBreakdown b) {
-        Map<String, Object> m = new LinkedHashMap<>();
-        m.put("system", b.system());
-        m.put("tools", b.tools());
-        m.put("skills", b.skills());
-        m.put("memory", b.memory());
-        m.put("messages", b.messages());
-        m.put("total", b.total());
-        m.put("window", b.window());
-        m.put("ratio", b.ratio());
-        m.put("percent", b.percent());
-        m.put("basis", b.basis());
-        return m;
-    }
-
     /** 有实际节省、产生摘要或带告警才发压缩卡；零节省的淘汰不进时间线，避免每轮刷屏。 */
     static boolean shouldAnnounceCompaction(ContextManager.CompressResult cr) {
         if (!cr.warnings().isEmpty()) {
@@ -2800,6 +1806,7 @@ public class AgentLoop {
         try {
             return models.get(name);
         } catch (RuntimeException e) {
+            log.debug("window model lookup fail session={} model={} msg={}", s.id, name, e.getMessage());
             return null;
         }
     }

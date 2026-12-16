@@ -129,7 +129,7 @@ open http://127.0.0.1:8104
 
 | # | 能力 | 落地位置 |
 |---|---|---|
-| 1 | 终端交互（流式 / 待发送队列 / 插话 / 中断 / 恢复 / `@` 引用 / 历史召回） | `web/`、`static/app.js`、`agent/SessionManager` |
+| 1 | 终端交互（流式 / 待发送队列 / 插话 / 中断 / 恢复 / `@` 引用 / 历史召回） | `web/`、`static/js/`、`agent/SessionManager` |
 | 2 | 六工具 ReadFile / WriteFile / EditFile / Bash / Glob / Grep（+ 后台任务、步骤/台账、审批查询） | `tool/builtin/` |
 | 3 | 自主 Agent Loop（轮次 / 熔断 / 五闸 / 收敛） | `agent/AgentLoop` |
 | 4 | MCP（stdio + Streamable HTTP，懒加载三元工具） | `mcp/` |
@@ -145,15 +145,15 @@ open http://127.0.0.1:8104
 | 14 | 会话并行与任务监控（会话切换 / 后台进程 / 团队 / 归档恢复） | `web/`、`agent/SessionManager` |
 | 15 | 联网搜索 WebSearch（只读免审批，多搜索源降级） | `tool/builtin/WebSearchTool` |
 | 16 | 网页正文抓取 WebFetch（正文提取 / 显式截断 / 只读免审批） | `tool/builtin/WebFetchTool` |
-| 17 | 变更闭环（本轮变更面板 / 勾选文件提交推送 / 写前快照按轮回退） | `checkpoint/`、`git/`、`web/`、`static/app.js` |
+| 17 | 变更闭环（本轮变更面板 / 勾选文件提交推送 / 写前快照按轮回退） | `checkpoint/`、`git/`、`web/`、`static/js/` |
 | 18 | 计划模式确认卡（PLAN 先出计划，显式审批后执行） | `agent/AgentLoop`、`agent/SystemPrompts`、`web/ApiController` |
-| 19 | 本轮执行步骤（TodoList 每会话独立文件，进度汇入结果栏与本轮概览） | `tool/builtin/TodoListTool`、`static/app.js` |
+| 19 | 本轮执行步骤（TodoList 每会话独立文件，进度汇入结果栏与本轮概览） | `tool/builtin/TodoListTool`、`static/js/` |
 | 20 | 项目规则注入（AGENTS.md / `.qoder/rules` / `.codeagent/rules`） | `project/ProjectRules`、`agent/SystemPrompts` |
 | 21 | 浏览器工具（无头 Chrome + CDP open/eval/click/type/screenshot/close，截图回传） | `browser/`、`tool/builtin/BrowserTool` |
 | 22 | 会话级工作树隔离（`isolation:"worktree"`、root() 贯通、合并/丢弃、重启重挂、工作区 git-init） | `subagent/WorktreeManager`、`agent/AgentSession`、`web/ApiController` |
-| 23 | 任务台账（跨轮稳定、只增不删、rev/原子写/损坏隔离、TaskUpdate + 宿主双注入 + 概览双区） | `tool/builtin/TaskLedger`、`tool/builtin/TaskUpdateTool`、`context/ContextManager`、`web/ApiController`、`static/app.js` |
-| 24 | 客户端秒开与续传（Web IndexedDB / 原生本地快照先上屏，`f<seq>` 轨迹序号续传防闪屏，刷屏期输入稳定 + 输入法守卫） | `static/app.js`、`web/SseHub`、`web/ApiController`、`native/CodeAgentApp`（`TimelineCache`、`ComposerEditor`） |
-| 25 | 方案选型提问卡（AskUserQuestion：对话内单选/多选卡，作答唤醒阻塞轮次，Web + 原生） | `question/`、`tool/builtin/AskUserQuestionTool`、`web/ApiController`、`static/app.js`、`native/CodeAgentApp` |
+| 23 | 任务台账（跨轮稳定、只增不删、rev/原子写/损坏隔离、TaskUpdate + 宿主双注入 + 概览双区） | `tool/builtin/TaskLedger`、`tool/builtin/TaskUpdateTool`、`context/ContextManager`、`web/ApiController`、`static/js/` |
+| 24 | 客户端秒开与续传（Web IndexedDB / 原生本地快照先上屏，`f<seq>` 轨迹序号续传防闪屏，刷屏期输入稳定 + 输入法守卫） | `static/js/`、`web/SseHub`、`web/ApiController`、`native/CodeAgentApp`（`TimelineCache`、`ComposerEditor`） |
+| 25 | 方案选型提问卡（AskUserQuestion：对话内单选/多选卡，作答唤醒阻塞轮次，Web + 原生） | `question/`、`tool/builtin/AskUserQuestionTool`、`web/ApiController`、`static/js/`、`native/CodeAgentApp` |
 | 26 | 检索融合与上下文增强（RRF 三路融合 / SymbolSearch context / ModuleMap / 压缩证据锚点 / schema 稳定排序） | `index/Fusion`、`index/ModuleIndex`、`tool/builtin/SemanticSearchTool`、`tool/builtin/SymbolSearchTool`、`tool/builtin/ModuleMapTool`、`context/ContextManager`、`tool/ToolRegistry` |
 | 27 | 执行闭环增强（AUTO 验收修复环 / 写前基线 / 验收契约闭环 / 引用直证 / 并行探索 / repair 路由 / 模型重试 / PLAN 三件套 / 评测断言） | `agent/AgentLoop`、`agent/SystemPrompts`、`subagent/SubAgentRunner`、`llm/ModelRouter`、`llm/OpenAiCompatChatModel`、`scripts/ab_bench.py` |
 | 28 | 代码智能与会话蒸馏（LSP CodeIntel / didChange 版本化增量同步 / RenameSymbol 安全重构 / DistillStore 修复经验幂等沉淀） | `lsp/`、`tool/builtin/CodeIntelTool`、`tool/builtin/RenameSymbolTool`、`distill/DistillStore`、`checkpoint/CheckpointService` |

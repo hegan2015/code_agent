@@ -5,6 +5,8 @@ import com.codeagent.llm.ModelCatalog;
 import com.codeagent.llm.ModelRouter;
 import com.codeagent.permission.PermissionMode;
 import com.codeagent.tool.builtin.Requirements;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -22,6 +24,8 @@ import java.util.regex.Pattern;
  * 抽出来是为了让 AgentLoop 的轮次编排不必和成本/窗口排序细节缠在一起。
  */
 final class ModelSelector {
+
+    private static final Logger log = LoggerFactory.getLogger(ModelSelector.class);
 
     /** 宽泛改动措辞：与 AgentLoop 的 BROAD_CHANGE 同口径，但独立自带一份，避免反向依赖编排层。 */
     private static final Pattern BROAD_CHANGE = Pattern.compile(
@@ -123,6 +127,7 @@ final class ModelSelector {
             s.lastModelUsed = name;
             return name;
         } catch (RuntimeException e) {
+            log.debug("model route fail session={} msg={}", s.id, e.getMessage());
             return null;
         }
     }
@@ -192,7 +197,8 @@ final class ModelSelector {
             for (ModelRouter.Candidate c : router.candidates(s, occupancy, excluded)) {
                 addCandidate(out, main, c.name());
             }
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException e) {
+            log.debug("model candidates route fail session={} msg={}", s.id, e.getMessage());
             // 路由异常时退回主模型
         }
         if (main != null && out.stream().noneMatch(m -> m.name().equals(main.name()))) {
@@ -216,7 +222,8 @@ final class ModelSelector {
             if (m != null && !"local-stub".equals(m.name())) {
                 out.add(m);
             }
-        } catch (RuntimeException ignored) {
+        } catch (RuntimeException e) {
+            log.debug("model candidate skip name={} msg={}", name, e.getMessage());
             // 单个候选不可用时跳过
         }
     }
@@ -259,6 +266,7 @@ final class ModelSelector {
             int window = models.get(name).contextWindow();
             return window <= 0 || occupancy * 1.2d <= window;
         } catch (RuntimeException e) {
+            log.debug("model window check fail model={} msg={}", name, e.getMessage());
             return false;
         }
     }

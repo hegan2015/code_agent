@@ -60,6 +60,8 @@ final class TurnState {
     /** 本轮检索类调用（SemanticSearch/Grep/Glob/SymbolSearch）累计，用于重检索不派子代理的提示。 */
     int searchCallsThisTurn = 0;
     int lastProgressRev;
+    /** 本轮台账快照：每轮工具结果落地后同步一次，避免轮内反复 load。 */
+    private TaskLedger.Ledger ledger;
     int noProgressRounds = 0;
     /** 连续「只有新证据、没有硬进展」的轮数：施工轮据此取消取证宽限。 */
     int evidenceOnlyRounds = 0;
@@ -150,15 +152,26 @@ final class TurnState {
         this.turnKind = AgentLoop.classifyTurn(userText);
         this.latchKind = TurnPlan.latch(userText);
         this.readOnlyTurn = s.mode == PermissionMode.READ_ONLY || s.mode == PermissionMode.PLAN;
-        this.ledgerRevAtStart = TaskLedger.load(s.workspace, s.id).rev();
+        this.ledger = TaskLedger.load(s.workspace, s.id);
+        this.ledgerRevAtStart = ledger.rev();
         this.lastProgressRev = ledgerRevAtStart;
-        this.droppedAtStart = AgentLoop.countDropped(s);
+        this.droppedAtStart = AgentLoop.countDropped(ledger);
         this.turnStartActiveMs = s.activeMillis();
         this.constraintsBefore = List.copyOf(s.pinnedConstraints);
         this.startPrompt = s.promptTokens;
         this.startCompletion = s.completionTokens;
         this.startHit = s.cacheHitTokens;
         this.startMiss = s.cacheMissTokens;
+    }
+
+    TaskLedger.Ledger ledger() {
+        return ledger;
+    }
+
+    /** 按落盘状态刷新本轮台账快照；返回最新 rev。 */
+    int syncLedger() {
+        ledger = TaskLedger.load(s.workspace, s.id);
+        return ledger.rev();
     }
 
     /** 当前生效计划：模型自述优先，未声明时用宿主抢占。 */

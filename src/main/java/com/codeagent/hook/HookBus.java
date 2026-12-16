@@ -3,6 +3,8 @@ package com.codeagent.hook;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.SettingsStore;
 import com.codeagent.util.Json;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.OutputStream;
@@ -21,6 +23,8 @@ import java.util.regex.Pattern;
  */
 @Component
 public class HookBus {
+
+    private static final Logger log = LoggerFactory.getLogger(HookBus.class);
 
     private final List<Hook> internal;
     private final SettingsStore settings;
@@ -90,6 +94,7 @@ public class HookBus {
         try {
             return Pattern.compile(matcher).matcher(toolName).find();
         } catch (RuntimeException e) {
+            log.debug("hook matcher compile fail matcher={} msg={}", matcher, e.getMessage());
             return false;
         }
     }
@@ -131,7 +136,8 @@ public class HookBus {
                         additional = s;
                     }
                 }
-            } catch (RuntimeException ignored) {
+            } catch (RuntimeException e) {
+                log.debug("hook output json parse fail command={} msg={}", command, e.getMessage());
                 // 输出非法 JSON：忽略 stdout，按 exit code 判定
             }
             if (code == 2) {

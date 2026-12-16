@@ -76,7 +76,7 @@ class SubAgentApiTest {
         final SessionManager sessions = mock(SessionManager.class);
         final SessionStore store;
         final AgentSession parent = new AgentSession("s_parent", temp, "local-stub");
-        final ApiController controller;
+        final SessionController controller;
 
         Fixture() {
             AppProps props = new AppProps();
@@ -85,14 +85,11 @@ class SubAgentApiTest {
             store = new SessionStore(props);
             when(sessions.all()).thenReturn(List.of(parent));
             when(sessions.get(parent.id)).thenReturn(parent);
-            controller = new ApiController(sessions, mock(AgentLoop.class), mock(SseHub.class), mock(SessionEventBus.class),
-                    mock(CommandRegistry.class), store, mock(SkillsLoader.class), mock(McpManager.class),
-                    mock(ModelCatalog.class), mock(TeamRunner.class), props, mock(FileIndex.class), mock(SettingsStore.class),
+            controller = new SessionController(sessions, mock(AgentLoop.class), mock(SseHub.class), mock(SessionEventBus.class),
+                    mock(CommandRegistry.class), store, props,
                     mock(com.codeagent.checkpoint.CheckpointService.class), mock(com.codeagent.git.GitService.class),
                     mock(com.codeagent.subagent.WorktreeManager.class),
-                    new com.codeagent.context.CostAccountant(new com.codeagent.context.PricingTable(props)),
-                    mock(com.codeagent.index.VectorIndex.class), mock(com.codeagent.lsp.LspManager.class),
-                    mock(com.codeagent.llm.ModelRouter.class));
+                    new com.codeagent.context.CostAccountant(new com.codeagent.context.PricingTable(props)));
         }
     }
 }
