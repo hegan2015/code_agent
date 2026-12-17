@@ -2,6 +2,7 @@ package com.codeagent.tool.builtin;
 
 import com.codeagent.index.Fusion;
 import com.codeagent.index.IndexFiles;
+import com.codeagent.index.LocalReranker;
 import com.codeagent.index.LocalTfidfEmbedder;
 import com.codeagent.index.SymbolIndex;
 import com.codeagent.index.VectorIndex;
@@ -66,22 +67,6 @@ public class SemanticSearchTool implements Tool {
 
         String location() {
             return endLine > line ? path + ":" + line + "-" + endLine : path + ":" + line;
-        }
-
-        /** 实现代码优先于测试与文档：检索结果排序的质量信号。 */
-        private static double pathBonus(String path) {
-            String p = path.replace('\\', '/').toLowerCase(Locale.ROOT);
-            if (p.contains("/src/test/") || p.startsWith("test/") || p.endsWith("test.java")
-                    || p.endsWith("test.ts") || p.endsWith("test.tsx") || p.endsWith("test.js")) {
-                return -0.06;
-            }
-            if (p.startsWith("docs/") || p.contains("/docs/")) {
-                return -0.03;
-            }
-            if (p.contains("/src/main/") || p.startsWith("src/main/")) {
-                return 0.06;
-            }
-            return 0;
         }
     }
 
@@ -175,13 +160,17 @@ public class SemanticSearchTool implements Tool {
             mergeHit(merged, sym);
         }
         Map<String, Double> fused = fuse(merged);
+        Map<String, Double> scores = rerank(query, merged, fused, chunkTexts(ws, merged.keySet()));
         List<Merged> ranked = new ArrayList<>(merged.values());
-        ranked.sort((a, b) -> Double.compare(fusedScore(b, fused), fusedScore(a, fused)));
+        ranked.sort((a, b) -> {
+            int cmp = Double.compare(scores.getOrDefault(b.key(), 0.0), scores.getOrDefault(a.key(), 0.0));
+            return cmp != 0 ? cmp : a.key().compareTo(b.key());
+        });
         StringBuilder head = new StringBuilder("[SemanticSearch] embedder=").append(embedder)
                 .append(" | 向量命中 ").append(vectorHits.size())
                 .append(" · 字面命中 ").append(lexical.size())
                 .append(" · 符号命中 ").append(symbolHits.size())
-                .append(" · 合并 ").append(ranked.size()).append("（chunk 级 RRF 融合）");
+                .append(" · 合并 ").append(ranked.size()).append("（chunk 级 RRF 融合 + 本地 rerank）");
         for (String n : notes) {
             head.append('\n').append("[说明] ").append(n);
         }
@@ -210,7 +199,7 @@ public class SemanticSearchTool implements Tool {
             Merged m = diverse.get(i);
             body.append('\n').append(i + 1).append(". ").append(m.location())
                     .append(" [").append(m.source()).append("] score=")
-                    .append(String.format(Locale.ROOT, "%.2f", fusedScore(m, fused)))
+                    .append(String.format(Locale.ROOT, "%.2f", scores.getOrDefault(m.key(), 0.0)))
                     .append(" | ").append(m.snippet());
         }
         if (diverse.size() > shown) {
@@ -262,7 +251,31 @@ public class SemanticSearchTool implements Tool {
     }
 
     private static double fusedScore(Merged m, Map<String, Double> fused) {
-        return fused.getOrDefault(m.key(), 0.0) + Merged.pathBonus(m.path());
+        return fused.getOrDefault(m.key(), 0.0);
+    }
+
+    /** 候选 chunk 的完整文本（按 path#line 对齐），供 rerank 做查询词覆盖/短语命中；没有则退回 snippet。 */
+    private Map<String, String> chunkTexts(Path ws, java.util.Set<String> keys) {
+        Map<String, String> out = new java.util.HashMap<>();
+        for (VectorIndex.Chunk c : index.chunks(ws)) {
+            String key = Merged.key(c.path(), c.line());
+            if (keys.contains(key)) {
+                out.put(key, c.text());
+            }
+        }
+        return out;
+    }
+
+    /** 本地特征 rerank：在 RRF 融合名次上叠加查询词覆盖、路径命中、短语、信道一致与符号命中。 */
+    private static Map<String, Double> rerank(String query, Map<String, Merged> merged,
+                                              Map<String, Double> fused, Map<String, String> texts) {
+        Map<String, Double> out = new java.util.HashMap<>();
+        for (Merged m : merged.values()) {
+            String text = texts.getOrDefault(m.key(), m.snippet());
+            out.put(m.key(), LocalReranker.score(query, new LocalReranker.Doc(
+                    m.path(), text, fusedScore(m, fused), m.vector(), m.lexical(), m.symbol())));
+        }
+        return out;
     }
 
     /** 查询改写：分词后用空格拼接做第二次向量检索，缓解自然语言长句与代码词形差异；单 token 不重复检索。 */

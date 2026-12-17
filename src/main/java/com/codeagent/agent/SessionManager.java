@@ -883,6 +883,8 @@ public class SessionManager {
         synchronized (s.history) {
             s.history.addAll(r.history());
         }
+        s.rebuildReplayedFromHistory();
+        s.markUnknownToolCalls();
         s.promptTokens = r.promptTokens();
         s.completionTokens = r.completionTokens();
         s.cacheHitTokens = r.cacheHit();

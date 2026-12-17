@@ -63,9 +63,58 @@ public class AgentSession {
     public final Map<String, SubAgentTask> subagentTasks = new ConcurrentHashMap<>();
     public volatile boolean persistTrajectory = true;
     public final Map<String, Integer> signatureCounts = new ConcurrentHashMap<>();
+    /** 已执行（或从轨迹恢复）的 tool_call_id → 首次结果：同 id 重放直接返回首次结果，不重复产生副作用。 */
+    public final Map<String, ReplayedTool> replayedTools = new ConcurrentHashMap<>();
+    /** 正在执行中的 tool_call_id 占位，防并发重复执行。 */
+    public final Set<String> inFlightToolCalls = ConcurrentHashMap.newKeySet();
+    /** 结果未知的工具调用（超时/异常/恢复时缺少应答）：重试前需先核实副作用状态。 */
+    public final Set<String> unknownToolCalls = ConcurrentHashMap.newKeySet();
+
+    /** 幂等重放缓存条目：保存首次执行的成败与文本/变更清单。 */
+    public record ReplayedTool(boolean ok, String text, boolean truncated,
+                              Map<String, Object> change, List<Map<String, Object>> changes,
+                              List<Map<String, Object>> images) {
+    }
     public final Map<String, Object> fileLocks = new ConcurrentHashMap<>();
     public final Set<String> loadedSkills = Collections.synchronizedSet(new LinkedHashSet<>());
     public final Map<String, String> skillToolOwners = new ConcurrentHashMap<>();
+
+    /** 从已恢复的历史回填幂等缓存：历史里已有应答的 tool_call_id 重放时不再执行。 */
+    public void rebuildReplayedFromHistory() {
+        synchronized (history) {
+            for (ChatMessage m : history) {
+                if ("tool".equals(m.role) && m.toolUseId != null && !m.toolUseId.isBlank() && m.content != null) {
+                    boolean ok = !(m.content.startsWith("失败") || m.content.startsWith("[失败]")
+                            || m.content.startsWith("错误"));
+                    replayedTools.putIfAbsent(m.toolUseId,
+                            new ReplayedTool(ok, m.content, false, null, null, null));
+                }
+            }
+        }
+    }
+
+    /** 恢复后标记缺少应答的工具调用（结果未知）：快照与后续请求提示先核实副作用状态。 */
+    public void markUnknownToolCalls() {
+        unknownToolCalls.clear();
+        synchronized (history) {
+            Set<String> answered = new LinkedHashSet<>();
+            for (ChatMessage m : history) {
+                if ("tool".equals(m.role) && m.toolUseId != null && !m.toolUseId.isBlank()) {
+                    answered.add(m.toolUseId);
+                }
+            }
+            for (ChatMessage m : history) {
+                if (!m.hasToolCalls()) {
+                    continue;
+                }
+                for (var tc : m.toolCalls) {
+                    if (tc.id != null && !tc.id.isBlank() && !answered.contains(tc.id)) {
+                        unknownToolCalls.add(tc.id);
+                    }
+                }
+            }
+        }
+    }
 
     public final AtomicInteger rounds = new AtomicInteger(0);
     /** 本轮开始时的累计轮次：台账按此切分「本轮任务」，跨轮台账本身仍完整保留。 */

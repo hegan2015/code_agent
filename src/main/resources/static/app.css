@@ -1393,6 +1393,8 @@ details.think pre {
 }
 .sess-item:hover { border-color: var(--accent); background: var(--panel3); }
 .sess-item.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--ring); }
+.sess-item.dragging { opacity: 0.5; }
+.sess-item.drop-target { border-color: var(--accent2, var(--accent)); border-style: dashed; }
 .sess-main { flex: 1; min-width: 0; cursor: pointer; }
 .sess-title { font-size: 12px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sess-item.active .sess-title { color: var(--accent2); }

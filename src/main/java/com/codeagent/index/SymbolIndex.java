@@ -62,6 +62,16 @@ public class SymbolIndex {
     private static final Pattern KT_TYPE = Pattern.compile("\\b(class|interface|object)\\s+([A-Za-z_]\\w*)");
 
     private static final Pattern C_TYPE = Pattern.compile("^\\s*(?:class|struct|enum)\\s+([A-Za-z_]\\w*)", Pattern.MULTILINE);
+    /** C/C++ 函数/方法定义：返回类型可选、支持 Foo::bar 限定名、const/noexcept/override 与构造函数初始化列表。 */
+    private static final Pattern C_FUNC = Pattern.compile(
+            "(?m)^[ \\t]*(?!#)(?:[A-Za-z_][\\w:<>,*& \\t]*?[ \\t*&]+)?"
+                    + "((?:[A-Za-z_]\\w*::)*)([A-Za-z_~]\\w*)\\s*\\([^;{}]*?\\)\\s*"
+                    + "(?:const\\s*)?(?:noexcept(?:\\s*\\([^)]*\\))?\\s*)?(?:override\\s*)?(?:final\\s*)?"
+                    + "(?::\\s*[^{};]+?)?\\{");
+    private static final Set<String> C_NOT_NAMES = Set.of(
+            "if", "for", "while", "switch", "catch", "return", "sizeof", "alignof", "decltype",
+            "else", "do", "try", "throw", "assert", "static_assert", "defined", "new", "delete",
+            "case", "goto", "using", "namespace", "template", "operator", "typeof", "__attribute__");
 
     /** 继承/实现关系：只在声明行上解析（多行声明按首行近似）。 */
     private static final Pattern REL_EXTENDS = Pattern.compile(
@@ -87,6 +97,7 @@ public class SymbolIndex {
     }
 
     private final Map<String, Cache> caches = new ConcurrentHashMap<>();
+    private final Map<String, Long> watchGens = new ConcurrentHashMap<>();
     private final Map<String, Parsed> parsed = new ConcurrentHashMap<>();
 
     public List<Symbol> snapshot(Path workspace) {
@@ -95,20 +106,26 @@ public class SymbolIndex {
 
     private Cache snapshotCache(Path workspace) {
         String key = workspace.toAbsolutePath().normalize().toString();
+        long gen = WorkspaceWatcher.generation(workspace);
         Cache c = caches.get(key);
-        if (c != null && System.currentTimeMillis() - c.builtAt() < TTL_MS) {
+        if (c != null && System.currentTimeMillis() - c.builtAt() < TTL_MS && watchGen(key) == gen) {
             return c;
         }
         synchronized (this) {
             c = caches.get(key);
-            if (c != null && System.currentTimeMillis() - c.builtAt() < TTL_MS) {
+            if (c != null && System.currentTimeMillis() - c.builtAt() < TTL_MS && watchGen(key) == gen) {
                 return c;
             }
-            return build(workspace, key);
+            return build(workspace, key, gen);
         }
     }
 
-    private Cache build(Path workspace, String key) {
+    private long watchGen(String key) {
+        Long g = watchGens.get(key);
+        return g == null ? -1L : g;
+    }
+
+    private Cache build(Path workspace, String key, long gen) {
         List<Symbol> all = new ArrayList<>();
         List<Relation> rels = new ArrayList<>();
         Map<String, Parsed> next = new HashMap<>();
@@ -140,6 +157,7 @@ public class SymbolIndex {
         }
         Cache cur = new Cache(System.currentTimeMillis(), List.copyOf(all), List.copyOf(rels));
         caches.put(key, cur);
+        watchGens.put(key, gen);
         log.debug("symbol index built workspace={} symbols={} relations={}", key, all.size(), rels.size());
         return cur;
     }
@@ -178,8 +196,7 @@ public class SymbolIndex {
             addMatches(out, rel, text, KT_TYPE, 2, "class", starts);
         } else if (lower.endsWith(".c") || lower.endsWith(".h") || lower.endsWith(".cpp")
                 || lower.endsWith(".hpp") || lower.endsWith(".cc")) {
-            int[] starts = lineStarts(text);
-            addMatches(out, rel, text, C_TYPE, 1, "type", starts);
+            parseC(rel, text, out);
         }
         return new Parsed(mtime, size, List.copyOf(out), List.copyOf(relations));
     }
@@ -187,6 +204,35 @@ public class SymbolIndex {
     private static boolean isConfigFile(String lower) {
         return lower.endsWith(".yml") || lower.endsWith(".yaml") || lower.endsWith(".properties")
                 || lower.endsWith(".toml") || lower.endsWith(".env") || lower.endsWith(".ini");
+    }
+
+    /** C/C++ 解析：类型（class/struct/enum）+ 函数/方法定义（含 Foo::bar 限定名与构造函数初始化列表）。 */
+    private static void parseC(String rel, String text, List<Symbol> out) {
+        int[] starts = lineStarts(text);
+        addMatches(out, rel, text, C_TYPE, 1, "type", starts);
+        Matcher m = C_FUNC.matcher(text);
+        Set<String> seen = new java.util.HashSet<>();
+        while (m.find()) {
+            String qualifier = m.group(1) == null ? "" : m.group(1);
+            String name = m.group(2);
+            if (name == null || name.isEmpty() || NOT_NAMES.contains(name) || C_NOT_NAMES.contains(name)) {
+                continue;
+            }
+            // 全大写多为宏调用（TEST_F/TEST/BENCHMARK 等），不作为函数定义
+            if (name.length() > 1 && name.equals(name.toUpperCase(Locale.ROOT))) {
+                continue;
+            }
+            String owner = "";
+            if (!qualifier.isEmpty()) {
+                String q = qualifier.substring(0, qualifier.length() - 2);
+                int p = q.lastIndexOf("::");
+                owner = p >= 0 ? q.substring(p + 2) : q;
+            }
+            int line = lineOf(starts, m.start());
+            if (seen.add(line + ":" + owner + ":" + name)) {
+                out.add(new Symbol(name, "function", rel, line, owner));
+            }
+        }
     }
 
     /** 配置键按行解析：键值对里的 key 作为 config 符号，支持按名字定位「配置在哪定义」。 */

@@ -17,9 +17,16 @@ public class CostAccountant {
 
     private final PricingTable pricing;
     private volatile com.codeagent.llm.ModelLedger modelLedger;
+    private volatile com.codeagent.observability.MetricsRegistry metrics;
 
     public CostAccountant(PricingTable pricing) {
         this.pricing = pricing;
+    }
+
+    /** 可选：进程内指标注册表；单测直接 new 时可为 null。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMetrics(com.codeagent.observability.MetricsRegistry metrics) {
+        this.metrics = metrics;
     }
 
     /** Spring 注入跨会话模型成本台账；单测直接 new 时可为 null。 */
@@ -42,15 +49,27 @@ public class CostAccountant {
         s.cacheMissTokens += usage.cacheMissTokens;
         s.usageMeasured |= usage.measured;
 
+        int miss = usage.cacheMissTokens > 0 ? usage.cacheMissTokens
+                : Math.max(0, usage.promptTokens - usage.cacheHitTokens);
+        int hit = usage.cacheHitTokens;
+        com.codeagent.observability.MetricsRegistry m = metrics;
+        if (m != null) {
+            m.add("llm.tokens.prompt", usage.promptTokens, "model", model);
+            m.add("llm.tokens.completion", usage.completionTokens, "model", model);
+            m.add("llm.tokens.cached", hit, "model", model);
+            m.add("llm.tokens.cache_miss", miss, "model", model);
+        }
         PricingTable.Lookup l = pricing.lookup(model);
         if (l.price() == null) {
             return new Recorded(0, l.currency(), l.warning(), false);
         }
-        int miss = usage.cacheMissTokens > 0 ? usage.cacheMissTokens
-                : Math.max(0, usage.promptTokens - usage.cacheHitTokens);
-        int hit = usage.cacheHitTokens;
         double delta = (miss * l.price().input() + hit * l.price().inputCacheHit()
                 + usage.completionTokens * l.price().output()) / 1_000_000d;
+        if (m != null) {
+            double cny = "USD".equals(l.currency()) && pricing.fxUsdCny() > 0
+                    ? delta * pricing.fxUsdCny() : delta;
+            m.add("llm.cost", cny, "model", model, "kind", kind, "currency", "CNY");
+        }
         s.cost += delta;
         if ("USD".equals(l.currency())) {
             s.costUsd += delta;

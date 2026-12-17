@@ -53,6 +53,12 @@ public class ContextManager {
     private final CompactionPlanner planner;
     private final HistoryRewriter rewriter;
     private final SummaryInvoker summaries = new SummaryInvoker();
+    private volatile com.codeagent.observability.MetricsRegistry metrics;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMetrics(com.codeagent.observability.MetricsRegistry metrics) {
+        this.metrics = metrics;
+    }
 
     /** toolSchemas 的全量序列化长度：同一轮预算算 3–4 次，按列表实例缓存。 */
     private record SchemaChars(List<Map<String, Object>> ref, int chars) {
@@ -173,12 +179,27 @@ public class ContextManager {
     private CompressResult compress(AgentSession s, ToolContext ctx, List<ChatModel> candidates, int window,
                                     String systemPrompt, List<Map<String, Object>> toolSchemas,
                                     String skillMeta, String memory, boolean force, String focus) {
+        CompressResult cr = compressInternal(s, ctx, candidates, window, systemPrompt, toolSchemas,
+                skillMeta, memory, force, focus);
+        com.codeagent.observability.MetricsRegistry m = metrics;
+        if (m != null && cr.changed()) {
+            String kind = cr.kind() == null ? "unknown" : cr.kind();
+            m.inc("context.compactions", "kind", kind);
+            m.add("context.compaction.saved_tokens", Math.max(0, cr.before() - cr.after()), "kind", kind);
+        }
+        return cr;
+    }
+
+    private CompressResult compressInternal(AgentSession s, ToolContext ctx, List<ChatModel> candidates, int window,
+                                            String systemPrompt, List<Map<String, Object>> toolSchemas,
+                                            String skillMeta, String memory, boolean force, String focus) {
         CompactSettings cfg = CompactSettings.resolve(settings, s.workspace,
-                props.getCompactEvictRatio(), props.getCompactSummaryRatio());
+                props.getCompactEvictRatio(), props.getCompactSummaryRatio(), props.isCompactAdaptive());
         bus.markMerged(s.id, false);
         List<String> warnings = new ArrayList<>();
         BudgetBreakdown b = budget(s, systemPrompt, toolSchemas, skillMeta, memory, window);
         int before = b.total();
+        cfg = cfg.adapt(s.cacheHitTokens, s.promptTokens, b.ratio(), s.cost);
         // enabled=false 只关自动压缩；force（手动 /compact）是用户显式命令，优先于开关
         if (!CompactionPlanner.shouldCompact(force, cfg, b.ratio())) {
             return new CompressResult(false, false, null, before, before, null, warnings);
@@ -209,6 +230,9 @@ public class ContextManager {
         Map<String, Object> starting = new LinkedHashMap<>();
         starting.put("before_tokens", before);
         starting.put("trigger", force ? "manual" : prePayload.get("trigger"));
+        starting.put("evict_ratio", cfg.evictRatio());
+        starting.put("summary_ratio", cfg.summaryRatio());
+        starting.put("adaptive", cfg.adaptive());
         bus.emit(s.id, "compacting", starting);
 
         /* 批处理淘汰：压缩改写历史会打断服务端提示缓存，evict 档（未到摘要阈值）可按间隔轮次跳过，

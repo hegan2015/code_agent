@@ -120,6 +120,12 @@ public class AgentLoop {
     private final SpecCardFlow specCards;
     private final ConvergenceGuard convergence;
     private final TurnFinalizer finalizer;
+    private volatile com.codeagent.observability.MetricsRegistry metrics;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMetrics(com.codeagent.observability.MetricsRegistry metrics) {
+        this.metrics = metrics;
+    }
 
     public AgentLoop(AppProps props, ToolRegistry registry, ToolExecutor executor, ContextManager context,
                      CostAccountant cost, ResourceGuard guard, SessionStore store, HookBus hooks,
@@ -206,6 +212,9 @@ public class AgentLoop {
         m.put("queued", s.queue.size());
         m.put("queued_messages", s.queuedMessages());
         m.put("tools_withdrawn", s.toolsWithdrawn);
+        if (!s.unknownToolCalls.isEmpty()) {
+            m.put("unknown_tool_calls", new ArrayList<>(s.unknownToolCalls));
+        }
         m.put("breakdown", TurnBudgetGuard.breakdownMap(context.budget(s, system, schemas, skillMeta, mem, windowModel(s))));
         m.put("cost", cost.summary(s));
         m.put("active_ms", s.activeMillis());
@@ -538,6 +547,9 @@ public class AgentLoop {
 
         t.turnRounds++;
         s.rounds.incrementAndGet();
+        if (metrics != null) {
+            metrics.inc("agent.rounds");
+        }
         boolean afterSummary = "summary".equals(cr.kind());
         boolean afterEvict = cr.kind() != null && (cr.changed() || afterSummary);
         return new RoundContext(system, schemas, model, cr, afterEvict, afterSummary, modelSwitched);
@@ -630,9 +642,25 @@ public class AgentLoop {
         String messageId = "a_" + shortId();
         List<ChatMessage> wire = buildWire(t, rc);
         ChatResponse resp;
+        long modelStart = System.nanoTime();
+        java.util.concurrent.atomic.AtomicLong firstTokenAt = new java.util.concurrent.atomic.AtomicLong();
+        ChatModel.DeltaSink innerSink = new AgentEventListenerSink(t.out, messageId);
+        ChatModel.DeltaSink timedSink = new ChatModel.DeltaSink() {
+            @Override
+            public void onToken(String delta) {
+                firstTokenAt.compareAndSet(0L, System.nanoTime());
+                innerSink.onToken(delta);
+            }
+
+            @Override
+            public void onThinking(String delta) {
+                innerSink.onThinking(delta);
+            }
+        };
         try {
-            resp = rc.model().call(wire, rc.schemas(), new AgentEventListenerSink(t.out, messageId));
+            resp = rc.model().call(wire, rc.schemas(), timedSink);
         } catch (ModelException e) {
+            recordModelMetrics(rc.model().name(), modelStart, firstTokenAt.get(), false);
             /* 按错误类型分级冷却：限流短退避、服务端/超时中冷却、鉴权/欠费确定性拒绝长冷却，
                路由候选阶段会把冷却中的模型剔掉；上下文溢出不是模型不健康，不记失败。 */
             String failedModel = rc.model().name();
@@ -678,6 +706,7 @@ public class AgentLoop {
             }
             return new ModelOutcome(null, false, messageId);
         }
+        recordModelMetrics(rc.model().name(), modelStart, firstTokenAt.get(), true);
         CostAccountant.Recorded rec = cost.record(s, rc.model().name(), resp.usage, "turn");
         health.record(rc.model().name(), true);
         context.calibrate(s, resp.usage.promptTokens);
@@ -688,6 +717,18 @@ public class AgentLoop {
         t.lastCalledModel = rc.model().name();
         emitTurnUsage(t, rc, resp, rec, switched);
         return new ModelOutcome(resp, false, messageId);
+    }
+
+    private void recordModelMetrics(String model, long startNanos, long firstTokenNanos, boolean ok) {
+        com.codeagent.observability.MetricsRegistry m = metrics;
+        if (m == null) {
+            return;
+        }
+        m.inc("llm.calls", "model", model, "ok", String.valueOf(ok));
+        m.observeMs("llm.latency_ms", (System.nanoTime() - startNanos) / 1_000_000.0, "model", model);
+        if (firstTokenNanos > 0) {
+            m.observeMs("llm.ttft_ms", (firstTokenNanos - startNanos) / 1_000_000.0, "model", model);
+        }
     }
 
     /** 主循环调用归因埋点：记录模型、token、本轮是否刚发生淘汰/摘要与模型切换，供面板按维度拆账。 */
@@ -1172,12 +1213,18 @@ public class AgentLoop {
             t.noProgressRounds++;
             if (t.noProgressRounds == NO_PROGRESS_WARN && !t.noProgressWarned) {
                 t.noProgressWarned = true;
+                if (metrics != null) {
+                    metrics.inc("agent.no_progress_warns");
+                }
                 error(t.out, ErrorCode.E_LOOP_WARN, "已连续 " + t.noProgressRounds
                         + " 轮没有台账变更、文件写入、验收通过或新证据：停止换命令试探，转向阻塞说明");
                 s.history.add(ChatMessage.user(SystemPrompts.ESCALATE_NUDGE));
                 bus.emit(s.id, "escalate", Map.of("round", t.turnRounds,
                         "why", "连续 " + t.noProgressRounds + " 轮无进展"));
             } else if (t.noProgressRounds >= NO_PROGRESS_BLOCK) {
+                if (metrics != null) {
+                    metrics.inc("agent.no_progress_blocks");
+                }
                 blockAndDrain(t, "连续 " + t.noProgressRounds
                         + " 轮无台账变更、无文件写入、无验收通过、无新证据");
                 return true;

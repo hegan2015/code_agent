@@ -237,4 +237,266 @@ public class MemoryService {
         }
         return out;
     }
+
+    // ===== 治理面（Web / 诊断面板）：列出、读取、编辑、新建、删除 =====
+
+    public Path projectDir(Path workspace) {
+        return workspace.toAbsolutePath().normalize().resolve(".codeagent/memory");
+    }
+
+    /** 记忆条目：body 为去掉 frontmatter 的正文，便于编辑后原样写回。 */
+    public record Entry(String scope, String name, String title, String type, String writtenAt,
+                        long size, long mtime, String body) {
+        public Map<String, Object> toMap(boolean withBody) {
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("scope", scope);
+            m.put("name", name);
+            m.put("title", title);
+            m.put("type", type);
+            m.put("written_at", writtenAt);
+            m.put("size", size);
+            m.put("mtime", mtime);
+            if (withBody) {
+                m.put("body", body);
+            }
+            return m;
+        }
+    }
+
+    /** 文件名（不含 .md）校验：禁止路径穿越与索引文件本身。 */
+    public static String normalizeName(String raw) {
+        if (raw == null) {
+            throw new IllegalArgumentException("记忆名不能为空");
+        }
+        String n = raw.strip();
+        if (n.endsWith(".md")) {
+            n = n.substring(0, n.length() - 3);
+        }
+        if (n.isBlank() || n.length() > 80 || n.equals("MEMORY") || n.equalsIgnoreCase("memory")
+                || n.contains("/") || n.contains("\\") || n.contains("..")
+                || !n.matches("[\\w\\u4e00-\\u9fa5.-]+")) {
+            throw new IllegalArgumentException("非法记忆文件名：" + raw);
+        }
+        return n;
+    }
+
+    private Path dirOf(Path workspace, String scope) {
+        if ("user".equals(scope)) {
+            return userDir();
+        }
+        if ("project".equals(scope)) {
+            return projectDir(workspace);
+        }
+        throw new IllegalArgumentException("scope 仅支持 user / project");
+    }
+
+    public List<Entry> entries(Path workspace, String scopeFilter) {
+        List<Entry> out = new ArrayList<>();
+        if (scopeFilter == null || scopeFilter.isBlank() || "user".equals(scopeFilter)) {
+            out.addAll(entriesIn("user", userDir()));
+        }
+        if (scopeFilter == null || scopeFilter.isBlank() || "project".equals(scopeFilter)) {
+            out.addAll(entriesIn("project", projectDir(workspace)));
+        }
+        out.sort((a, b) -> Long.compare(b.mtime(), a.mtime()));
+        return out;
+    }
+
+    private List<Entry> entriesIn(String scope, Path dir) {
+        List<Entry> out = new ArrayList<>();
+        if (!Files.isDirectory(dir)) {
+            return out;
+        }
+        Map<String, String> titles = indexTitles(dir);
+        try (var st = Files.list(dir)) {
+            for (Path p : st.filter(x -> x.toString().endsWith(".md")
+                    && !x.getFileName().toString().equals("MEMORY.md")).toList()) {
+                try {
+                    String name = p.getFileName().toString();
+                    String slug = name.substring(0, name.length() - 3);
+                    String raw = readCached(p);
+                    String body = stripFrontmatter(raw);
+                    String title = titles.get(name);
+                    if (title == null || title.isBlank()) {
+                        title = firstLine(body);
+                    }
+                    out.add(new Entry(scope, slug, title, frontmatterField(raw, "type"),
+                            frontmatterField(raw, "written_at"), Files.size(p),
+                            Files.getLastModifiedTime(p).toMillis(), body));
+                } catch (Exception ignored) {
+                    // 单个文件读失败不影响其它条目
+                }
+            }
+        } catch (Exception ignored) {
+            // 目录不存在视为该层无记忆
+        }
+        return out;
+    }
+
+    public Entry read(Path workspace, String scope, String name) {
+        String slug = normalizeName(name);
+        Path file = dirOf(workspace, scope).resolve(slug + ".md");
+        if (!Files.isRegularFile(file)) {
+            throw new IllegalArgumentException("记忆不存在：" + scope + "/" + slug);
+        }
+        try {
+            String raw = readCached(file);
+            String title = indexTitles(file.getParent()).get(slug + ".md");
+            String body = stripFrontmatter(raw);
+            if (title == null || title.isBlank()) {
+                title = firstLine(body);
+            }
+            return new Entry(scope, slug, title, frontmatterField(raw, "type"),
+                    frontmatterField(raw, "written_at"), Files.size(file),
+                    Files.getLastModifiedTime(file).toMillis(), body);
+        } catch (Exception e) {
+            throw new IllegalArgumentException("读取记忆失败：" + e.getMessage());
+        }
+    }
+
+    /** 新建（name 为空时按标题生成且自动去重）或更新记忆，并同步 MEMORY.md 索引。 */
+    public Entry write(Path workspace, String scope, String name, String title, String type, String body)
+            throws Exception {
+        Path dir = dirOf(workspace, scope);
+        Files.createDirectories(dir);
+        String slug;
+        boolean creating = name == null || name.isBlank();
+        if (creating) {
+            String base = slugify(title == null ? "" : title);
+            if (base.isBlank()) {
+                base = "entry-" + System.currentTimeMillis();
+            }
+            slug = base;
+            for (int i = 2; Files.exists(dir.resolve(slug + ".md")); i++) {
+                slug = base + "-" + i;
+            }
+        } else {
+            slug = normalizeName(name);
+        }
+        Path file = dir.resolve(slug + ".md");
+        boolean exists = Files.exists(file);
+        String oldRaw = exists ? Files.readString(file) : "";
+        String writtenAt = frontmatterField(oldRaw, "written_at");
+        if (writtenAt.isBlank()) {
+            writtenAt = java.time.LocalDate.now().toString();
+        }
+        String finalType = type == null || type.isBlank() ? frontmatterField(oldRaw, "type") : type.strip();
+        if (finalType.isBlank()) {
+            finalType = "note";
+        }
+        String content = "---\nname: " + slug + "\ntype: " + finalType + "\nwritten_at: " + writtenAt
+                + (exists ? "\nupdated_at: " + java.time.LocalDate.now() : "")
+                + "\n---\n\n" + (body == null ? "" : body.strip()) + "\n";
+        Files.writeString(file, content);
+        TEXT_CACHE.remove(file.toAbsolutePath().normalize().toString());
+        String finalTitle;
+        if (title == null || title.isBlank()) {
+            String existingTitle = indexTitles(dir).get(slug + ".md");
+            finalTitle = existingTitle != null && !existingTitle.isBlank()
+                    ? existingTitle : firstLine(body == null ? "" : body);
+        } else {
+            finalTitle = title.strip();
+        }
+        upsertIndex(dir, slug, finalTitle, firstLine(body == null ? "" : body));
+        return read(workspace, scope, slug);
+    }
+
+    /** 删除记忆文件并移除索引行；文件不存在返回 false。 */
+    public boolean delete(Path workspace, String scope, String name) throws Exception {
+        Path dir = dirOf(workspace, scope);
+        String slug = normalizeName(name);
+        Path file = dir.resolve(slug + ".md");
+        if (!Files.exists(file)) {
+            return false;
+        }
+        Files.delete(file);
+        TEXT_CACHE.remove(file.toAbsolutePath().normalize().toString());
+        removeIndexLine(dir, slug);
+        return true;
+    }
+
+    private static String slugify(String title) {
+        return title.strip().replaceAll("[^\\w\\u4e00-\\u9fa5-]+", "-")
+                .toLowerCase(java.util.Locale.ROOT).replaceAll("-+", "-")
+                .replaceAll("^-|-$", "");
+    }
+
+    private static String stripFrontmatter(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        if (!raw.startsWith("---")) {
+            return raw.strip();
+        }
+        int end = raw.indexOf("\n---", 3);
+        if (end < 0) {
+            return raw.strip();
+        }
+        int bodyStart = raw.indexOf('\n', end + 1);
+        return (bodyStart < 0 ? "" : raw.substring(bodyStart + 1)).strip();
+    }
+
+    private static String frontmatterField(String raw, String key) {
+        if (raw == null || !raw.startsWith("---")) {
+            return "";
+        }
+        int end = raw.indexOf("\n---", 3);
+        if (end < 0) {
+            return "";
+        }
+        for (String line : raw.substring(0, end).split("\n")) {
+            if (line.startsWith(key + ":")) {
+                return line.substring(key.length() + 1).strip();
+            }
+        }
+        return "";
+    }
+
+    private Map<String, String> indexTitles(Path dir) {
+        Map<String, String> out = new java.util.HashMap<>();
+        Path index = dir.resolve("MEMORY.md");
+        if (!Files.isRegularFile(index)) {
+            return out;
+        }
+        try {
+            var m = java.util.regex.Pattern.compile("(?m)^- \\[(.*?)]\\(([^)]+\\.md)\\)").matcher(readCached(index));
+            while (m.find()) {
+                out.put(m.group(2), m.group(1));
+            }
+        } catch (Exception ignored) {
+            // 索引读失败时用正文首行兜底
+        }
+        return out;
+    }
+
+    private void upsertIndex(Path dir, String slug, String title, String summary) throws Exception {
+        Path index = dir.resolve("MEMORY.md");
+        String line = "- [" + title + "](" + slug + ".md) — " + summary + "\n";
+        String existing = Files.isRegularFile(index) ? Files.readString(index)
+                : "# Memory Index\n\n";
+        java.util.regex.Pattern same = java.util.regex.Pattern.compile(
+                "(?m)^- \\[.*?]\\((?:" + java.util.regex.Pattern.quote(slug) + "\\.md)\\).*(?:\\R|$)");
+        if (same.matcher(existing).find()) {
+            existing = same.matcher(existing).replaceFirst(java.util.regex.Matcher.quoteReplacement(line));
+        } else {
+            existing = existing + (existing.endsWith("\n") ? "" : "\n") + line;
+        }
+        Files.writeString(index, existing);
+        TEXT_CACHE.remove(index.toAbsolutePath().normalize().toString());
+    }
+
+    private void removeIndexLine(Path dir, String slug) throws Exception {
+        Path index = dir.resolve("MEMORY.md");
+        if (!Files.isRegularFile(index)) {
+            return;
+        }
+        String existing = Files.readString(index);
+        java.util.regex.Pattern same = java.util.regex.Pattern.compile(
+                "(?m)^- \\[.*?]\\((?:" + java.util.regex.Pattern.quote(slug) + "\\.md)\\).*(?:\\R|$)");
+        String updated = same.matcher(existing).replaceAll("");
+        if (!updated.equals(existing)) {
+            Files.writeString(index, updated);
+            TEXT_CACHE.remove(index.toAbsolutePath().normalize().toString());
+        }
+    }
 }

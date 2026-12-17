@@ -52,7 +52,7 @@ class VectorIndexTest {
         assertTrue(hits.stream().anyMatch(h -> h.snippet().startsWith("[sym] ")));
 
         String meta = Files.readString(home.resolve("index").resolve(VectorIndex.wsHash(ws)).resolve("meta.json"));
-        assertTrue(meta.contains("\"format\":\"v5\""));
+        assertTrue(meta.contains("\"format\":\"v6\""));
         assertTrue(meta.contains("\"embedder\""));
     }
 
@@ -150,7 +150,64 @@ class VectorIndexTest {
         assertSymChunk(index, ws, "betaKtMarker", "[sym] beta");
 
         String meta = Files.readString(home.resolve("index").resolve(VectorIndex.wsHash(ws)).resolve("meta.json"));
-        assertTrue(meta.contains("\"format\":\"v5\""));
+        assertTrue(meta.contains("\"format\":\"v6\""));
+    }
+
+    @Test
+    void structuralChunksCoverCFunctionsAndMethods() throws Exception {
+        Path home = temp.resolve("home");
+        Path ws = temp.resolve("ws");
+        Path src = ws.resolve("native");
+        Files.createDirectories(src);
+        Files.writeString(src.resolve("alpha.c"), """
+                int alpha_fn(int x) {
+                    int y = x + 1;
+                    return y;
+                }
+
+                int beta_fn(int x) {
+                    return x * 2;
+                }
+                """);
+        Files.writeString(src.resolve("router.cpp"), """
+                int Router::gamma(int x) const {
+                    return x + 3;
+                }
+
+                void Router::delta() {
+                    int unused = 4;
+                }
+                """);
+        VectorIndex index = index(home);
+        VectorIndex.Status st = index.refresh(ws);
+        assertEquals(2, st.files());
+        assertSymChunk(index, ws, "alpha_fn", "[sym] alpha_fn");
+        assertSymChunk(index, ws, "beta_fn", "[sym] beta_fn");
+        assertSymChunk(index, ws, "Router::gamma", "[sym] Router.gamma");
+        assertSymChunk(index, ws, "Router::delta", "[sym] Router.delta");
+    }
+
+    @Test
+    void fileChangeBypassesRefreshTtl() throws Exception {
+        Path home = temp.resolve("home");
+        Path ws = temp.resolve("ws");
+        Files.createDirectories(ws);
+        Files.writeString(ws.resolve("a.txt"), "alpha original\n");
+        VectorIndex index = index(home);
+        index.refresh(ws);
+        Files.writeString(ws.resolve("b.txt"), "betaFreshMarker document\n");
+        List<VectorIndex.Hit> hits = List.of();
+        long deadline = System.currentTimeMillis() + 8000;
+        while (System.currentTimeMillis() < deadline) {
+            index.refresh(ws);
+            hits = index.search(ws, "betaFreshMarker", 5);
+            if (hits.stream().anyMatch(h -> h.path().equals("b.txt"))) {
+                break;
+            }
+            Thread.sleep(100);
+        }
+        assertTrue(hits.stream().anyMatch(h -> h.path().equals("b.txt")),
+                "工作区新增文件后应绕过 TTL 立即刷新：" + hits);
     }
 
     private static void assertSymChunk(VectorIndex index, Path ws, String marker, String header) {
@@ -183,7 +240,7 @@ class VectorIndexTest {
 
         Path dir = home.resolve("index").resolve(VectorIndex.wsHash(ws));
         String meta = Files.readString(dir.resolve("meta.json"));
-        Files.writeString(dir.resolve("meta.json"), meta.replace("\"format\":\"v5\"", "\"format\":\"v1\""));
+        Files.writeString(dir.resolve("meta.json"), meta.replace("\"format\":\"v6\"", "\"format\":\"v1\""));
 
         VectorIndex second = index(home);
         VectorIndex.Status loaded = second.status(ws);

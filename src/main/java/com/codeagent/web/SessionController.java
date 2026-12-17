@@ -212,8 +212,69 @@ public class SessionController {
                 meta.put("group", g);
             }
         }
+        if (body.containsKey("order")) {
+            Object o = body.get("order");
+            if (o == null) {
+                meta.remove("order");
+            } else if (o instanceof Number n && Double.isFinite(n.doubleValue())) {
+                meta.put("order", n.doubleValue());
+            } else {
+                throw new IllegalArgumentException("order 须为有限数值");
+            }
+        }
         store.saveMeta(id, meta);
         return Map.of("session_id", id, "meta", meta);
+    }
+
+    /** 从当前会话（含已归档）派生独立 Side task：沿用原工作区/模式/模型，meta 记 side_of 关联。 */
+    @PostMapping("/sessions/{id}/side-task")
+    public Map<String, Object> sideTask(@PathVariable String id, @RequestBody(required = false) Map<String, Object> body) {
+        Map<String, Object> b = body == null ? Map.of() : body;
+        String workspace;
+        String mode;
+        String model;
+        String sourceTitle;
+        AgentSession live = sessions.all().stream().filter(x -> x.id.equals(id)).findFirst().orElse(null);
+        if (live != null) {
+            workspace = live.workspace.toString();
+            mode = live.mode.name();
+            model = live.modelName;
+            sourceTitle = live.title;
+        } else {
+            boolean known = store.list().stream().anyMatch(r -> id.equals(r.get("session_id")))
+                    || store.listArchived().stream().anyMatch(r -> id.equals(r.get("session_id")));
+            if (!known) {
+                throw new IllegalArgumentException("无此会话：" + id);
+            }
+            SessionStore.Restored r = store.restore(id);
+            workspace = r.workspace();
+            mode = r.mode();
+            model = r.model();
+            sourceTitle = store.readTitle(id);
+        }
+        AgentSession s = sessions.create(workspace, mode, model, null);
+        hub.attach(s.id);
+        String title = str(b.get("title"));
+        if (title == null || title.isBlank()) {
+            String base = sourceTitle == null || sourceTitle.isBlank() ? id : sourceTitle;
+            title = "Side task · " + base;
+        }
+        title = title.trim();
+        if (title.length() > 80) {
+            title = title.substring(0, 80);
+        }
+        s.title = title;
+        store.saveTitle(s.id, title);
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("side_of", id);
+        if (sourceTitle != null && !sourceTitle.isBlank()) {
+            meta.put("side_of_title", sourceTitle);
+        }
+        store.saveMeta(s.id, meta);
+        Map<String, Object> out = new LinkedHashMap<>(loop.snapshot(s));
+        out.put("side_of", id);
+        out.put("meta", meta);
+        return out;
     }
 
     @GetMapping(value = "/sessions/{id}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

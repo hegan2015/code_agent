@@ -115,6 +115,23 @@ export async function loadUsage() {
   const reads = sec('重复读取 TOP（读得越多越值得做摘要/台账）');
   (u.top_read_files || []).forEach((x) => reads.appendChild(row(x.path, x.reads + ' 次')));
 
+  const met = sec('运行指标（本进程，/api/metrics）');
+  try {
+    const m = await api('/metrics');
+    const sm = m.summary || {};
+    const f = (v, d = 0) => Number(v || 0).toFixed(d);
+    const ll = sm.llm_latency || {};
+    const ttft = sm.ttft || {};
+    const tl = sm.tool_latency || {};
+    met.appendChild(row('模型调用', (sm.llm_calls || 0) + ' 次 · 均延迟 ' + f(ll.avg_ms) + 'ms · TTFT p50 '
+      + f(ttft.p50_ms) + 'ms / p95 ' + f(ttft.p95_ms) + 'ms'));
+    met.appendChild(row('Token / 缓存', '入 ' + fmtM(sm.prompt_tokens) + ' · 出 ' + fmtM(sm.completion_tokens)
+      + ' · 缓存命中 ' + (sm.cache_hit_ratio == null ? '-' : (Number(sm.cache_hit_ratio) * 100).toFixed(1) + '%')));
+    met.appendChild(row('工具 / 压缩 / 熔断', (sm.tool_calls || 0) + ' 次 · 均 ' + f(tl.avg_ms) + 'ms · 压缩 '
+      + (sm.compactions || 0) + ' · 无进展预警 ' + (sm.no_progress_warns || 0) + ' / 熔断 '
+      + (sm.no_progress_blocks || 0)));
+  } catch (e) { met.appendChild(row('运行指标', '读取失败：' + e.message)); }
+
   const list = sec('会话明细（按金额降序）');
   (u.sessions || []).forEach((s) => {
     const r = el('div', 'mon-row');

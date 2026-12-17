@@ -102,7 +102,7 @@ QUERIES = [
                   "src/main/java/com/codeagent/agent/SystemPrompts.java"]},
 ]
 
-HIT_LINE = re.compile(r"^\s*\d+\.\s+([^\s:]+):(\d+)\s+\[")
+HIT_LINE = re.compile(r"^\s*\d+\.\s+([^\s:]+):(\d+)(?:-\d+)?\s+\[")
 
 
 def post_json(url, body, timeout=30):

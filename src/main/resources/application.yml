@@ -32,8 +32,15 @@ codeagent:
   compact-evict-ratio: 0.55
   compact-summary-ratio: 0.85
   compact-reject-ratio: 0.95
+  compact-adaptive: true
   approval-timeout-ms: 300000
   bash-timeout-ms: 120000
+  # 命令沙箱：off / auto（有 sandbox-exec 或 bwrap 则启用，否则退回宿主）/ require（不可用则拒绝执行）
+  sandbox-mode: ${CODEAGENT_SANDBOX_MODE:auto}
+  # 沙箱内是否允许联网（默认允许，装依赖/拉仓库需要）；false 时禁网
+  sandbox-allow-network: ${CODEAGENT_SANDBOX_ALLOW_NETWORK:true}
+  # 额外可写路径（逗号分隔，支持 ~）；默认仅工作区、临时目录与常见构建缓存（~/.m2、~/.npm、~/.cache 等）
+  sandbox-extra-writable: ${CODEAGENT_SANDBOX_EXTRA_WRITABLE:}
   active-soft-ms: 1800000
   active-hard-ms: 3600000
   max-worktrees: 5
@@ -61,6 +68,8 @@ codeagent:
   failure-memory-window-days: 30
   # 长期经验沉淀：把本轮通过的验证命令/失败归类写入项目记忆，跨会话通过记忆索引继承
   lesson-memory-enabled: true
+  # 可选 API 访问令牌（建议用环境变量注入，不进 argv/仓库）；留空=关闭鉴权，仅回环监听
+  auth-token: ${CODEAGENT_AUTH_TOKEN:}
   headless: false
   # 新建会话缺省权限模式：ASK=兜底询问 / AUTO=免兜底询问（deny 与高危仍生效）
   default-mode: ${CODEAGENT_DEFAULT_MODE:ASK}

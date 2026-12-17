@@ -25,9 +25,11 @@ public class BashTool implements Tool {
     private static final int OUTPUT_CAP = 30_000;
 
     private final AppProps props;
+    private final com.codeagent.sandbox.CommandSandbox sandbox;
 
     public BashTool(AppProps props) {
         this.props = props;
+        this.sandbox = new com.codeagent.sandbox.CommandSandbox(props);
     }
 
     @Override
@@ -70,7 +72,13 @@ public class BashTool implements Tool {
         if (!Files.isDirectory(cwd)) {
             return ToolResult.fail("cwd 不是目录：" + cwd);
         }
-        ProcessBuilder pb = new ProcessBuilder("sh", "-c", command);
+        com.codeagent.sandbox.CommandSandbox.Wrapped wrapped;
+        try {
+            wrapped = sandbox.wrap(List.of("sh", "-c", command), cwd, ctx.session.workspace);
+        } catch (IllegalStateException e) {
+            return ToolResult.fail(e.getMessage());
+        }
+        ProcessBuilder pb = new ProcessBuilder(wrapped.argv());
         pb.directory(cwd.toFile());
         pb.redirectErrorStream(false);
         Map<String, String> env = pb.environment();
@@ -80,7 +88,7 @@ public class BashTool implements Tool {
         boolean background = ReadFileTool.boolArg(args, "run_in_background", false);
         try {
             if (background) {
-                return startBackground(ctx.session, command, pb);
+                return startBackground(ctx.session, command, pb, wrapped);
             }
             long timeout = Math.min(600_000L, Math.max(1L,
                     ReadFileTool.intArg(args, "timeout_ms", (int) props.getBashTimeoutMs())));
@@ -109,6 +117,7 @@ public class BashTool implements Tool {
             String diag = com.codeagent.build.BuildOutputParser.render(
                     com.codeagent.build.BuildOutputParser.parse(out + "\n" + err));
             String body = "exit_code=" + code + "\n"
+                    + (wrapped.sandboxed() ? "sandbox=" + wrapped.backend() + "\n" : "")
                     + (diag.isEmpty() ? "" : diag + "\n")
                     + "--- stdout ---\n" + cap(out) + "\n--- stderr ---\n" + cap(err);
             return code == 0 ? ToolResult.ok(body) : new ToolResult(false, body);
@@ -117,7 +126,8 @@ public class BashTool implements Tool {
         }
     }
 
-    private ToolResult startBackground(AgentSession s, String command, ProcessBuilder pb) throws Exception {
+    private ToolResult startBackground(AgentSession s, String command, ProcessBuilder pb,
+                                       com.codeagent.sandbox.CommandSandbox.Wrapped wrapped) throws Exception {
         Path logs = Path.of(props.getHome(), "logs");
         Files.createDirectories(logs);
         String taskId = "task_" + UUID.randomUUID().toString().substring(0, 8);
@@ -139,7 +149,8 @@ public class BashTool implements Tool {
         });
         log.info("bash background start session={} task={} cwd={} log={}",
                 s.id, taskId, pb.directory(), logPath);
-        return ToolResult.ok("已后台启动 " + taskId + "，输出落 " + logPath + "。用 TaskOutput 取结果、TaskStop 终止。");
+        return ToolResult.ok("已后台启动 " + taskId + "，输出落 " + logPath + "。用 TaskOutput 取结果、TaskStop 终止。"
+                + (wrapped.sandboxed() ? "（sandbox=" + wrapped.backend() + "）" : ""));
     }
 
     static void destroyTree(Process proc) {

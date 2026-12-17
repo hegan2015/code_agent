@@ -346,6 +346,10 @@ export async function tuningSection(g, gs) {
   const enRow = el('div', 'gear-row');
   enRow.append(el('span', 'gear-mini', '自动压缩'), en);
   sec.appendChild(enRow);
+  const ad = el('input'); ad.type = 'checkbox'; ad.checked = compact.adaptive !== false;
+  const adRow = el('div', 'gear-row');
+  adRow.append(el('span', 'gear-mini', '阈值自适应（按缓存命中率/窗口压力/累计花费微调）'), ad);
+  sec.appendChild(adRow);
   const ev = el('input', 'gear-input'); ev.type = 'number'; ev.step = '0.05'; ev.placeholder = 'evict_ratio 0.5~0.95';
   ev.value = compact.evict_ratio != null ? compact.evict_ratio : '';
   const su = el('input', 'gear-input'); su.type = 'number'; su.step = '0.05'; su.placeholder = 'summary_ratio 0.5~0.95';
@@ -355,7 +359,7 @@ export async function tuningSection(g, gs) {
   sec.appendChild(r2);
   const saveC = el('button', 'ghost mini', '保存压缩设置');
   saveC.onclick = async () => {
-    const c = { enabled: en.checked };
+    const c = { enabled: en.checked, adaptive: ad.checked };
     if (ev.value !== '') c.evict_ratio = Number(ev.value);
     if (su.value !== '') c.summary_ratio = Number(su.value);
     try {
@@ -364,7 +368,7 @@ export async function tuningSection(g, gs) {
     } catch (e) { row('error', '设置失败', e.message); }
   };
   sec.appendChild(saveC);
-  sec.appendChild(el('div', 'gear-mini', '阈值留空用默认；增量摘要自动合并上一轮摘要。'));
+  sec.appendChild(el('div', 'gear-mini', '阈值留空用默认；增量摘要自动合并上一轮摘要；自适应开启后暖缓存推迟驱逐、冷缓存提前驱逐。'));
   g.appendChild(sec);
 
   const sec2 = el('div', 'gear-sec');
@@ -457,6 +461,149 @@ export async function tuningSection(g, gs) {
     } catch (e) { lspLine.textContent = 'LSP 状态读取失败：' + e.message; }
   })();
 }
+/* ── 记忆治理（用户级 + 项目级：查看 / 编辑 / 新建 / 删除） ── */
+export async function memorySection(g) {
+  const sec = el('div', 'gear-sec');
+  sec.appendChild(el('div', 'gear-label', '记忆（跨会话，用户级 + 项目级）'));
+  const meta = el('div', 'gear-mini', '读取中…');
+  const bar = el('div', 'gear-row');
+  const scopeSel = el('select', 'gear-select');
+  [['', '全部'], ['user', '用户级'], ['project', '项目级']].forEach(([v, t]) => {
+    const o = el('option', null, t); o.value = v; scopeSel.appendChild(o);
+  });
+  const qInput = el('input', 'gear-input'); qInput.placeholder = '搜索标题/正文';
+  bar.append(scopeSel, qInput);
+  const listBox = el('div', 'model-list');
+  const form = el('div', 'model-form hidden');
+  const fScope = el('select', 'gear-select');
+  [['project', '项目级'], ['user', '用户级']].forEach(([v, t]) => {
+    const o = el('option', null, t); o.value = v; fScope.appendChild(o);
+  });
+  const fTitle = el('input', 'gear-input'); fTitle.placeholder = '标题（如：构建命令约定）';
+  const fType = el('input', 'gear-input'); fType.placeholder = 'type（如 经验 / 约束 / user / note）';
+  const fBody = el('textarea', 'gear-ta'); fBody.rows = 6; fBody.placeholder = '记忆正文（Markdown）；改动下一轮注入生效';
+  form.appendChild(mkRow2('层级', fScope));
+  form.appendChild(mkRow2('标题', fTitle));
+  form.appendChild(mkRow2('类型', fType));
+  form.appendChild(el('div', 'gear-mini', '正文'));
+  form.appendChild(fBody);
+  const btns = el('div', 'gear-row');
+  const save = el('button', 'ghost mini', '保存记忆');
+  const cancel = el('button', 'ghost mini', '取消');
+  btns.append(save, cancel);
+  form.appendChild(btns);
+  cancel.onclick = () => form.classList.add('hidden');
+
+  let entries = [];
+  let editing = null;
+  const query = () => {
+    const p = new URLSearchParams();
+    if (S.id) p.set('session_id', S.id);
+    if (scopeSel.value) p.set('scope', scopeSel.value);
+    if (qInput.value.trim()) p.set('q', qInput.value.trim());
+    const qs = p.toString();
+    return '/memory' + (qs ? '?' + qs : '');
+  };
+  const load = async () => {
+    const data = await api(query());
+    entries = data.entries || [];
+    meta.textContent = '共 ' + entries.length + ' 条 · 用户级 ' + (data.user_dir || '')
+      + ' · 项目级 ' + (data.project_dir || '');
+  };
+  const renderList = () => {
+    listBox.textContent = '';
+    if (!entries.length) listBox.appendChild(el('div', 'gear-mini', '暂无记忆（模型可用 Remember 写入，或点下方新建）'));
+    entries.forEach((e) => {
+      const r = el('div', 'gear-row model-row');
+      const info = el('span', 'model-info', (e.scope === 'user' ? '[用户] ' : '[项目] ') + e.title
+        + (e.type ? ' · ' + e.type : '') + (e.written_at ? ' · ' + e.written_at : '')
+        + ' · ' + e.name + '.md · ' + (e.size || 0) + 'B');
+      info.title = e.name + '.md';
+      r.appendChild(info);
+      const ed = el('button', 'ghost mini', '编辑');
+      ed.onclick = () => openForm(e);
+      const del = el('button', 'ghost mini', '删除');
+      del.onclick = async () => {
+        if (!confirm('删除记忆 ' + e.name + '（' + (e.scope === 'user' ? '用户级' : '项目级') + '）？')) return;
+        try {
+          const p = new URLSearchParams();
+          if (S.id) p.set('session_id', S.id);
+          const qs = p.toString();
+          await api('/memory/' + e.scope + '/' + encodeURIComponent(e.name + '.md') + (qs ? '?' + qs : ''), { method: 'DELETE' });
+          await load(); renderList();
+          row('system', '记忆', '已删除 ' + e.name);
+        } catch (err) { row('error', '记忆删除失败', err.message); }
+      };
+      r.append(ed, del);
+      listBox.appendChild(r);
+    });
+  };
+  const openForm = async (e) => {
+    editing = e || null;
+    form.classList.remove('hidden');
+    if (!e) {
+      fScope.disabled = false;
+      fScope.value = scopeSel.value === 'user' ? 'user' : 'project';
+      fTitle.value = ''; fTitle.disabled = false; fType.value = ''; fBody.value = '';
+      fTitle.focus();
+      return;
+    }
+    fScope.disabled = true;
+    fScope.value = e.scope;
+    fTitle.value = e.title || '';
+    fTitle.disabled = false;
+    fType.value = e.type || '';
+    fBody.value = '';
+    try {
+      const p = new URLSearchParams();
+      if (S.id) p.set('session_id', S.id);
+      const qs = p.toString();
+      const d = await api('/memory/' + e.scope + '/' + encodeURIComponent(e.name + '.md') + (qs ? '?' + qs : ''));
+      fTitle.value = d.title || '';
+      fType.value = d.type || '';
+      fBody.value = d.body || '';
+      fBody.focus();
+    } catch (err) { row('error', '记忆读取失败', err.message); }
+  };
+  save.onclick = async () => {
+    const title = fTitle.value.trim();
+    const type = fType.value.trim();
+    const body = fBody.value.trim();
+    if (!title || !body) { row('error', '记忆保存失败', '标题与正文均为必填'); return; }
+    try {
+      if (editing) {
+        const p = new URLSearchParams();
+        if (S.id) p.set('session_id', S.id);
+        const qs = p.toString();
+        await api('/memory/' + editing.scope + '/' + encodeURIComponent(editing.name + '.md') + (qs ? '?' + qs : ''), {
+          method: 'PUT',
+          body: JSON.stringify({ title, type, body, session_id: S.id || null }),
+        });
+      } else {
+        await api('/memory', {
+          method: 'POST',
+          body: JSON.stringify({ scope: fScope.value, title, type, body, session_id: S.id || null }),
+        });
+      }
+      await load();
+      form.classList.add('hidden');
+      editing = null;
+      renderList();
+      row('system', '记忆', '已保存：' + title);
+    } catch (err) { row('error', '记忆保存失败', err.message); }
+  };
+  const addBtn = el('button', 'ghost mini', '＋ 新建记忆');
+  addBtn.onclick = () => openForm(null);
+  scopeSel.onchange = async () => { try { await load(); renderList(); } catch (e) { row('error', '记忆加载失败', e.message); } };
+  let qTimer = null;
+  qInput.oninput = () => { clearTimeout(qTimer); qTimer = setTimeout(async () => { try { await load(); renderList(); } catch (e) { /* ignore */ } }, 250); };
+  sec.append(meta, bar, listBox, addBtn, form);
+  sec.appendChild(el('div', 'gear-mini', '记忆与 MemoryService 注入同源：总览每轮注入，正文由 MemorySearch 按需检索；编辑/删除下一轮生效。'));
+  g.appendChild(sec);
+  try { await load(); renderList(); }
+  catch (e) { meta.textContent = '记忆加载失败：' + e.message; }
+}
+
 export function mkRow2(label, node) {
   const r = el('div', 'gear-row');
   r.appendChild(el('span', 'gear-mini model-flabel', label));
@@ -481,6 +628,7 @@ export async function toggleGear() {
   loading.remove();
   await modelSection(g);
   await tuningSection(g, gs);
+  await memorySection(g);
   if (!S.id) {
     g.appendChild(el('div', 'gear-note', '会话设置需先开始会话。'));
     return;

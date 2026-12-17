@@ -40,6 +40,13 @@ public class ToolExecutor {
     private final HookBus hooks;
     private final CheckpointService checkpoints;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    private volatile com.codeagent.observability.MetricsRegistry metrics;
+
+    /** 可选：进程内指标注册表；单测直接 new 时可为 null。 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMetrics(com.codeagent.observability.MetricsRegistry metrics) {
+        this.metrics = metrics;
+    }
 
     /** 只有内容型写工具做写前快照；Bash 等副作用路径不在回退范围内。 */
     private static final Set<String> SNAPSHOT_TOOLS = Set.of("WriteFile", "EditFile");
@@ -59,6 +66,56 @@ public class ToolExecutor {
 
     public ToolResult execute(AgentSession session, ToolContext ctx, ToolCall call, int round,
                               AgentEventListener listener) {
+        String key = call.id == null || call.id.isBlank() ? null : call.id;
+        if (key != null) {
+            AgentSession.ReplayedTool prior = session.replayedTools.get(key);
+            if (prior != null) {
+                return replay(session, listener, call, round, prior);
+            }
+            if (!session.inFlightToolCalls.add(key)) {
+                return fail(session, listener, call, round, System.nanoTime(), ErrorCode.E_TOOL_EXEC,
+                        "重复的并发工具调用（tool_call_id=" + key + "）正在执行，已跳过本次重复执行。");
+            }
+        }
+        try {
+            ToolResult r = executeOnce(session, ctx, call, round, listener);
+            if (key != null && r != null) {
+                session.replayedTools.put(key, new AgentSession.ReplayedTool(
+                        r.ok, r.text, r.truncated, r.change, r.changes, r.images));
+            }
+            return r;
+        } finally {
+            if (key != null) {
+                session.inFlightToolCalls.remove(key);
+            }
+        }
+    }
+
+    /** 幂等重放：同 tool_call_id 已执行过则直接返回首次结果并标注，不重复产生副作用。 */
+    private ToolResult replay(AgentSession session, AgentEventListener listener, ToolCall call, int round,
+                              AgentSession.ReplayedTool prior) {
+        String text = "[幂等重放] tool_call_id=" + call.id + " 已执行过，未重复执行；以下为首次结果。\n"
+                + (prior.text() == null ? "" : prior.text());
+        ToolResult r = new ToolResult(prior.ok(), text);
+        r.truncated = prior.truncated();
+        r.change = prior.change();
+        r.changes = prior.changes();
+        r.images = prior.images();
+        Map<String, Object> tr = new LinkedHashMap<>();
+        tr.put("round", round);
+        tr.put("tool_use_id", call.id);
+        tr.put("ok", r.ok);
+        tr.put("text", r.text);
+        tr.put("duration_ms", 0L);
+        tr.put("truncated", r.truncated);
+        tr.put("warnings", List.of());
+        tr.put("replayed", true);
+        emit(listener, "tool_result", tr);
+        return r;
+    }
+
+    private ToolResult executeOnce(AgentSession session, ToolContext ctx, ToolCall call, int round,
+                                   AgentEventListener listener) {
         long start = System.nanoTime();
         Tool tool = registry.find(ctx, call.name);
         if (tool == null) {
@@ -119,13 +176,17 @@ public class ToolExecutor {
                 result = future.get(timeout, TimeUnit.MILLISECONDS);
             } catch (TimeoutException e) {
                 future.cancel(true);
+                markUnknown(session, call);
                 return fail(session, listener, call, round, start, ErrorCode.E_TOOL_TIMEOUT,
-                        "工具执行超时（" + timeout + "ms）：" + tool.name() + "。长任务请改后台执行。");
+                        "工具执行超时（" + timeout + "ms）：" + tool.name()
+                                + "。副作用状态未知（结果未知），重试前先核实现状；长任务请改后台执行。");
             }
         } catch (Exception e) {
             Throwable cause = e.getCause() == null ? e : e.getCause();
+            markUnknown(session, call);
             return fail(session, listener, call, round, start, ErrorCode.E_TOOL_EXEC,
-                    "工具执行异常：" + cause.getMessage() + "。请检查参数与现状后重试，或换方案。");
+                    "工具执行异常：" + cause.getMessage()
+                            + "。副作用状态未知（结果未知），请先核实现状再决定是否重试，或换方案。");
         }
         if (result == null) {
             result = ToolResult.fail("工具未返回结果：" + tool.name());
@@ -156,6 +217,7 @@ public class ToolExecutor {
         }
 
         long duration = (System.nanoTime() - start) / 1_000_000L;
+        recordMetrics(tool.name(), result.ok, duration);
         log.info("tool session={} name={} round={} ok={} duration_ms={} text_len={} truncated={}",
                 session.id, tool.name(), round, result.ok, duration,
                 result.text == null ? 0 : result.text.length(), result.truncated);
@@ -212,6 +274,12 @@ public class ToolExecutor {
         return result;
     }
 
+    private static void markUnknown(AgentSession session, ToolCall call) {
+        if (call.id != null && !call.id.isBlank()) {
+            session.unknownToolCalls.add(call.id);
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private String validateArgs(Tool tool, Map<String, Object> args) {
         Map<String, Object> spec = tool.spec();
@@ -263,12 +331,14 @@ public class ToolExecutor {
 
     private ToolResult fail(AgentSession session, AgentEventListener listener, ToolCall call, int round,
                             long start, ErrorCode code, String message) {
+        long durationMs = (System.nanoTime() - start) / 1_000_000L;
+        recordMetrics(call.name, false, durationMs);
         Map<String, Object> err = new LinkedHashMap<>();
         err.put("code", code.name());
         err.put("message", message);
         err.put("recoverable", code.recoverable());
         log.warn("tool fail session={} name={} round={} code={} duration_ms={} msg={}",
-                session.id, call.name, round, code.name(), (System.nanoTime() - start) / 1_000_000L,
+                session.id, call.name, round, code.name(), durationMs,
                 brief(message));
         emit(listener, "error", err);
         ToolResult r = ToolResult.fail(message);
@@ -277,10 +347,19 @@ public class ToolExecutor {
         tr.put("tool_use_id", call.id);
         tr.put("ok", false);
         tr.put("text", message);
-        tr.put("duration_ms", (System.nanoTime() - start) / 1_000_000L);
+        tr.put("duration_ms", durationMs);
         tr.put("truncated", false);
         emit(listener, "tool_result", tr);
         return r;
+    }
+
+    private void recordMetrics(String toolName, boolean ok, long durationMs) {
+        com.codeagent.observability.MetricsRegistry m = metrics;
+        if (m == null) {
+            return;
+        }
+        m.inc("tool.calls", "tool", toolName, "ok", String.valueOf(ok));
+        m.observeMs("tool.duration_ms", durationMs, "tool", toolName);
     }
 
     private static String brief(String s) {

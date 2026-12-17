@@ -7,12 +7,16 @@ cd "$(dirname "$0")/.."
 BASE="${CODEAGENT_BASE:-http://localhost:8115}"
 MIN="${BENCH_MIN_PASS:-0.60}"
 REPEAT="${BENCH_REPEAT:-1}"
+TURN_MODEL="${TURN_MODEL-local-stub}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="reports/ab-ci-${STAMP}.json"
 mkdir -p reports
 
 echo "AB 基线：base=${BASE} repeat=${REPEAT} min_pass=${MIN}"
 python3 scripts/ab_bench.py --base "${BASE}" --models auto --repeat "${REPEAT}" --out "${OUT}" || true
+
+echo "收尾轮回归：turn_bench model=${TURN_MODEL:-auto}"
+python3 scripts/turn_bench.py --base "${BASE}" --model "${TURN_MODEL}"
 
 python3 - "${OUT}" "${MIN}" <<'PY'
 import json, sys

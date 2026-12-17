@@ -76,8 +76,50 @@ LOCATE_TASKS = [
      "mentions": ["HookBus.java"]},
     {"id": "checkpoint", "prompt": "每轮文件改动快照与回滚实现在哪个文件？给出路径。",
      "mentions": ["CheckpointService.java"]},
-    {"id": "api", "prompt": "HTTP/SSE 接口（会话、消息、审批、模型 CRUD）的控制器在哪个文件？给出路径。",
-     "mentions": ["ApiController.java"]},
+    {"id": "api", "prompt": "HTTP/SSE 会话接口（会话、消息、审批）与模型配置接口的控制器分别在哪个文件？给出路径。",
+     "mentions": ["SessionController.java", "SettingsController.java"]},
+    {"id": "sandbox", "prompt": "Bash 命令沙箱在哪实现、macOS 用什么系统后端？给出文件路径。",
+     "mentions": ["CommandSandbox.java"]},
+    {"id": "metrics", "prompt": "进程内结构化指标注册表与 /api/metrics 暴露实现在哪两个文件？给出路径。",
+     "mentions": ["MetricsRegistry.java", "MetricsController.java"]},
+    {"id": "memory-api", "prompt": "记忆治理的 REST 接口与设置页的记忆管理前端分别在哪两个文件？给出路径。",
+     "mentions": ["MemoryController.java", "settings.js"]},
+    {"id": "compaction-planner", "prompt": "上下文压缩阈值配置与淘汰/摘要规划器在哪个文件？给出路径。",
+     "mentions": ["CompactionPlanner.java", "CompactSettings.java"]},
+    {"id": "rerank", "prompt": "语义检索结果在 RRF 融合之后的本地 rerank 特征加权实现在哪个文件？给出路径。",
+     "mentions": ["LocalReranker.java", "SemanticSearchTool.java"]},
+    {"id": "watcher", "prompt": "用 WatchService 监听工作区文件变化、让索引增量失效的实现在哪个文件？给出路径。",
+     "mentions": ["WorkspaceWatcher.java"]},
+    {"id": "settings-store", "prompt": "用户级/项目级分段 settings 的读写存储实现在哪个文件？给出路径。",
+     "mentions": ["SettingsStore.java"]},
+    {"id": "model-catalog", "prompt": "模型目录（供应商、上下文窗口、缓存风格）定义在哪个文件？给出路径。",
+     "mentions": ["ModelCatalog.java"]},
+    {"id": "model-ledger", "prompt": "跨会话模型成本台账（用于 auto 路由排序）在哪个文件？给出路径。",
+     "mentions": ["ModelLedger.java"]},
+    {"id": "distill", "prompt": "会话蒸馏出的历史修复经验如何存储与检索？给出文件路径。",
+     "mentions": ["DistillStore.java"]},
+    {"id": "failure-memory", "prompt": "跨会话失败模式记忆在哪个文件实现？给出路径。",
+     "mentions": ["FailureMemory.java"]},
+    {"id": "convergence", "prompt": "主循环的无进展检测与熔断守卫在哪个文件？给出路径。",
+     "mentions": ["ConvergenceGuard.java"]},
+    {"id": "turn-budget", "prompt": "单轮软预算（成本/轮次/token）守卫在哪个文件？给出路径。",
+     "mentions": ["TurnBudgetGuard.java"]},
+    {"id": "file-controller", "prompt": "工作区文件读写与目录浏览的 REST 控制器在哪个文件？给出路径。",
+     "mentions": ["FileController.java"]},
+    {"id": "settings-controller", "prompt": "设置页读写与模型配置校验的 REST 控制器在哪个文件？给出路径。",
+     "mentions": ["SettingsController.java"]},
+    {"id": "summary-invoker", "prompt": "上下文摘要压缩时调用模型生成摘要的实现在哪个文件？给出路径。",
+     "mentions": ["SummaryInvoker.java"]},
+    {"id": "tool-registry", "prompt": "内置工具注册与工具清单构建在哪个文件？给出路径。",
+     "mentions": ["ToolRegistry.java"]},
+    {"id": "history-rewriter", "prompt": "压缩后消息历史重写在哪个文件？给出路径。",
+     "mentions": ["HistoryRewriter.java"]},
+    {"id": "project-rules", "prompt": "项目规则（如 AGENTS.md）的加载实现在哪个文件？给出路径。",
+     "mentions": ["ProjectRules.java"]},
+    {"id": "usage-service", "prompt": "用量汇总统计服务在哪个文件？给出路径。",
+     "mentions": ["UsageService.java"]},
+    {"id": "session-controller", "prompt": "会话 REST/SSE 控制器在哪个文件？给出路径。",
+     "mentions": ["SessionController.java"]},
 ]
 
 # ------------------------------------------------------------------ 改码任务
@@ -151,6 +193,141 @@ print(f"{area(3):.2f}")
 }
 """},
         "commands": [["sh", "-c", "! grep -rn 'calc' src && javac -d out src/*.java && java -cp out Main | grep -qx OK"]],
+    },
+    {
+        "id": "python-unique-words",
+        "prompt": "stats.py 的 unique_words 应返回去重并排序后的单词列表（小写、忽略空串），当前实现有误。修复后运行自测。",
+        "fixture": {
+            "stats.py": """def unique_words(text):
+    return text.lower().split()
+
+
+print(",".join(unique_words("B a b A")))
+"""},
+        "commands": [["sh", "-c", "python3 stats.py | grep -qx 'a,b'"]],
+    },
+    {
+        "id": "python-pagination",
+        "prompt": "paging.py 的 page(items, size, n) 应返回第 n 页（从 0 开始）的内容，当前切片有误。修复后运行自测。",
+        "fixture": {
+            "paging.py": """def page(items, size, n):
+    return items[n:n + size]
+
+
+data = list(range(1, 8))
+print(page(data, 3, 0), page(data, 3, 2))
+"""},
+        "commands": [["sh", "-c", "python3 paging.py | grep -qx '\\[1, 2, 3\\] \\[7\\]'"]],
+    },
+    {
+        "id": "python-fizzbuzz",
+        "prompt": "fizz.py 的 fizzbuzz 对同时是 3 和 5 倍数的数应返回 FizzBuzz，当前分支顺序有误。修复后运行自测。",
+        "fixture": {
+            "fizz.py": """def fizzbuzz(n):
+    if n % 3 == 0:
+        return "Fizz"
+    if n % 5 == 0:
+        return "Buzz"
+    if n % 3 == 0 and n % 5 == 0:
+        return "FizzBuzz"
+    return str(n)
+
+
+print(fizzbuzz(15), fizzbuzz(3), fizzbuzz(5), fizzbuzz(7))
+"""},
+        "commands": [["sh", "-c", "python3 fizz.py | grep -qx 'FizzBuzz Fizz Buzz 7'"]],
+    },
+    {
+        "id": "java-max-negative",
+        "prompt": "Max.max 应返回数组中的最大值（数组可能全为负数），当前实现有误。修复后运行自测。",
+        "fixture": {
+            "src/Max.java": """public class Max {
+    public static void main(String[] args) {
+        System.out.println(max(new int[]{-5, -2, -9}) == -2 ? "OK" : "FAIL");
+    }
+
+    static int max(int[] xs) {
+        int best = 0;
+        for (int x : xs) {
+            if (x > best) {
+                best = x;
+            }
+        }
+        return best;
+    }
+}
+"""},
+        "commands": [["sh", "-c", "javac -d out src/Max.java && java -cp out Max | grep -qx OK"]],
+    },
+    {
+        "id": "java-grade-boundary",
+        "prompt": "Grade.letter 的及格线应为 >= 60 返回 'P'，否则 'F'；当前边界比较写错了。修复后运行自测。",
+        "fixture": {
+            "src/Grade.java": """public class Grade {
+    public static void main(String[] args) {
+        System.out.println(letter(60) == 'P' && letter(59) == 'F' ? "OK" : "FAIL");
+    }
+
+    static char letter(int score) {
+        return score > 60 ? 'P' : 'F';
+    }
+}
+"""},
+        "commands": [["sh", "-c", "javac -d out src/Grade.java && java -cp out Grade | grep -qx OK"]],
+    },
+    {
+        "id": "java-reverse-string",
+        "prompt": "StrRev.reverse 应返回输入字符串的逆序，当前方法返回了原串。修复后运行自测。",
+        "fixture": {
+            "src/StrRev.java": """public class StrRev {
+    public static void main(String[] args) {
+        System.out.println(reverse("abc").equals("cba") ? "OK" : "FAIL");
+    }
+
+    static String reverse(String s) {
+        return new StringBuilder(s).toString();
+    }
+}
+"""},
+        "commands": [["sh", "-c", "javac -d out src/StrRev.java && java -cp out StrRev | grep -qx OK"]],
+    },
+    {
+        "id": "java-count-vowels",
+        "prompt": "Vowels.count 统计元音字母（不区分大小写），当前对大写字母处理有误。修复后运行自测。",
+        "fixture": {
+            "src/Vowels.java": """public class Vowels {
+    public static void main(String[] args) {
+        System.out.println(count("AEIOU") == 5 && count("Hello World") == 3 ? "OK" : "FAIL");
+    }
+
+    static int count(String s) {
+        int n = 0;
+        for (char c : s.toCharArray()) {
+            if ("aeiou".indexOf(c) >= 0) {
+                n++;
+            }
+        }
+        return n;
+    }
+}
+"""},
+        "commands": [["sh", "-c", "javac -d out src/Vowels.java && java -cp out Vowels | grep -qx OK"]],
+    },
+    {
+        "id": "java-clamp",
+        "prompt": "Clamp.clamp 应把 x 限制在 [lo, hi] 区间内，当前只截了上界。修复后运行自测。",
+        "fixture": {
+            "src/Clamp.java": """public class Clamp {
+    public static void main(String[] args) {
+        System.out.println(clamp(15, 0, 10) == 10 && clamp(-1, 0, 10) == 0 && clamp(5, 0, 10) == 5 ? "OK" : "FAIL");
+    }
+
+    static int clamp(int x, int lo, int hi) {
+        return Math.min(x, hi);
+    }
+}
+"""},
+        "commands": [["sh", "-c", "javac -d out src/Clamp.java && java -cp out Clamp | grep -qx OK"]],
     },
 ]
 
@@ -531,8 +708,11 @@ def _ratio(rs, pred=lambda r: r["pass"]):
 def summarize(rows, models):
     lines = ["| 指标 | " + " | ".join(models) + " |", "|---" * (len(models) + 1) + "|"]
     metrics = [("通过率", lambda rs: _ratio(rs)),
+               ("pass@1", lambda rs: _ratio([r for r in rs if r["repeat"] == 1])),
                ("编辑 pass@1", lambda rs: _ratio([r for r in rs if r["kind"] == "edit" and r["repeat"] == 1])),
                ("定位通过率", lambda rs: _ratio([r for r in rs if r["kind"] == "locate"])),
+               ("每成功任务成本", lambda rs: "-" if not any(r["pass"] for r in rs) else
+                f"{sum(r['cost'] for r in rs) / sum(1 for r in rs if r['pass']):.4f}"),
                ("引用直证", lambda rs: "-" if not any(r["cites"] for r in rs) else
                 f"{sum(r['cites'] - r['cite_bad'] for r in rs)}/{sum(r['cites'] for r in rs)}"),
                ("平均工具数", lambda rs: f"{sum(r['tools'] for r in rs) / len(rs):.1f}"),

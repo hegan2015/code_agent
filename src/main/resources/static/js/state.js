@@ -10,6 +10,18 @@ if (__PROBE && window.PerformanceObserver) {
 }
 
 export const $ = (id) => document.getElementById(id);
+/* 可选 API 令牌：从 ?token= 捕获存入 sessionStorage，之后同源 fetch 自动带 Authorization；SSE 由 sse.js 拼 ?token= */
+const _qsToken = new URLSearchParams(location.search).get('token');
+if (_qsToken) sessionStorage.setItem('codeagent_token', _qsToken);
+export const authToken = () => sessionStorage.getItem('codeagent_token') || '';
+const _nativeFetch = window.fetch.bind(window);
+window.fetch = (url, opts) => {
+  const t = authToken();
+  if (!t) return _nativeFetch(url, opts);
+  const o = Object.assign({}, opts);
+  o.headers = Object.assign({}, o.headers || {}, { Authorization: 'Bearer ' + t });
+  return _nativeFetch(url, o);
+};
 export const stream = $('stream');
 export const input = $('input');
 export const suggest = $('suggest');

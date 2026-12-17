@@ -4,6 +4,7 @@
 用法（后端已在 8104 运行时）：
     python3 scripts/turn_bench.py
     python3 scripts/turn_bench.py --base http://localhost:8104 --scenario report
+    python3 scripts/turn_bench.py --base http://localhost:8115 --model local-stub   # 无真实 Key 的 CI
 退出码非 0 表示有场景超出预算或未按预期收敛。
 """
 import argparse
@@ -67,11 +68,14 @@ def run_turn(base, sid, text):
     return tools, result or {}
 
 
-def scenario(base, name, text, budget, dirty=False, max_rounds=12):
+def scenario(base, name, text, budget, dirty=False, max_rounds=12, model=""):
     repo = make_repo(dirty)
     sid = None
     try:
-        sid = post_json(f"{base}/api/sessions", {"workspace": str(repo), "mode": "auto"})["session_id"]
+        body = {"workspace": str(repo), "mode": "auto"}
+        if model:
+            body["model"] = model
+        sid = post_json(f"{base}/api/sessions", body)["session_id"]
         tools, result = run_turn(base, sid, text)
         ok = tools <= budget and not (result.get("blocked") is True)
         status = "PASS" if ok else "FAIL"
@@ -99,12 +103,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://localhost:8104")
     ap.add_argument("--scenario", choices=sorted(SCENARIOS) + ["all"], default="all")
+    ap.add_argument("--model", default="",
+                    help="会话模型；CI 无真实 Key 时传 local-stub（需后端用 --codeagent.model=local-stub 或直接指定）")
     a = ap.parse_args()
     names = sorted(SCENARIOS) if a.scenario == "all" else [a.scenario]
     results = []
     for n in names:
         text, budget, dirty = SCENARIOS[n]
-        results.append(scenario(a.base, n, text, budget, dirty))
+        results.append(scenario(a.base, n, text, budget, dirty, model=a.model))
     sys.exit(0 if all(results) else 1)
 
 

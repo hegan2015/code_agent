@@ -4,11 +4,11 @@
 
 产品默认模型为 **`deepseek-flash`**（真实 OpenAI 兼容模型，需要 Key 与外网）；`local-stub` 是隐藏的**确定性本地桩，不是真 LLM**，用于零依赖、免 Key 的离线演示和自动化验收。
 
-> **当前状态：P0 / P1 / P2 的 13 项内核能力，以及会话监控、联网搜索、网页正文抓取、变更闭环、计划确认、本轮步骤、项目规则、浏览器工具、会话级工作树隔离、任务台账、客户端秒开与续传、方案选型提问卡 12 项增量能力均已实现（F01-F25）。** 最新核心验收：104 项，PASS 101 / FAIL 0 / SKIP 3；变更闭环等 34 项交互另有隔离 Chrome 复验（另含执行中 8 项），本批单测 10 项；会话级隔离批次单测 61/61 全绿，智能性增强批次（结构化诊断、影响面、测试映射、检索基准、规格确认卡、子 Agent 回执核对）后全量单测 168/168 全绿；结构感知分块、类型感知影响面、AUTO 自动验收、子 Agent 回执失败自动修复、提示型事件时间线渲染、评测失败归因/抖动分析批次后全量单测 173/173 全绿，另作隔离实例 API E2E 与真实 Chrome 复验；**智能增强 18 项（F26-F28）四批完成后全量单测 198/198 全绿**，含 RRF 检索融合、符号上下文、模块地图、压缩证据锚点、AUTO 验收修复环、写前基线、验收契约闭环、子 Agent 引用直证、并行探索、修复路由、模型重试、PLAN 三件套、评测断言扩展、LSP CodeIntel、RenameSymbol、会话蒸馏；**确认打扰优化批次（ANALYZE 意图、规格卡收紧、提问卡限流、90s 首选项超时、计划卡抑制、`result.confirm` 打扰度指标）后全量单测 201/201 全绿，并按新规放宽 AUTO 生成目录清理与 `./mvnw` 构建包装器审批。** 最新批次：**对齐 Qoder 六项智能化优化**（记忆两段式注入、chunk 级 RRF、ripgrep 快路径、验收证据复用、按意图裁剪工具表、团队最短交付路径）与**原生客户端图片粘贴**已交付；**P2 三项**（多模态图片全链路接通、LSP didChange 增量同步、wiki-plan 知识预干预）完成后**全量单测 246/246 全绿（45 套件，0 失败 0 跳过）**，另作隔离实例冒烟 2/2、图片 wire 报文与权威事实注入实测。**上下文预算校准与附图回显批次**（图片按固定 token 估算 + 压缩阈值窗口口径修正、附图落盘回显、双端端内放大）后全量单测 **255 项（46 套件，254 通过 / 1 跳过 / 0 失败）**。**智能性 / 经济性 11 项补齐批次**（Bash 结果即时摘要、已读文件台账、淘汰改为轻量摘要、事前单轮成本预估、跨会话用量面板、`/effort` 思考强度、重检索委派提示、索引 / 百科 / LSP 状态接口与设置面板、auto 路由透明化）后全量单测 **268 项（49 套件，267 通过 / 1 跳过 / 0 失败）**。**12-12 原生端对齐批次**（「诊断」页签、设置→embedding 配置、时间线 `cost_estimate` 预估行、DashScope `text-embedding-v4` 索引实测重建、重建期状态查询不阻塞）后全量单测 **271 项 0 失败（50 套件，270 通过 / 1 跳过）**。**智能性 9 项深化批次**（收尾自审 critic pass、失败回滚建议、歧义检测前置澄清、长期经验沉淀、证据预取增强、模型级联/第二意见、计划质量评审、自适应提示裁剪、验证命令推断增强）完成后全量单测 **418 项（0 失败 / 1 跳过）**，离线打包成功。
+> **当前状态（2026-12-17）**：P0/P1/P2 内核能力与后续增量（F01-F38）均已落地，并有对应单测、隔离实例 API 实测或真实浏览器复验；逐项依据见 [docs/功能说明.md](docs/功能说明.md) 与 [docs/详细设计.md](docs/详细设计.md)，本文档不写死测试计数以免漂移。近期批次覆盖：记忆治理面（`/api/memory`）、结构化可观测指标（`/api/metrics` 与 Prometheus）、命令沙箱、检索收尾（本地 rerank、WorkspaceWatcher、C/C++ 结构分块）、评测扩容（`turn_bench` 纳入 `bench_ci`、`ab_bench` 增加 pass@1 与每成功任务成本）、压缩阈值自适应、Anthropic 4 断点与 Gemini 显式缓存、侧栏活动日期分组/拖拽排序/归档派生 Side task、工具幂等重放与可选 API 令牌鉴权。**已知限制（如实标注）**：Gemini 显式缓存与 `extra_body.google.cached_content` 协议仅经本地模拟 `cachedContents` 服务单测验证，未用真实 Key 实测；`turn_bench`/`ab_bench` 的 CI 链路以 local-stub 验证，真实模型指标需配置 Key 后手动重跑；命令沙箱是系统级轻量包装（macOS sandbox-exec / Linux bwrap，不可用时可回退），不是容器/gVisor 级强隔离。
 
 ---
 
-## 1 优化历程（2026-11-27 ～ 12-16，共 135 个提交）
+## 1 优化历程（2026-11-27 ～ 12-17）
 
 ### 阶段一：从设计到可用（11-27 ～ 11-29）
 
@@ -51,6 +51,8 @@
 | 12-12 | **智能性 / 经济性 11 项补齐**（基于 10 会话 / 4,983 轮 / ¥96.62 的真实用量归因）：经济性——Bash 大输出**执行期即时摘要**（首 30 + 尾 15 行 + 错误行，失败输出不摘要）、已读文件台账（路径 / 行数 / 内容哈希 / 轮次，压缩丢弃正文后仍可判断是否重读）与旧读取结果**淘汰改首尾轻量摘要**（减少「淘汰→重读」空转）、每轮 `cost_estimate` 事前预估事件（命中率 × 实测均次输出）、跨会话 `/api/usage` 用量面板（轮次 / 缓存 / 金额 / 工具 / 重复读取 TOP / 子代理数）、auto 路由在模型面板透明展示（能力档 / 当前选择 / 备选）；智能性——`/effort auto|off|low|medium|high` 思考强度（模型级 + 会话级覆盖，OpenAI `reasoning_effort`）、重检索不派子代理时注入**委派提示**、embedding 索引在设置面板显示状态并可**一键重建**（`/api/index/status|refresh`）、代码库百科状态（`/api/wiki`，新鲜度提示）、LSP **按 PATH 自动发现**常用语言服务（显式配置含空数组时以配置为准）与 `/api/lsp/status`；实测重建 4,000 文件 / 43,973 chunks 索引时修复**落盘 `Input length = 1`**（chunk 截断切到代理对 + 严格编码器；改为不切代理对 + 宽松落盘）。**原生端同步接入**：右侧新增「诊断」页签（近 30 天用量 / auto 三档路由 / 索引状态与一键重建 / 百科新鲜度 / LSP 生效服务）、设置→管理新增 embedding 配置（model / base_url / key env / batch_size）、时间线新增每轮 `cost_estimate` 预估行；`RemoteEmbedder` 支持 `batch_size` 且批量被 4xx 拒绝时自动对半拆分（DashScope 上限 10）；`/api/index/status` 改走 volatile 快照快路径，**远端 embedding 重建（refresh 全程持锁）期间状态查询不再被阻塞**，Web 设置面板与原生「诊断」页签即时可用。全量单测 **271 项 0 失败（50 套件，270 通过 / 1 跳过）** |
 | 12-13 | **智能 / 成本 / 检索全量修复（深度扫描归因后逐项落地）**。成本——**前缀缓存保命**：工具表按轮类型冻结（意图变化才换表）、会话焦点文件与已读台账移出系统提示改宿主尾注入、台账渲染去掉轮号（尾注入哈希跨轮稳定才去抖生效）；**压缩更省**：摘要渲染上限 1500→500 字符、显式选贵模型时摘要改走最便宜可用（带窗口守卫，小窗口模型不致整轮压缩失败）、保留窗口外的**失败 Bash 输出也摘要**（保关键错误行）、淘汰正文即失效读状态并把台账降级为「部分」；**工具交付瘦身**：ReadFile 按预算分页（12k 上限 + `offset=` 续读入口，只交付前半篇不再谎称 full）、Grep `head_limit` 250→100、检索类结果统一首尾摘要（保 `file:line` 锚点 + 省略行数 + 收窄提示）；淘汰阈值 0.70→**0.55** 提前摘要化；金额硬闸 0→**¥100**（失控保护网，非预算目标）；**用量口径诚实化**：按币种分别累计 + USD 按 `fx_usd_cny` 折算 CNY 汇总，不可折算单列 `cost_unconverted`，双端标注折算与未折算金额，`top_read_files` 修复（事件 args 为对象而非 JSON 串时此前统计为空）。智能——**验收判定不再认关键词**：`cat verify.md`/`grep lint` 不算验证，须台账验收命令或真实测试调用**且输出有运行证据**；施工轮推进只认台账/文件/验收（开局 4 轮取证宽限），换关键词检索不能无限续命；**硬约束超长截断保留**（不再整条丢弃）、上限 6→12 条、失败轮也落项目记忆；**引用纠正一次机会**（核对缺失即注入纠正提示，不再只挂 warning）；重检索委派提示改**按轮两级**（5 次提示 / 12 次升级要求）；`/effort auto` 改为**撤销覆盖**而非写入 "auto"，未显式指定时按轮难度给默认档（修复/升档 high、问答/汇报 low）；**能力档不再金额降档**（`auto-downgrade-cost` 移除），多文件/宽泛编辑走 `routeEdit` 能力优先；`Evidence.passed` 与 `reusable` 同口径（含工作区指纹）；子代理回执按**真实轨迹差集**标「未核实」，explore/verify 也重试一次后降 `partial`；回执开轮走 `internal`（不污染需求原文档案与硬约束）；子会话独立金额闸默认 ¥2、团队 ¥5 且每轮查闸超闸即停。检索——**chunk 行覆盖无缝隙**（字符预算连续切块，长方法切段不丢行，索引格式 v3→**v4** 需重建）、refresh **30s TTL 节流 + 零变更跳过落盘**、chunk 内容哈希复用向量、远端 embedding 失败**回退 local 不重嵌**、每文件命中 cap 3 + 行区间重叠合并（**去掉会误删方法签名段的余弦近重复判定**）、符号片段带上下文、query 向量 **LRU-256 缓存**、embedder 批量 10 + 失败对半 + 并发 3、索引文件上限 8000 按优先级排序、百科陈旧标记进工具正文。全量单测 **329 项 0 失败（1 跳过）** |
 | 12-16 | **智能性 9 项深化**（全部采用确定性规则，不额外调用 LLM 控成本；新增 `self_review`、`rollback_suggestion`、`ambiguity_clarified`、`lesson_saved`、`second_opinion_request`、`second_opinion`、`plan_review`、`prompt_trim` 事件）。**收尾自审 critic pass**：Chat 收尾前按规则核对「有改动但验证后又改 / 声称已验证但无验证 / 声称改动的文件不存在」，命中则注入自审提示再补一轮（`TurnSelfReview`）；**失败回滚建议**：未成功轮结果附带回滚建议，git 仓库输出安全转义后的 `git checkout -- ...`，非 git 回退到本轮检查点轮次或手动文件清单，并同步追加到最终正文（`RollbackAdvisor`）；**歧义检测前置澄清**：第 0 轮识别「缺少目标 / 指代不明 / 不可逆范围含糊」并提前出结构化提问卡，回答注入对话、超时取默认项并标记 `auto_default`（`AmbiguityDetector`）；**长期经验沉淀**：成功轮沉淀通过的验证命令、失败轮优先沉淀根因归类与排查提示，写入项目记忆跨会话继承，可用 `lesson-memory-enabled` 开关（`ExperienceSediment`）；**证据预取增强**：支持主查询 + 焦点文件第二查询、结果按行去重合并（4000 字上限），无事实结果时回退读取焦点文件片段（`EvidencePrefetch`）；**模型级联 / 第二意见**：回答含糊或验证连续失败时，在 AUTO 下强制切换能力档模型并发出第二意见事件，标记仅消费一次、非 AUTO 会话不受影响（`ModelSelector`）；**计划质量评审**：对台账 pending/in_progress 任务检查短描述、重复、缺失/空泛验收、多步缺说明、高风险无回滚，问题注入计划提示（`PlanReviewer`）；**自适应提示裁剪**：上下文压力 ≥0.55 先隐藏已加载技能正文（保留 L1 并提示 `LoadSkill`），≥0.70 再截断记忆总览并提示 `MemorySearch`（`PromptTrimmer`）；**验证命令推断增强**：扩展 Cargo / dotnet / Bundler / Rake / PHP / Makefile，并按锁文件与 `scripts.test` 精细选择 node 包管理器与 vitest 命令（`VerifyCommandInferrer`）。全量单测 **418 项 0 失败（1 跳过）**，离线打包成功 |
+| 12-17 | **长会话失控止损批次（复盘落地）**。提示词：`SystemPrompts` 新增「任务边界与止损」（首轮写目标—验收—不做、路线成本差 >3× 出二选一待拍板、新外部能力 ≤10 分钟可行性 spike、自研工具须外部 oracle 对拍）、「主线预算与放弃」（佐证类 ≤30%、主线可见增量优先、drop 须写阻塞类型与待用户决定、提交/推送不转施工）、「报告模式」（≤2 次只读查询）。宿主：`AgentLoop` 收尾轮识别（report/commit）、汇报轮只读 schema 过滤、工具预算（汇报 2 / 提交 20）、无进展熔断（6 轮告警、9 轮摘工具并阻塞）、每轮活跃 30 分钟上限、批量 drop（≥2 项）升级阻塞、新增 `StopReason.blocked`；`AgentSession` 固化用户硬约束并每轮重注入；`VerifyItem` 拒绝仅依赖 `.tmp/`/`scratch` 自研脚本的验收；`TaskUpdate` drop 支持 `blocker`/`need_user`；Web 与原生端阻塞卡（原因 + 一键继续）；结果卡展示工具调用数与轮次类型；回放基准 `scripts/turn_bench.py` 纳入 `bench_ci.sh`（local-stub 下 status/report/commit 三场景 PASS，真实模型两路径待配 Key 手动回放）。 |
+| 12-17 | **P0/P1/P2 内核收尾批次**。P0：记忆治理面（`/api/memory` 增删改查 + 设置表单 + 校验）；结构化可观测 `MetricsRegistry`（`/api/metrics`、`/api/metrics/prometheus`（空注册表也输出 `codeagent_uptime_seconds`）、设置/诊断面板接入）。P1：命令沙箱（`sandbox-mode=off/auto/require`、联网开关、额外可写路径，`BashTool` 接入）；检索收尾（本地 rerank、`WorkspaceWatcher` 增量感知、C/C++ 结构分块 v6、`search_bench.py` recall@5 0.289→0.378 / MRR 0.250→0.344）；评测扩容（`ab_bench.py` 任务集扩至 57 条并增加 pass@1/每成功任务成本，`turn_bench.py` 加 `--model` 并纳入 `bench_ci.sh`，`TURN_MODEL` 默认 local-stub）；压缩阈值自适应（`CompactSettings.adapt` 按缓存命中率、窗口压力、累计花费微调，`compact-adaptive` / 设置表单开关）。P2：Gemini 显式上下文缓存（`GeminiExplicitCache` 创建/复用/失效重建 + 失败降级）与 Anthropic 最多 4 断点编排（`cache_style=auto/anthropic/gemini` 校验）；侧栏已暂停会话按活动日期分组、同组拖拽排序（meta `order`）、归档会话派生 Side task（`POST /sessions/{id}/side-task`，meta `side_of`）；工具幂等重放/并发防重/未知结果标记（`replayedTools`、`inFlightToolCalls`、`unknownToolCalls`、`[幂等重放]`、`[结果未知]`、快照 `unknown_tool_calls`）与可选 API 令牌鉴权（`codeagent.auth-token`/`CODEAGENT_AUTH_TOKEN`，默认关闭，`/api/health` 豁免，Web 端 `?token=` 捕获后自动带 Bearer）。 |
 
 ### 贯穿始终的五条优化主线
 
@@ -93,12 +95,12 @@ open http://127.0.0.1:8104
 - **工具与执行进度**：工具调用在执行时间线内压缩为紧凑动作行（中文动作名 + 文件 chip/命令/参数摘要），思考收尾为「已思考 · 摘要 · N秒」；整轮只有一条执行时间线，assistant 说明穿插在轮次之间、不随叙述切断；文件修改按 Agent 轮次生成扁平文件步骤（标题 `轮次 N/M`，段头显示该轮耗时），显示修改文件数与同路径净增删，支持每次修改独立对比、路径跳转预览与明细折叠；底部结果栏首位显示「步骤 x/y」（本轮到过 TodoList 时），后跟本轮文件数与净增删（轮次只在时间线内显示），点开「本轮概览」可看步骤清单与聚合文件列表（文件行标注「修改 / 新增」）；窄屏（≤720px）结果栏改为两行，首行步骤进度 + 净增删 + 状态，次行文件数整行展示。
 - **会话隔离**：输入区勾选「隔离」后新建的会话在独立 git 工作树中工作，主工作区保持原样；顶栏「🌿 工作树」按钮显示分支、未提交改动与未合并提交数，菜单可「合并到主工作区」或「丢弃工作树…」（不干净时二次确认）。工作区尚不是 git 仓库时会提示一键初始化。
 - **关键状态卡**：上下文压缩、权限判定、轮次预警/上限、本轮结束、命令结果、子 Agent 生命周期统一展示，长输出可展开并滚动；子任务不产生独立会话或轨迹，父会话内实时显示进展与结论。
-- **会话侧栏**：宽屏默认展开，支持 Needs Me 待审批、搜索、置顶、分组、未读、进行中/已暂停/已归档分区；删除进行中会话即归档，重启保留为已暂停，归档可就地加载续聊。
+- **会话侧栏**：宽屏默认展开，支持 Needs Me 待审批、搜索、置顶、分组、未读、进行中/已暂停/已归档分区；已暂停会话按活动日期分组（今天 / 昨天 / 近 7 天 / 更早），同一分组内可拖拽排序（meta `order` 持久化）；归档会话行提供「派生 Side」按钮，可直接派生沿用原工作区/模式/模型的独立侧任务；删除进行中会话即归档，重启保留为已暂停，归档可就地加载续聊。
 - **任务监控**：查看全部用户会话、后台进程、SubAgent 任务与团队；当前会话显示「当前」，其他会话可「查看」切换或「中断」。
 - **诊断面板（Web 设置 / 原生右侧「诊断」页签）**：近 30 天跨会话用量（轮次 / 缓存命中 / 金额 / 工具 TOP / 重复读取）、auto 路由三档实际选择与原因、 embedding 索引状态与一键重建、代码库百科新鲜度、LSP 生效服务（配置 / PATH 发现 + 运行中）。
 - **文件浏览**：目录树懒加载、支持全部展开/全部收起与区域整体开合、文件名搜索与工作区边界防护；支持常见代码/文本高亮、JSON 美化、CSV/TSV 表格、图片、PDF、Markdown 渲染和 HTML 沙箱预览；小窗与展开大窗独立滚动。点击工具卡或文件步骤中的路径，会展开祖先目录、滚动并高亮目标文件，同时打开预览。
 - **工作区布局**：文件与监控面板支持鼠标拖拽及键盘调宽，按模式记忆宽度并为中间工作区至少保留 320px；打开面板后消息区、审批区和输入区自动在左右栏之间的剩余空间居中，小窗和大窗均保留独立滚动，窄屏保持浮层并隐藏调宽条。
-- **设置菜单**：会话级审批超时、轮次上限（默认 1000，可设 20–1000）、金额硬闸（默认 ¥100 失控保护网，每满 ¥1 自动提醒）、Allow/Ask/Deny、MCP 管理、压缩与语义检索配置；模型和模式使用输入区内联选择器。
+- **设置菜单**：会话级审批超时、轮次上限（默认 1000，可设 20–1000）、金额硬闸（默认 ¥100 失控保护网，每满 ¥1 自动提醒）、Allow/Ask/Deny、MCP 管理、压缩（含阈值自适应开关）与语义检索配置、记忆管理；模型和模式使用输入区内联选择器。
 - **会话续跑**：轮次耗尽后在原会话收尾，继续输入即可恢复工具，无需新建会话。
 - **秒开与续传（Web / 原生）**：按会话在本地保存时间线快照（Web 用 IndexedDB，原生用缓存目录 JSON），二次打开先上屏、再以轨迹序号 `f<seq>` 向服务端续传补尾段；后端重启不再触发整段回放与闪屏。服务端轨迹被重写时自动作废缓存、按服务端重建。Agent 刷屏期间输入不被打断：Web 合并渲染 + 输入法守卫，原生使用稳定 NSTextView（组合输入期间不回写绑定值）。
 - **变更闭环**：变更窗口左侧只列本轮变更文件，点行查看全量/仅变更对比；消息卡与时间线文件步骤的「对比」弹层同样支持全量/仅变更切换（仅变更显示变更处 ±3 行、真实行号，重开保持模式）。勾选文件后可提交或提交并推送（只暂存勾选文件，敏感文件/越界路径拒绝，逐步回显命令与输出）。按轮文件快照与回退保留在会话 API（`/checkpoints`），界面不再展示轮次行。
@@ -115,17 +117,17 @@ open http://127.0.0.1:8104
 
 | 文档 | 内容 | 什么时候读 |
 |---|---|---|
-| [docs/功能说明.md](docs/功能说明.md) | 35 项能力（F01-F35）逐项的「用户怎么用 → 系统行为 → 边界 → 验收」与优化交付清单 | 想知道能干什么、确认功能是否已交付 |
+| [docs/功能说明.md](docs/功能说明.md) | 38 项能力（F01-F38）逐项的「用户怎么用 → 系统行为 → 边界 → 验收」与优化交付清单 | 想知道能干什么、确认功能是否已交付 |
 | [docs/架构设计.md](docs/架构设计.md) | 3 内核 + 扩展点、模块划分、核心接口、Turn 时序、选型 tradeoff、原型 vs 生产差距、红线 | 动手前必读，尤其 §11 红线 |
 | [docs/详细设计.md](docs/详细设计.md) | 工具 schema、SSE 事件与错误码、会话恢复与归档、权限链、五闸、记忆、Skill、命令、Hook、MCP、SubAgent、Worktree、Teams | 写代码时逐节对照 |
-| [docs/操作手册.md](docs/操作手册.md) | 启停、接 DeepSeek、Web 页面、审批、命令、curl、运维、验收、故障排查 | 拿到仓库要跑起来/用时 |
+| [docs/操作手册.md](docs/操作手册.md) | 启停、接 DeepSeek、Web 页面、审批、命令、curl、运维、验收、故障排查（含可选令牌鉴权、沙箱模式下配置与基准脚本用法） | 拿到仓库要跑起来/用时 |
 | [COLLABORATION.md](COLLABORATION.md) | 与同工作区其他系统并行开发的资源边界与提交纪律 | 任何会话开工前 |
 
 三份设计文档是同一套规格的三个层次，**不得只改一份**。
 
 ---
 
-## 5 已实现的 31 项能力
+## 5 已实现的核心能力
 
 | # | 能力 | 落地位置 |
 |---|---|---|
@@ -160,6 +162,9 @@ open http://127.0.0.1:8104
 | 29 | 可靠性与评测闭环 F29-F33（能力画像路由 / 健康度冷却 / 只读污染与引用校验 / 规格产物与验收摘要 / CodebaseWiki 与自动约束记忆 / 多根工作区 / 评测门禁） | `llm/ModelRouter`、`agent/AgentLoop`、`tool/builtin/CodebaseWikiTool`、`memory/`、`scripts/ab_bench.py`、`scripts/bench_ci.sh` |
 | 30 | 多模态图片理解 F34（提交/队列/插话/历史全链路带图，视觉模型 wire 为 OpenAI `image_url` parts；非视觉模型显式降级 + 提交 400 拒绝；原生客户端粘贴截图） | `llm/ChatMessage`、`llm/OpenAiCompatChatModel`、`agent/SessionManager`、`agent/AgentLoop`、`native/CodeAgentApp` |
 | 31 | 知识预干预 F35（`.codeagent/wiki-plan.json` 权威事实/大纲/模块说明/备注；CodebaseWiki `init_plan` 模板与计划应用；权威事实预注入证据包） | `index/WikiPlan`、`tool/builtin/CodebaseWikiTool`、`agent/AgentLoop` |
+| 32 | 记忆治理面与可观测 F38（`/api/memory` 增删改查 + 设置表单；`MetricsRegistry` 计数/仪表/耗时直方图；`/api/metrics` JSON 摘要与 Prometheus 文本；面板与日志接入） | `web/MemoryController`、`observability/MetricsRegistry`、`web/MetricsController`、`static/js/settings.js` |
+| 33 | 命令沙箱 · 检索收尾 · 评测扩容（`CommandSandbox` + `sandbox-mode`；本地 rerank、`WorkspaceWatcher`、C/C++ 结构分块；`ab_bench.py` 57 任务 + pass@1/每成功任务成本、`turn_bench.py` 纳入 `bench_ci.sh`） | `tool/CommandSandbox`、`tool/builtin/BashTool`、`index/LocalReranker`、`index/SymbolIndex`、`index/WorkspaceWatcher`、`scripts/` |
+| 34 | 收尾增强（自适应压缩阈值 `compact-adaptive`；Anthropic 最多 4 断点 + Gemini 显式缓存 `cache_style=gemini`；侧栏日期分组/拖拽排序/归档派生 Side task；工具幂等重放与 `unknown_tool_calls`；可选 API 令牌鉴权 `auth-token`） | `context/CompactSettings`、`llm/GeminiExplicitCache`、`llm/OpenAiCompatChatModel`、`web/SessionController`、`static/js/sessions.js`、`tool/ToolExecutor`、`web/ApiTokenFilter` |
 
 ### 不变量（改代码前先读）
 
@@ -175,13 +180,14 @@ open http://127.0.0.1:8104
 
 ## 6 HTTP / SSE 接口
 
-统一前缀 `/api`，错误统一为 `{code, message, recoverable}`。
+统一前缀 `/api`，错误统一为 `{code, message, recoverable}`。**可选鉴权**：启动时设置 `CODEAGENT_AUTH_TOKEN`（或 `--codeagent.auth-token`，不要写进 argv/仓库）后，`/api/**` 除 `/api/health` 外需 `Authorization: Bearer <token>`（SSE 可加 `?token=`）；令牌为空（默认）时完全关闭鉴权。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/sessions` | 建会话，可传 `workspace` / `mode` / `model` / `isolation:"worktree"` |
 | GET | `/sessions` | 在跑的 + 已落盘的会话清单 |
-| GET / POST | `/sessions/{id}/meta` | 会话标记：置顶、分组、未读 |
+| GET / POST | `/sessions/{id}/meta` | 会话标记：置顶、分组、未读、排序 `order`（有限数值，null 清除） |
+| POST | `/sessions/{id}/side-task` | 从当前/归档会话派生 Side task（沿用工作区/模式/模型，meta 记 `side_of`/`side_of_title`，可选 `title`） |
 | GET | `/sessions/{id}` | 只读快照：状态 / 全口径预算 / 成本 / 活跃时长 / 可见工具 / `queued_messages` |
 | GET | `/sessions/{id}/events` | **SSE**；支持 `Last-Event-ID` 或 `last_event_id` 续传 |
 | POST | `/sessions/{id}/message` | 提交输入；`priority=HIGH` 走轮次边界插话；运行中入队并返回 `queue_id` |
@@ -214,7 +220,10 @@ open http://127.0.0.1:8104
 | POST | `/index/refresh` | 立即增量重建索引（body 可带 `session_id`） |
 | GET | `/wiki?session_id=` | 代码库百科状态：`.codeagent/wiki.md` 是否存在 / 字节数 / 新鲜度 / wiki-plan |
 | GET | `/lsp/status?session_id=` | LSP 生效服务：来源（config / PATH 自动发现）/ 扩展名 / 运行中连接 |
-| GET | `/commands` `/skills` `/teams` `/health` | 目录与状态 |
+| GET | `/commands` `/skills` `/teams` `/health` | 目录与状态（`/api/health` 在启用令牌时也免鉴权） |
+| GET | `/metrics` | 进程内结构化指标 JSON（`uptime_s`/`counters`/`gauges`/`timers`/`summary`） |
+| GET | `/metrics/prometheus` | Prometheus 文本抓取（counter/gauge/summary；空注册表也输出 `codeagent_uptime_seconds`） |
+| GET / POST | `/memory`；GET/PUT/DELETE `/memory/{scope}/{name}` | 记忆治理面：列出/检索/创建/读取/覆盖/删除（`scope=project\|user`，支持 `session_id` 或 `workspace` 定位工作区） |
 | GET | `/sessions/{id}/export` | 导出会话轨迹 |
 | GET | `/sessions/{id}/checkpoints` | 变更快照与各轮文件清单（供变更面板与回退菜单） |
 | POST | `/sessions/{id}/checkpoints/{round}/revert` | 回退到指定轮次后：恢复旧内容、删除该轮及之后新建文件（幂等，快照保留） |
@@ -273,7 +282,7 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 - **所有验收 home 与 workspace 均固定在 `target/verify-*`，不读写用户 `~/.codeagent` 或产品 `workspace/`**（会话隔离批次的 E2E 例外用 `/tmp/codeagent-verify-iso`：`target/` 位于本仓库内，会被 `git-init` 的「外层仓库」保护正确拒绝）。
 - 需要审批的分支走真实裁决接口，不靠干等超时。
 
-**A/B 评测基线**：`scripts/ab_bench.py` 用同一批真实任务分别跑不同模型（24 项只读定位 + 4 项 fixture 改代码），对比通过率/工具数/轮次/token/成本/耗时，报告落 `target/ab-bench/latest.md`；断言已扩展到**编辑 pass@1、引用直证（`file:line` 逐个校验文件/行号）、成本-轮次曲线、Bash 纪律单列**与每轮平均成本；`--smoke` 用 local-stub 先验链路。用法见 [操作手册 §3.6](docs/操作手册.md)，代码智能配置见 [操作手册 §3.7](docs/操作手册.md)。
+**A/B 评测与基准**：`scripts/ab_bench.py` 用同一批真实任务分别跑不同模型（任务集已扩至 57 条，覆盖只读定位与 fixture 改代码），对比 pass@1 / 每成功任务成本 / 工具数 / 轮次 / token / 成本 / 耗时，报告落 `target/ab-bench/latest.md`；断言包含**编辑 pass@1、引用直证（`file:line` 逐个校验文件/行号）、成本-轮次曲线、Bash 纪律单列**与每轮平均成本。`scripts/turn_bench.py` 回放收尾轮三类场景（status/report/commit，带工具预算断言），已纳入 `scripts/bench_ci.sh`（`TURN_MODEL` 默认 `local-stub`，可用环境变量覆盖）；`scripts/search_bench.py` 跑 30 条中英查询测 recall@5 / MRR（本机 local-stub 口径实测 recall@5 0.289→0.378、MRR 0.250→0.344）。`--smoke` 用 local-stub 先验链路。用法见 [操作手册 §3.6 / §3.10 / §3.13](docs/操作手册.md)，代码智能配置见 [操作手册 §3.7](docs/操作手册.md)。
 
 最近一次核心实测（2026-12-01）：**104 项，PASS 101 / FAIL 0 / SKIP 3**。SubAgent 验收已覆盖「无独立用户会话/轨迹、父会话实时进展、监控任务归集、审批与取消传播」；另用真实 Chrome 在 1440px 与 480px 视口验证 Qoder 式执行时间线、分组折叠、步骤展开/收起、侧栏隐藏与无横向溢出。SKIP 必须写明原因且不计入通过，目前 3 项分别涉及本机无法安全构造磁盘将满、`team_terminated` 会话级 `stop_reason`、以及需要真实模型语义的记忆纠正。
 
@@ -293,8 +302,8 @@ python3 -m json.tool target/verify-report.json   # 每项 PASS / FAIL / SKIP
 
 ## 9 安全边界与明确不做
 
-**定位是本地单用户工具**：默认只绑定 `127.0.0.1`，API 与消息/审批端点无鉴权，共享同一信任模型。**Bash 工具等于远程命令执行，绝不裸暴露公网**；跨机或多用户场景须自行增加反向代理鉴权。
+**定位是本地单用户工具**：默认只绑定 `127.0.0.1`，默认不启用 API 令牌（同一信任模型）。**可选令牌鉴权**：设置 `CODEAGENT_AUTH_TOKEN` 后 `/api/**`（`/api/health` 除外）需 Bearer 或 SSE `?token=`，Web 端在页面 URL 带 `?token=` 即可自动随请求携带；多用户/跨机场景仍建议反向代理鉴权。**Bash 工具等于远程命令执行，绝不裸暴露公网**。按 `sandbox-mode`（`off`/`auto`/`require`）可让 Bash 走系统级命令沙箱（macOS `sandbox-exec` / Linux `bwrap`，默认仅放开工作区、临时目录与常见构建缓存，可配联网与额外可写路径），不可用时 `auto` 回退宿主、`require` 直接拒绝执行。
 
-明确不做：IDE 内联补全、完整 IDE 式 diff 编辑/冲突合并工具（变更面板只做本轮审阅、勾选提交/推送与按轮回退，hunk 级手动编辑与冲突解决仍交给 git）、自动合并分支、完整 bash 语法支持、多租户 SaaS、沙箱隔离、二进制文件编辑、旧 HTTP+SSE 双端点 MCP 传输（已于 2025-03-26 弃用）。
+明确不做：IDE 内联补全、完整 IDE 式 diff 编辑/冲突合并工具（变更面板只做本轮审阅、勾选提交/推送与按轮回退，hunk 级手动编辑与冲突解决仍交给 git）、自动合并分支、完整 bash 语法支持、多租户 SaaS、容器/gVisor 级强隔离沙箱、二进制文件编辑、旧 HTTP+SSE 双端点 MCP 传输（已于 2025-03-26 弃用）。
 
 原型态与生产态的差距清单见 [架构设计 §10](docs/架构设计.md)。

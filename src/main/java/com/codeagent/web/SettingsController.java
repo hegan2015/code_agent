@@ -95,6 +95,10 @@ public class SettingsController {
                 && !String.valueOf(sec.get("enabled")).matches("true|false")) {
             throw new IllegalArgumentException("compact.enabled 须为布尔");
         }
+        if (sec.containsKey("adaptive") && !(sec.get("adaptive") instanceof Boolean)
+                && !String.valueOf(sec.get("adaptive")).matches("true|false")) {
+            throw new IllegalArgumentException("compact.adaptive 须为布尔");
+        }
         Double ev = ratioOrNull(sec.get("evict_ratio"), "evict_ratio");
         Double su = ratioOrNull(sec.get("summary_ratio"), "summary_ratio");
         if (ev != null && su != null && ev >= su) {

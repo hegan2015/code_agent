@@ -218,8 +218,8 @@ public class ModelCatalog {
         if (cacheStyle.isBlank()) {
             cacheStyle = "auto";
         }
-        if (!"auto".equals(cacheStyle) && !"anthropic".equals(cacheStyle)) {
-            throw new IllegalArgumentException("cache_style 仅支持 auto / anthropic");
+        if (!"auto".equals(cacheStyle) && !"anthropic".equals(cacheStyle) && !"gemini".equals(cacheStyle)) {
+            throw new IllegalArgumentException("cache_style 仅支持 auto / anthropic / gemini");
         }
         Map<String, Object> def = new LinkedHashMap<>();
         def.put("base_url", baseUrl);

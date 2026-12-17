@@ -37,8 +37,9 @@ public class VectorIndex {
     private static final int STRUCT_MAX_CHUNKS = 400;
     /** 索引格式版本：chunk 文本结构变化时递增，旧磁盘索引整体重建。
      *  v4：切块从「定长滑窗+截断」改为「字符预算连续切块」，chunk 文本与行覆盖变化，旧索引必须重建。
-     *  v5：结构感知分块从 Java/JS/TS 扩展到 Python/Go/Rust/Kotlin，新增语言 chunk 文本与行覆盖变化，旧索引必须重建。 */
-    private static final String FORMAT = "v5";
+     *  v5：结构感知分块从 Java/JS/TS 扩展到 Python/Go/Rust/Kotlin，新增语言 chunk 文本与行覆盖变化，旧索引必须重建。
+     *  v6：结构感知分块扩展到 C/C++（SymbolIndex 补齐函数/方法解析），新增语言 chunk 文本与行覆盖变化，旧索引必须重建。 */
+    private static final String FORMAT = "v6";
     /** refresh TTL 节流：检索/预取高频调用时 30s 内直接返回旧快照，避免每次全量重扫与锁竞争。 */
     private static final long REFRESH_TTL_MS = 30_000;
     /** 检索文件级多样性：每文件最多保留的 chunk 数，防止单文件垄断 topK。 */
@@ -94,6 +95,8 @@ public class VectorIndex {
         volatile boolean loaded;
         volatile Snapshot snap = Snapshot.empty();
         volatile long lastRefreshAt;
+        /** 上次构建时的工作区监听代次：代次变化说明文件有增删改，绕过 TTL 立即增量刷新。 */
+        volatile long watchGen = -1;
         /** remote 临时不可用回退 local 期间保留的旧 remote 快照与配置指纹，恢复后增量复用。 */
         volatile Snapshot remoteBackup;
         volatile String remoteBackupSig = "";
@@ -133,9 +136,10 @@ public class VectorIndex {
     /** 增量刷新：变更/新增文件重建 chunk，删除文件清理 chunk；embedder 变更或失败信息见返回 Status。 */
     public Status refresh(Path workspace) {
         Ws ws = byHash.computeIfAbsent(wsHash(workspace), k -> new Ws());
+        long gen = WorkspaceWatcher.generation(workspace);
         // TTL 节流：30s 内重复调用直接返回旧快照，不重扫不抢锁；
-        // embedder 配置变化不受节流限制（解析开销小），保证 local/remote 切换及时生效
-        if (ws.loaded && ws.snap.engine() != null
+        // 文件监听代次变化（工作区有增删改）或 embedder 配置变化不受节流限制
+        if (ws.loaded && ws.snap.engine() != null && ws.watchGen == gen
                 && System.currentTimeMillis() - ws.lastRefreshAt < REFRESH_TTL_MS) {
             try {
                 if (resolveEmbedder(workspace).embedder().name().equals(ws.snap.embedder())) {
@@ -166,6 +170,7 @@ public class VectorIndex {
             // 零变更跳过：文件清单+mtime+size 快照一致且引擎就绪 → 直接返回旧快照，不重嵌不重写盘
             if (!rebuild && old == ws.snap && old.engine() != null && sameFiles(files, old.files())) {
                 ws.lastRefreshAt = System.currentTimeMillis();
+                ws.watchGen = gen;
                 return toStatus(workspace, old);
             }
             Map<String, List<Chunk>> oldByPath = new HashMap<>();
@@ -261,6 +266,7 @@ public class VectorIndex {
             }
             ws.snap = snap;
             ws.lastRefreshAt = System.currentTimeMillis();
+            ws.watchGen = gen;
             Status st = toStatus(workspace, snap);
             if (rebuild || !fresh.isEmpty()) {
                 log.info("index refresh workspace={} embedder={} files={} chunks={} rebuilt_chunks={} rebuild_all={} note={}",
@@ -496,10 +502,9 @@ public class VectorIndex {
     }
 
     /**
-     * 结构感知分块（Java/JS/TS/Python/Go/Rust/Kotlin）：按方法/函数体切 chunk，头顶仍带 [sym]，让召回落在具体方法；
+     * 结构感知分块（Java/JS/TS/Python/Go/Rust/Kotlin/C/C++）：按方法/函数体切 chunk，头顶仍带 [sym]，让召回落在具体方法；
      * 超长方法按字符预算切段（保留符号头与行区间）而不是截断丢行；
      * 类声明/字段/导入等未覆盖区域回退滑窗。括号不配对或没有可调用符号时整体回退滑窗。
-     * C/C++ 暂不开启：SymbolIndex 对其只解析类型符号（无 method/function/ctor），没有可用的 callable 边界。
      */
     private List<Chunk> structuralChunks(String rel, String[] lines, List<SymbolIndex.Symbol> fileSyms,
                                          long[] meta, String hash) {
@@ -511,7 +516,9 @@ public class VectorIndex {
         boolean go = lower.endsWith(".go");
         boolean rust = lower.endsWith(".rs");
         boolean kotlin = lower.endsWith(".kt") || lower.endsWith(".kts");
-        if (!java && !js && !python && !go && !rust && !kotlin) {
+        boolean c = lower.endsWith(".c") || lower.endsWith(".h") || lower.endsWith(".cpp")
+                || lower.endsWith(".hpp") || lower.endsWith(".cc");
+        if (!java && !js && !python && !go && !rust && !kotlin && !c) {
             return List.of();
         }
         List<SymbolIndex.Symbol> callables = new ArrayList<>();

@@ -16,10 +16,18 @@ public class AppProps {
     private double compactEvictRatio = 0.55;
     private double compactSummaryRatio = 0.85;
     private double compactRejectRatio = 0.95;
+    /** 压缩阈值自适应：按会话缓存命中率/窗口压力/累计成本微调 evict/summary 阈值。 */
+    private boolean compactAdaptive = true;
     private long approvalTimeoutMs = 300_000;
     /** AskUserQuestion 等待作答时限：超时后按各题首选项作答，把「默认选择」如实带回模型。 */
     private long questionTimeoutMs = 90_000;
     private long bashTimeoutMs = 120_000;
+    /** 命令沙箱：off=关闭；auto=有系统沙箱则启用、不可用退回宿主；require=不可用则拒绝执行 Bash。 */
+    private String sandboxMode = "auto";
+    /** 沙箱内是否允许子进程联网：默认允许（装依赖/拉仓库需要）；false 时隔离网络。 */
+    private boolean sandboxAllowNetwork = true;
+    /** 额外可写路径（逗号分隔，支持 ~）：默认只放开工作区、临时目录与常见构建缓存（~/.m2 等）。 */
+    private String sandboxExtraWritable = "";
     private long backgroundMaxAliveMs = 7_200_000;
     private long activeSoftMs = 1_800_000;
     private long activeHardMs = 3_600_000;
@@ -59,6 +67,8 @@ public class AppProps {
     private int failureMemoryWindowDays = 30;
     /** 长期经验沉淀开关：把本轮验证命令/失败归类写入项目记忆，跨会话继承。 */
     private boolean lessonMemoryEnabled = true;
+    /** 可选 API 访问令牌：空=关闭鉴权（默认，仅回环监听）；设置后 /api/**（除 /api/health）需 Bearer 或 SSE ?token=。 */
+    private String authToken = "";
 
     public String getHome() {
         return home;
@@ -140,6 +150,14 @@ public class AppProps {
         this.compactRejectRatio = v;
     }
 
+    public boolean isCompactAdaptive() {
+        return compactAdaptive;
+    }
+
+    public void setCompactAdaptive(boolean v) {
+        this.compactAdaptive = v;
+    }
+
     public long getApprovalTimeoutMs() {
         return approvalTimeoutMs;
     }
@@ -162,6 +180,30 @@ public class AppProps {
 
     public void setBashTimeoutMs(long v) {
         this.bashTimeoutMs = v;
+    }
+
+    public String getSandboxMode() {
+        return sandboxMode;
+    }
+
+    public void setSandboxMode(String v) {
+        this.sandboxMode = v;
+    }
+
+    public boolean isSandboxAllowNetwork() {
+        return sandboxAllowNetwork;
+    }
+
+    public void setSandboxAllowNetwork(boolean v) {
+        this.sandboxAllowNetwork = v;
+    }
+
+    public String getSandboxExtraWritable() {
+        return sandboxExtraWritable;
+    }
+
+    public void setSandboxExtraWritable(String v) {
+        this.sandboxExtraWritable = v;
     }
 
     public long getBackgroundMaxAliveMs() {
@@ -395,5 +437,13 @@ public class AppProps {
 
     public void setLessonMemoryEnabled(boolean v) {
         this.lessonMemoryEnabled = v;
+    }
+
+    public String getAuthToken() {
+        return authToken;
+    }
+
+    public void setAuthToken(String v) {
+        this.authToken = v;
     }
 }

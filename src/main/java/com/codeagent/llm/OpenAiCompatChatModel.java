@@ -38,6 +38,8 @@ public class OpenAiCompatChatModel implements ChatModel {
     private final int window;
     private final boolean vision;
     private final String cacheStyle;
+    /** gemini 风格显式缓存（cachedContents）；其他 cacheStyle 为 null。 */
+    private final GeminiExplicitCache geminiCache;
     /** 思考强度（auto/off/low/medium/high）；空或 auto 时不发该参数，完全交给服务端默认。 */
     private final String reasoningEffort;
     /** 429/5xx/408/网络抖动的有界重试次数；CA_LLM_RETRIES=0 关闭。 */
@@ -64,6 +66,8 @@ public class OpenAiCompatChatModel implements ChatModel {
         this.vision = vision;
         this.cacheStyle = cacheStyle == null || cacheStyle.isBlank() ? "auto" : cacheStyle;
         this.reasoningEffort = reasoningEffort == null ? "" : reasoningEffort.trim();
+        this.geminiCache = "gemini".equals(this.cacheStyle)
+                ? new GeminiExplicitCache(this.name, this.baseUrl, this.apiKey) : null;
         this.lastDiagnostics = Map.of("cache_style", this.cacheStyle, "cache_breakpoints", 0);
     }
 
@@ -114,6 +118,9 @@ public class OpenAiCompatChatModel implements ChatModel {
             throw new ModelException(ErrorCode.E_MODEL_RATE_LIMIT, "模型限流（HTTP 429），请退避后重试");
         }
         if (resp.statusCode() >= 400) {
+            if (geminiCache != null && resp.statusCode() == 400) {
+                geminiCache.invalidate();
+            }
             String err = readBounded(resp.body());
             log.warn("llm http fail model={} status={} duration_ms={} body={}",
                     name, resp.statusCode(), (System.nanoTime() - start) / 1_000_000L, cap(err));
@@ -227,6 +234,9 @@ public class OpenAiCompatChatModel implements ChatModel {
         HttpResponse<InputStream> resp = sendWithRetry(request(body), HttpResponse.BodyHandlers.ofInputStream(),
                 "summarize", r -> closeQuietly(r.body()), "摘要请求失败");
         if (resp.statusCode() >= 400) {
+            if (geminiCache != null && resp.statusCode() == 400) {
+                geminiCache.invalidate();
+            }
             String err;
             try {
                 err = readBounded(resp.body());
@@ -367,7 +377,7 @@ public class OpenAiCompatChatModel implements ChatModel {
                 .build();
     }
 
-    private Map<String, Object> baseBody(List<ChatMessage> messages, List<Map<String, Object>> toolSchemas) {
+    Map<String, Object> baseBody(List<ChatMessage> messages, List<Map<String, Object>> toolSchemas) {
         List<Map<String, Object>> msgs = new ArrayList<>();
         for (ChatMessage m : repairToolPairing(messages)) {
             Map<String, Object> o = new LinkedHashMap<>();
@@ -401,12 +411,49 @@ public class OpenAiCompatChatModel implements ChatModel {
             }
             body.put("tools", tools);
         }
-        int breakpoints = 0;
+        Map<String, Object> diag;
         if ("anthropic".equals(cacheStyle)) {
-            breakpoints = injectAnthropicBreakpoints(msgs, body);
+            int breakpoints = injectAnthropicBreakpoints(msgs, body);
+            diag = Map.of("cache_style", cacheStyle, "cache_breakpoints", breakpoints);
+        } else if ("gemini".equals(cacheStyle)) {
+            diag = injectGeminiCache(msgs, body, toolSchemas);
+        } else {
+            diag = Map.of("cache_style", cacheStyle, "cache_breakpoints", 0);
         }
-        lastDiagnostics = Map.of("cache_style", cacheStyle, "cache_breakpoints", breakpoints);
+        lastDiagnostics = diag;
         return body;
+    }
+
+    /**
+     * gemini 显式缓存：system + 工具声明签名命中已有 cachedContents 时复用它，
+     * 从请求去掉 system/tools 并附带 extra_body.google.cached_content；创建失败则保持完整请求降级。
+     */
+    private Map<String, Object> injectGeminiCache(List<Map<String, Object>> msgs, Map<String, Object> body,
+                                                  List<Map<String, Object>> toolSchemas) {
+        GeminiExplicitCache cache = geminiCache;
+        if (cache == null) {
+            return Map.of("cache_style", cacheStyle, "cache_breakpoints", 0, "gemini_cache", "skipped");
+        }
+        StringBuilder sys = new StringBuilder();
+        for (Map<String, Object> o : msgs) {
+            if ("system".equals(o.get("role"))) {
+                if (o.get("content") instanceof String t) {
+                    sys.append(t).append("\n");
+                }
+            }
+        }
+        String systemPrompt = sys.toString().trim();
+        String signature = systemPrompt + "\0" + Json.write(toolSchemas == null ? List.of() : toolSchemas);
+        String name = cache.ensure(signature, systemPrompt, toolSchemas);
+        if (name == null) {
+            return Map.of("cache_style", cacheStyle, "cache_breakpoints", 0, "gemini_cache", cache.lastState());
+        }
+        msgs.removeIf(o -> "system".equals(o.get("role")));
+        body.remove("tools");
+        Map<String, Object> google = new LinkedHashMap<>();
+        google.put("cached_content", name);
+        body.put("extra_body", Map.of("google", google));
+        return Map.of("cache_style", cacheStyle, "cache_breakpoints", 1, "gemini_cache", cache.lastState());
     }
 
     /**
@@ -441,7 +488,7 @@ public class OpenAiCompatChatModel implements ChatModel {
     private static void flushMissingToolResults(List<ChatMessage> out, LinkedHashSet<String> pending) {
         for (String id : pending) {
             out.add(ChatMessage.tool(id,
-                    "工具调用未返回结果（执行被中断或异常），成败未知；需要时先核实当前状态。"));
+                    "[结果未知] 工具调用未返回结果（执行被中断或异常），成败未知；需要时先核实当前状态再决定是否重试。"));
         }
         pending.clear();
     }
@@ -466,12 +513,18 @@ public class OpenAiCompatChatModel implements ChatModel {
         return parts;
     }
 
-    /** anthropic 风格缓存断点：system 消息改块数组、末工具加 cache_control（经兼容网关透传）；auto 路径不进此方法。 */
+    /**
+     * anthropic 风格缓存断点（最多 4 个，Anthropic 上限）：system 消息改块数组、末工具加 cache_control，
+     * 余量从最近的消息往前标注，让增长中的对话前缀也命中缓存；auto 路径不进此方法。
+     */
     @SuppressWarnings("unchecked")
     private int injectAnthropicBreakpoints(List<Map<String, Object>> msgs, Map<String, Object> body) {
         int breakpoints = 0;
         Map<String, Object> ephemeral = Map.of("type", "ephemeral");
         for (Map<String, Object> o : msgs) {
+            if (breakpoints >= 4) {
+                break;
+            }
             if ("system".equals(o.get("role"))) {
                 Object text = o.get("content");
                 Map<String, Object> block = new LinkedHashMap<>();
@@ -482,14 +535,48 @@ public class OpenAiCompatChatModel implements ChatModel {
                 breakpoints++;
             }
         }
-        if (body.get("tools") instanceof List<?> ts && !ts.isEmpty()) {
+        if (breakpoints < 4 && body.get("tools") instanceof List<?> ts && !ts.isEmpty()) {
             List<Map<String, Object>> tools = (List<Map<String, Object>>) ts;
             Map<String, Object> last = new LinkedHashMap<>(tools.get(tools.size() - 1));
             last.put("cache_control", ephemeral);
             tools.set(tools.size() - 1, last);
             breakpoints++;
         }
+        for (int i = msgs.size() - 1; i >= 0 && breakpoints < 4; i--) {
+            Map<String, Object> o = msgs.get(i);
+            if ("system".equals(o.get("role"))) {
+                continue;
+            }
+            if (markMessageBreakpoint(o, ephemeral)) {
+                breakpoints++;
+            }
+        }
         return breakpoints;
+    }
+
+    private static boolean markMessageBreakpoint(Map<String, Object> msg, Map<String, Object> ephemeral) {
+        Object content = msg.get("content");
+        if (content instanceof String s) {
+            if (s.isEmpty()) {
+                return false;
+            }
+            Map<String, Object> block = new LinkedHashMap<>();
+            block.put("type", "text");
+            block.put("text", s);
+            block.put("cache_control", ephemeral);
+            msg.put("content", List.of(block));
+            return true;
+        }
+        if (content instanceof List<?> parts && !parts.isEmpty()
+                && parts.get(parts.size() - 1) instanceof Map<?, ?> lm) {
+            List<Object> copy = new ArrayList<>(parts);
+            Map<Object, Object> nb = new LinkedHashMap<>(lm);
+            nb.put("cache_control", ephemeral);
+            copy.set(copy.size() - 1, nb);
+            msg.put("content", copy);
+            return true;
+        }
+        return false;
     }
 
     @SuppressWarnings("unchecked")

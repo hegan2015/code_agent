@@ -327,6 +327,70 @@ class SymbolIndexTest {
     }
 
     @Test
+    void parsesCFunctionsAndMethods() throws Exception {
+        write("src/native/counter.c", """
+                #include <stdio.h>
+
+                static int add(int a, int b) {
+                    if (a > 0) {
+                        return a + b;
+                    }
+                    return b;
+                }
+
+                int main(int argc, char **argv) {
+                    return add(1, 2);
+                }
+                """);
+        write("src/native/router.cpp", """
+                class Router {
+                public:
+                    int route(int x) const;
+                };
+
+                int Router::route(int x) const {
+                    return x;
+                }
+
+                Router::Router(int seed) : seed_(seed) {
+                }
+
+                void helper() {
+                    for (int i = 0; i < 3; i++) {
+                    }
+                }
+                """);
+        SymbolIndex.Symbol add = index.find(temp, "add", 5).get(0);
+        assertEquals("function", add.kind());
+        assertEquals(3, add.line());
+        assertEquals("function", index.find(temp, "main", 5).get(0).kind());
+        SymbolIndex.Symbol route = index.find(temp, "route", 5).get(0);
+        assertEquals("function", route.kind());
+        assertEquals("Router", route.owner());
+        assertEquals(6, route.line());
+        assertTrue(index.find(temp, "Router", 10).stream()
+                .anyMatch(s -> s.kind().equals("function") && "Router".equals(s.owner())));
+        assertEquals("function", index.find(temp, "helper", 5).get(0).kind());
+        assertFalse(index.find(temp, "if", 5).stream().anyMatch(s -> s.kind().equals("function")));
+    }
+
+    @Test
+    void watchInvalidatesSymbolSnapshotWithinTtl() throws Exception {
+        write("src/demo/A.java", "class A {\n    void first() {}\n}\n");
+        assertTrue(index.find(temp, "first", 5).stream().anyMatch(s -> s.name().equals("first")));
+        write("src/demo/B.java", "class B {\n    void secondMarker() {}\n}\n");
+        long deadline = System.currentTimeMillis() + 8000;
+        boolean found = false;
+        while (System.currentTimeMillis() < deadline && !found) {
+            found = index.find(temp, "secondMarker", 5).stream().anyMatch(s -> s.name().equals("secondMarker"));
+            if (!found) {
+                Thread.sleep(100);
+            }
+        }
+        assertTrue(found, "新增文件后符号索引应在 TTL 内立即可见");
+    }
+
+    @Test
     void byPathAndEnclosingFindOwnerSymbol() throws Exception {
         write("src/demo/ModelRouter.java", """
                 class ModelRouter {

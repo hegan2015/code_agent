@@ -337,6 +337,83 @@ export function paintNeedsBadge() {
   b.classList.toggle('hidden', n === 0);
   b.classList.toggle('hot', n > 0);
 }
+const DRAG = { id: null, allowed: false };
+function orderOf(s) {
+  const v = s && s.meta ? s.meta.order : null;
+  return typeof v === 'number' && Number.isFinite(v) ? v : Number.MAX_SAFE_INTEGER;
+}
+function byOrder(arr) {
+  return arr.map((x, i) => ({ x, i }))
+    .sort((a, b) => (orderOf(a.x[0]) - orderOf(b.x[0])) || (a.i - b.i))
+    .map((y) => y.x);
+}
+function dateBucket(s) {
+  let t = Number(s && s.updated_at) || 0;
+  if (!t && s && s.modified) t = Date.parse(s.modified) || 0;
+  if (!t) return '更早';
+  const now = new Date();
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const day = 86400000;
+  if (t >= startToday) return '今天';
+  if (t >= startToday - day) return '昨天';
+  if (t >= startToday - 6 * day) return '近 7 天';
+  return '更早';
+}
+async function saveBucketOrder(bucket) {
+  const items = [...$('sessionList').querySelectorAll('.sess-item')].filter((n) => n.dataset.bucket === bucket);
+  const patches = [];
+  items.forEach((n, i) => {
+    const id = n.dataset.sid;
+    const rec = findSess(id);
+    if (rec) {
+      rec.meta = rec.meta || {};
+      if (rec.meta.order === i + 1) return;
+      rec.meta.order = i + 1;
+    }
+    patches.push(api('/sessions/' + id + '/meta', {
+      method: 'POST', body: JSON.stringify({ order: i + 1 }),
+    }).catch(() => { }));
+  });
+  if (!patches.length) return;
+  try { await Promise.all(patches); } catch (e) { /* 忽略单个失败 */ }
+  S.sessSig = '';
+  loadSessions();
+}
+function bindDrag(item, id) {
+  item.draggable = true;
+  item.addEventListener('pointerdown', (ev) => {
+    DRAG.allowed = !(ev.target && ev.target.closest && ev.target.closest('button, input, a, textarea'));
+  });
+  item.addEventListener('dragstart', (ev) => {
+    if (!DRAG.allowed || S.renaming) { ev.preventDefault(); return; }
+    DRAG.id = id;
+    if (ev.dataTransfer) {
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', id);
+    }
+    item.classList.add('dragging');
+  });
+  item.addEventListener('dragend', () => { item.classList.remove('dragging'); DRAG.id = null; });
+  item.addEventListener('dragover', (ev) => {
+    if (!DRAG.id || DRAG.id === id) return;
+    const src = $('sessionList').querySelector('.sess-item.dragging');
+    if (!src || src.dataset.bucket !== item.dataset.bucket) return;
+    ev.preventDefault();
+    item.classList.add('drop-target');
+  });
+  item.addEventListener('dragleave', () => item.classList.remove('drop-target'));
+  item.addEventListener('drop', (ev) => {
+    item.classList.remove('drop-target');
+    if (!DRAG.id || DRAG.id === id) return;
+    const src = $('sessionList').querySelector('.sess-item.dragging');
+    if (!src || src.dataset.bucket !== item.dataset.bucket) return;
+    ev.preventDefault();
+    const rect = item.getBoundingClientRect();
+    const after = ev.clientY > rect.top + rect.height / 2;
+    item.parentNode.insertBefore(src, after ? item.nextSibling : item);
+    saveBucketOrder(item.dataset.bucket);
+  });
+}
 export function renderSessionList() {
   const list = $('sessionList');
   list.textContent = '';
@@ -344,10 +421,10 @@ export function renderSessionList() {
   const match = (s) => !String(s.session_id || '').startsWith('task_')
     && (!q || [s.title, s.session_id, s.model, s.mode].join(' ').toLowerCase().includes(q));
   const meta = (s) => s.meta || {};
-  const live = S.sessData.live.filter(match);
+  const live = byOrder(S.sessData.live.filter(match));
   const liveIds = new Set(live.map((s) => s.session_id));
-  const persisted = (S.sessData.persisted || []).filter((s) => !liveIds.has(s.session_id) && match(s));
-  const archived = S.sessData.archived.filter(match);
+  const persisted = byOrder((S.sessData.persisted || []).filter((s) => !liveIds.has(s.session_id) && match(s)));
+  const archived = byOrder(S.sessData.archived.filter(match));
   const all = live.map((s) => [s, 'live'])
     .concat(persisted.map((s) => [s, 'persisted']))
     .concat(archived.map((s) => [s, 'archived']));
@@ -358,12 +435,12 @@ export function renderSessionList() {
     /* 轮询重渲染会清掉一次性高亮，点击后的短暂窗口里重新带上。 */
     if (Date.now() < S.needsFlashUntil) head.classList.add('flash');
     list.appendChild(head);
-    needs.forEach((s) => list.appendChild(sessionItem(s, 'live')));
+    needs.forEach((s) => list.appendChild(sessionItem(s, 'live', 'needs')));
   }
   const pinned = all.filter(([s]) => meta(s).pinned);
   if (pinned.length) {
     list.appendChild(el('div', 'sess-group', '置顶 · ' + pinned.length));
-    pinned.forEach(([s, k]) => list.appendChild(sessionItem(s, k)));
+    pinned.forEach(([s, k]) => list.appendChild(sessionItem(s, k, 'pinned')));
   }
   const groups = {};
   all.forEach(([s, k]) => {
@@ -372,7 +449,7 @@ export function renderSessionList() {
   });
   Object.keys(groups).sort().forEach((g) => {
     list.appendChild(el('div', 'sess-group', '分组 · ' + g));
-    groups[g].forEach(([s, k]) => list.appendChild(sessionItem(s, k)));
+    groups[g].forEach(([s, k]) => list.appendChild(sessionItem(s, k, 'group:' + g)));
   });
   const rest = all.filter(([s]) => !meta(s).pinned && !meta(s).group);
   const restLive = rest.filter(([, k]) => k === 'live');
@@ -380,26 +457,39 @@ export function renderSessionList() {
   const restArchived = rest.filter(([, k]) => k === 'archived');
   if (restLive.length) {
     list.appendChild(el('div', 'sess-group', '进行中 · ' + restLive.length));
-    restLive.forEach(([s]) => list.appendChild(sessionItem(s, 'live')));
+    restLive.forEach(([s]) => list.appendChild(sessionItem(s, 'live', 'live')));
   }
   if (restPersisted.length) {
-    list.appendChild(el('div', 'sess-group', '已暂停 · ' + restPersisted.length));
-    restPersisted.slice(0, 80).forEach(([s]) => list.appendChild(sessionItem(s, 'persisted')));
+    const buckets = ['今天', '昨天', '近 7 天', '更早'];
+    const by = {};
+    restPersisted.forEach((x) => {
+      const b = dateBucket(x[0]);
+      (by[b] = by[b] || []).push(x);
+    });
+    buckets.forEach((b) => {
+      const items = by[b] || [];
+      if (!items.length) return;
+      list.appendChild(el('div', 'sess-group', '已暂停 · ' + b + ' · ' + items.length));
+      items.slice(0, 80).forEach(([s]) => list.appendChild(sessionItem(s, 'persisted', 'persisted-' + b)));
+    });
   }
   if (restArchived.length) {
     list.appendChild(el('div', 'sess-group', '已归档 · ' + restArchived.length));
-    restArchived.slice(0, 80).forEach(([s]) => list.appendChild(sessionItem(s, 'archived')));
+    restArchived.slice(0, 80).forEach(([s]) => list.appendChild(sessionItem(s, 'archived', 'archived')));
   }
   if (!all.length) {
     list.appendChild(el('div', 'sess-empty', q ? '无匹配会话' : '暂无会话'));
   }
 }
-export function sessionItem(s, kind) {
+export function sessionItem(s, kind, bucket) {
   const id = s.session_id;
   const isLive = kind === 'live';
   const isArchived = kind === 'archived';
   const meta = s.meta || {};
   const b = el('div', 'sess-item' + (id === S.id ? ' active' : ''));
+  b.dataset.sid = id;
+  b.dataset.bucket = bucket || kind;
+  bindDrag(b, id);
   const main = el('div', 'sess-main');
   const title = el('div', 'sess-title');
   if (meta.unread) title.appendChild(el('span', 'unread-dot'));
@@ -409,6 +499,7 @@ export function sessionItem(s, kind) {
   const sub = el('div', 'sess-sub');
   const bits = [];
   if (meta.group) bits.push('[' + meta.group + ']');
+  if (meta.side_of) bits.push('Side of ' + String(meta.side_of).slice(0, 10));
   if (s.model) bits.push(modelDisplay(s.model));
   if (s.mode) bits.push(s.mode);
   if (s.rounds != null) bits.push('轮 ' + s.rounds);
@@ -449,6 +540,18 @@ export function sessionItem(s, kind) {
     };
     acts.appendChild(del);
   } else if (isArchived) {
+    const side = el('button', 'ghost mini', '派生 Side');
+    side.title = '基于该归档会话的工作区/模式/模型派生独立 Side task，并记录 side_of 关联';
+    side.onclick = async (ev) => {
+      ev.stopPropagation();
+      try {
+        const ns = await api('/sessions/' + id + '/side-task', { method: 'POST', body: JSON.stringify({}) });
+        row('system', 'Side task', '已派生 Side task：' + (ns.title || ns.session_id));
+        adoptSession(ns);
+        loadSessions();
+      } catch (e) { row('error', '派生 Side 失败', e.message); }
+    };
+    acts.appendChild(side);
     const del = el('button', 'ghost mini danger', '删除');
     del.onclick = async (ev) => {
       ev.stopPropagation();

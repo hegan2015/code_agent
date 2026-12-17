@@ -3,7 +3,7 @@ import { restoreBlocksCache } from './blocks.js';
 import { send } from './compose.js';
 import { mdBody, row } from './messages.js';
 import { openPersisted, switchLive } from './sessions.js';
-import { RT, S, __PROBE, cacheLoad, cacheRecord, el, input } from './state.js';
+import { RT, S, __PROBE, authToken, cacheLoad, cacheRecord, el, input } from './state.js';
 import { finishReplay, markReplay, scrollStick, thinkSnippet } from './timeline.js';
 import { handle } from './sse-handlers.js';
 /* SSE 自建重连：浏览器 EventSource 自动重连会沿用打开时的 URL（含旧 f<seq>），
@@ -97,7 +97,9 @@ export async function openSessionEvents() {
 export function connect() {
   if (RT.sseRetryTimer) { clearTimeout(RT.sseRetryTimer); RT.sseRetryTimer = 0; }
   if (S.es) S.es.close();
-  const url = '/api/sessions/' + S.id + '/events' + (S.lastEventId ? '?last_event_id=' + S.lastEventId : '');
+  const tok = authToken();
+  const url = '/api/sessions/' + S.id + '/events' + (S.lastEventId ? '?last_event_id=' + S.lastEventId : '')
+    + (tok ? (S.lastEventId ? '&' : '?') + 'token=' + encodeURIComponent(tok) : '');
   const es = new EventSource(url);
   S.es = es;
   es.onopen = () => { sseAttempt = 0; clearSsePaused(); };
