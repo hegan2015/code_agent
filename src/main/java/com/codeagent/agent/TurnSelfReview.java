@@ -33,6 +33,30 @@ public final class TurnSelfReview {
         }
     }
 
+    /** 最终答复是否是一整段缺乏结构的连续长文（无空行分点/小标题/列表，扫读困难）。 */
+    public static boolean needsFormat(String finalText) {
+        if (finalText == null) {
+            return false;
+        }
+        String s = finalText.strip();
+        if (s.length() < 260 || s.contains("```")) {
+            return false;
+        }
+        List<String> lines = s.lines().filter(l -> !l.isBlank()).toList();
+        if (lines.size() > 1) {
+            return false;
+        }
+        for (String line : lines) {
+            String t = line.strip();
+            if (t.startsWith("- ") || t.startsWith("* ") || t.startsWith("> ")
+                    || t.startsWith("#") || t.startsWith("|")
+                    || t.matches("\\d+[.)]\\s+.*")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public static List<Finding> review(Path root, List<String> changedFiles, String finalText,
                                        boolean verificationSeen, boolean dirtySinceVerify) {
         if (finalText == null || finalText.isBlank()) {

@@ -991,6 +991,9 @@ public class AgentLoop {
         if (maybeFixCitations(t, resp)) {
             return true;
         }
+        if (maybeFormatReview(t, resp)) {
+            return true;
+        }
         if (maybeSelfReview(t, resp)) {
             return true;
         }
@@ -1014,6 +1017,19 @@ public class AgentLoop {
             }
         }
         return false;
+    }
+
+    /** 一整段长文在展示端很难扫读：模型收尾后若整段无分段无列表，追一轮只做排版重排。 */
+    private boolean maybeFormatReview(TurnState t, ChatResponse resp) {
+        AgentSession s = t.s;
+        if (s.depth > 0 || s.toolsWithdrawn || t.internal || t.formatNudged
+                || t.turnRounds >= t.maxRounds || resp.text == null
+                || !TurnSelfReview.needsFormat(resp.text)) {
+            return false;
+        }
+        t.formatNudged = true;
+        s.history.add(ChatMessage.user(SystemPrompts.formatNudge(resp.text.length())));
+        return true;
     }
 
     /** 收尾自审 critic pass：不调模型，按确定性规则核对答复与改动/验证证据，问题只纠一次。 */

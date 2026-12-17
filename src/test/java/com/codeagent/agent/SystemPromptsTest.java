@@ -132,6 +132,20 @@ class SystemPromptsTest {
     }
 
     @Test
+    void finalAnswerFormattingRulesAndNudge() throws Exception {
+        String prompt = promptFor("OTHER");
+        assertTrue(prompt.contains("答复排版"));
+        assertTrue(prompt.contains("一句话结论"));
+        assertTrue(prompt.contains("列表分点"));
+        assertTrue(prompt.contains("小标题"));
+
+        String nudge = SystemPrompts.formatNudge(420);
+        assertTrue(nudge.contains("420"));
+        assertTrue(nudge.contains("不要调用工具"));
+        assertTrue(nudge.contains("不得删减"));
+    }
+
+    @Test
     void closingRulesOnlyInjectedForMatchingTurn() throws Exception {
         assertTrue(promptFor("COMMIT").contains("提交与推送"));
         assertTrue(promptFor("REPORT").contains("报告模式"));

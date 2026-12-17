@@ -103,6 +103,8 @@ final class TurnState {
     final Set<String> failureMemoryInjected = new HashSet<>();
     /** 收尾自审每轮只审一次：注入修正提示后不再重复打断。 */
     boolean selfReviewed = false;
+    /** 长段落排版纠正每轮只做一次。 */
+    boolean formatNudged = false;
     /** 本轮是否取得过验证通过证据（Bash 验收命令 / VerifyItem / 自动验证）。 */
     boolean verificationSeen = false;
     /** 计划质量评审每轮只做一次。 */

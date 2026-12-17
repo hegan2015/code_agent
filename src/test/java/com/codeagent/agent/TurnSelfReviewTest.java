@@ -49,4 +49,15 @@ class TurnSelfReviewTest {
         assertTrue(TurnSelfReview.review(temp, List.of(), "结论如下：无需改动。", false, false).isEmpty());
         assertTrue(TurnSelfReview.review(temp, List.of(), "  ", false, true).isEmpty());
     }
+
+    @Test
+    void denseSingleParagraphNeedsFormattingButStructuredTextDoesNot() {
+        String dense = "引用更正是那个文件实际并非那个路径我已核实定义在别处确认几个事件各自独立对应独立文件探针实测解码后参数时长起音过零率这些差异只是听不出区别的可疑来源另外文档只要求说明音效采用外部素材不再在运行时合成因此需要先确定哪条路只调整参数或重新合成替换文件。".repeat(3);
+        assertTrue(TurnSelfReview.needsFormat(dense));
+
+        assertTrue(!TurnSelfReview.needsFormat("结论：无需改动。"));
+        assertTrue(!TurnSelfReview.needsFormat("结论：需要分两处改。\n\n- 第一处：A.java\n- 第二处：B.java"));
+        assertTrue(!TurnSelfReview.needsFormat("结论：先给结论。\n\n" + dense));
+        assertTrue(!TurnSelfReview.needsFormat("```json\n{\"a\":1}\n```"));
+    }
 }
