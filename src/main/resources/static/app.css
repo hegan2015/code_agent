@@ -1486,6 +1486,11 @@ details.think pre {
   color: var(--fg); font-weight: 600; letter-spacing: .4px;
 }
 .drawer-acts { display: flex; gap: 6px; align-items: center; }
+#btnSideSettings {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0;
+  font-size: 19px; line-height: 1;
+}
 .drawer-search { padding: 10px 12px 4px; }
 .drawer-search input {
   width: 100%; background: var(--panel2); color: var(--fg);

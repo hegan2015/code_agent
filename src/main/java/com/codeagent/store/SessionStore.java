@@ -271,6 +271,37 @@ public class SessionStore {
         return baseOf(sessionId).resolve(sessionId + ".jsonl");
     }
 
+    /** 会话轨迹记录的工作区根路径（隔离会话优先 worktree_path）；活跃/暂停/归档均可解析，未知返回 null。 */
+    public String rootOf(String sessionId) {
+        try {
+            checkId(sessionId);
+            Path f = baseOf(sessionId).resolve(sessionId + ".jsonl");
+            if (!Files.exists(f)) {
+                f = baseOf(sessionId).resolve("archive").resolve(sessionId + ".jsonl");
+            }
+            if (!Files.exists(f)) {
+                return null;
+            }
+            try (var lines = Files.lines(f)) {
+                for (String line : lines.limit(5).toList()) {
+                    if (!line.contains("\"session_start\"")) {
+                        continue;
+                    }
+                    Map<String, Object> rec = Json.readMap(line);
+                    if (rec.get("worktree_path") instanceof String wt && !wt.isBlank()) {
+                        return wt;
+                    }
+                    if (rec.get("workspace") instanceof String ws && !ws.isBlank()) {
+                        return ws;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("session root lookup fail session={} msg={}", sessionId, e.getMessage());
+        }
+        return null;
+    }
+
     public record LastTurn(int turnStartRound, int turnRounds, List<Map<String, Object>> files) {
     }
 

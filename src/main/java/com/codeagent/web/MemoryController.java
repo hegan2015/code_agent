@@ -3,6 +3,7 @@ package com.codeagent.web;
 import com.codeagent.agent.SessionManager;
 import com.codeagent.config.AppProps;
 import com.codeagent.memory.MemoryService;
+import com.codeagent.store.SessionStore;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -28,11 +29,13 @@ public class MemoryController {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(MemoryController.class);
 
     private final SessionManager sessions;
+    private final SessionStore store;
     private final AppProps props;
     private final MemoryService memory;
 
-    public MemoryController(SessionManager sessions, AppProps props, MemoryService memory) {
+    public MemoryController(SessionManager sessions, SessionStore store, AppProps props, MemoryService memory) {
         this.sessions = sessions;
+        this.store = store;
         this.props = props;
         this.memory = memory;
     }
@@ -122,6 +125,10 @@ public class MemoryController {
                 return sessions.get(sessionId).root().toAbsolutePath().normalize();
             } catch (Exception e) {
                 log.debug("workspace lookup fail session={} msg={}", sessionId, e.getMessage());
+            }
+            String persistedRoot = store.rootOf(sessionId);
+            if (persistedRoot != null && !persistedRoot.isBlank()) {
+                return Path.of(persistedRoot).toAbsolutePath().normalize();
             }
         }
         return Path.of(props.getWorkspace()).toAbsolutePath().normalize();
