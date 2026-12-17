@@ -23,6 +23,11 @@ struct SessionInfo: Identifiable, Equatable {
     var createdAt: Int64
     /// 最近活动时间（毫秒）：运行中取轨迹 mtime，历史取 modified；旧服务端未下发时退回 createdAt
     var updatedAt: Int64
+    /// 侧栏手动排序（meta.order）；nil 表示未排序
+    var order: Double? = nil
+    /// 派生的 Side task 关联（meta.side_of / side_of_title）
+    var sideOf: String = ""
+    var sideOfTitle: String = ""
 
     static func == (lhs: SessionInfo, rhs: SessionInfo) -> Bool {
         lhs.id == rhs.id && lhs.state == rhs.state && lhs.rounds == rhs.rounds
@@ -31,7 +36,20 @@ struct SessionInfo: Identifiable, Equatable {
             && lhs.pinned == rhs.pinned && lhs.unread == rhs.unread && lhs.group == rhs.group
             && lhs.workspace == rhs.workspace && lhs.currency == rhs.currency
             && lhs.isolated == rhs.isolated && lhs.createdAt == rhs.createdAt
-            && lhs.updatedAt == rhs.updatedAt
+            && lhs.updatedAt == rhs.updatedAt && lhs.order == rhs.order
+            && lhs.sideOf == rhs.sideOf && lhs.sideOfTitle == rhs.sideOfTitle
+    }
+
+    /// 已暂停会话按最近活动日期分桶（与 Web 端 dateBucket 同口径，用本地时区零点）
+    var dateBucket: String {
+        let t = Double(updatedAt)
+        guard t > 0 else { return "更早" }
+        let startToday = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970 * 1000
+        let day = 86_400_000.0
+        if t >= startToday { return "今天" }
+        if t >= startToday - day { return "昨天" }
+        if t >= startToday - 6 * day { return "近 7 天" }
+        return "更早"
     }
 }
 
@@ -202,7 +220,10 @@ extension SessionInfo {
             unread: j["meta"]["unread"].boolOr(),
             group: j["meta"]["group"].text,
             createdAt: Int64(j["created_at"].doubleOr(0)),
-            updatedAt: Int64(j["updated_at"].doubleOr(j["created_at"].doubleOr(0)))
+            updatedAt: Int64(j["updated_at"].doubleOr(j["created_at"].doubleOr(0))),
+            order: j["meta"]["order"].double,
+            sideOf: j["meta"]["side_of"].text,
+            sideOfTitle: j["meta"]["side_of_title"].text
         )
     }
 

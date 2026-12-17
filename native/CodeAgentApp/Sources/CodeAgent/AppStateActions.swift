@@ -116,6 +116,54 @@ extension AppState {
         xs.filter(\.pinned) + xs.filter { !$0.pinned }
     }
 
+    /// 按 meta.order 升序（未排序的保持原相对顺序垫底）
+    func orderedByMeta(_ xs: [SessionInfo]) -> [SessionInfo] {
+        xs.enumerated().sorted { a, b in
+            let oa = a.element.order ?? .greatestFiniteMagnitude
+            let ob = b.element.order ?? .greatestFiniteMagnitude
+            if oa != ob { return oa < ob }
+            return a.offset < b.offset
+        }.map(\.element)
+    }
+
+    /// 侧栏会话显示顺序：先按 meta.order，再置顶优先（与 Web renderSessionList 一致）
+    func displayOrder(_ xs: [SessionInfo]) -> [SessionInfo] {
+        let s = orderedByMeta(xs)
+        return s.filter(\.pinned) + s.filter { !$0.pinned }
+    }
+
+    /// 同一日期桶内拖拽排序：重排后按显示顺序写回每项 meta.order（1..n）
+    func moveSession(bucket: String, draggedID: String, targetID: String, after: Bool) async {
+        guard draggedID != targetID else { return }
+        var rows = displayOrder(persisted.filter { $0.dateBucket == bucket })
+        guard let from = rows.firstIndex(where: { $0.id == draggedID }),
+              rows.contains(where: { $0.id == targetID }) else { return }
+        let item = rows.remove(at: from)
+        guard let ti = rows.firstIndex(where: { $0.id == targetID }) else { return }
+        rows.insert(item, at: after ? min(ti + 1, rows.count) : ti)
+        for (i, row) in rows.enumerated() {
+            let newOrder = Double(i + 1)
+            if row.order == newOrder { continue }
+            do { _ = try await backend.meta(row.id, body: ["order": newOrder]) }
+            catch { failure = error.localizedDescription }
+        }
+        await refreshSessions()
+    }
+
+    /// 从当前/归档会话派生 Side task（沿用工作区/模式/模型，meta 记 side_of）
+    func sideTask(_ id: String) async {
+        do {
+            let j = try await backend.sideTask(id)
+            let nid = j["session_id"].text
+            await refreshSessions()
+            if !nid.isEmpty { select(nid) }
+            let t = j["title"].text
+            notice = "已派生 Side task：" + (t.isEmpty ? nid : t)
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
+
     func decide(requestID: String, decision: String, scope: String, reason: String? = nil) async {
         guard let id = selectedID else { return }
         await decide(sessionID: id, requestID: requestID, decision: decision, scope: scope, reason: reason)

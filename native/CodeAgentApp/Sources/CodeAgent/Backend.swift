@@ -103,6 +103,12 @@ final class Backend {
     /// 历史会话就地加载：原 id 续写同一轨迹，不复制新会话
     func reload(_ id: String) async throws -> J { try await request("api/sessions/\(id)/reload", method: "POST") }
     func archive(_ id: String) async throws -> J { try await request("api/sessions/\(id)/archive", method: "POST") }
+    /// 从会话（含归档）派生 Side task：沿用原工作区/模式/模型，meta 记 side_of
+    func sideTask(_ id: String, title: String? = nil) async throws -> J {
+        var body: [String: Any] = [:]
+        if let title, !title.trimmingCharacters(in: .whitespaces).isEmpty { body["title"] = title }
+        return try await request("api/sessions/\(id)/side-task", method: "POST", body: body)
+    }
     func unarchive(_ id: String) async throws -> J { try await request("api/sessions/\(id)/unarchive", method: "POST") }
     func deleteArchive(_ id: String) async throws -> J { try await request("api/archive/\(id)", method: "DELETE") }
     func interrupt(_ id: String) async throws -> J { try await request("api/sessions/\(id)/interrupt", method: "POST") }
@@ -190,6 +196,46 @@ final class Backend {
     /// 跨会话用量（近 N 天）：totals / top_tools / top_read_files / 各会话成本
     func usage(days: Int = 30) async throws -> J {
         try await request("api/usage", query: ["days": String(days)])
+    }
+
+    /// 进程内结构化运行指标（/api/metrics 摘要）
+    func metrics() async throws -> J { try await request("api/metrics") }
+
+    // MARK: - 记忆治理
+
+    private func memPath(_ scope: String, _ name: String) -> String {
+        let file = name.hasSuffix(".md") ? name : name + ".md"
+        // 不预编码：URL.appendingPathComponent 会统一编码，预编码会把 % 再转成 %25（中文文件名会 404）
+        return "api/memory/\(scope)/\(file)"
+    }
+
+    func memoryList(sessionID: String?, scope: String = "", q: String = "") async throws -> J {
+        var query: [String: String] = [:]
+        if let sessionID, !sessionID.isEmpty { query["session_id"] = sessionID }
+        if !scope.isEmpty { query["scope"] = scope }
+        if !q.isEmpty { query["q"] = q }
+        return try await request("api/memory", query: query)
+    }
+
+    func memoryGet(sessionID: String?, scope: String, name: String) async throws -> J {
+        try await request(memPath(scope, name), query: sessionQuery(sessionID))
+    }
+
+    func memoryCreate(sessionID: String?, scope: String, title: String, type: String, body: String) async throws -> J {
+        var b: [String: Any] = ["scope": scope, "title": title, "type": type, "body": body]
+        if let sessionID, !sessionID.isEmpty { b["session_id"] = sessionID }
+        return try await request("api/memory", method: "POST", body: b)
+    }
+
+    func memoryUpdate(sessionID: String?, scope: String, name: String, title: String, type: String,
+                      body: String) async throws -> J {
+        var b: [String: Any] = ["title": title, "type": type, "body": body]
+        if let sessionID, !sessionID.isEmpty { b["session_id"] = sessionID }
+        return try await request(memPath(scope, name), method: "PUT", body: b)
+    }
+
+    func memoryDelete(sessionID: String?, scope: String, name: String) async throws -> J {
+        try await request(memPath(scope, name), method: "DELETE", query: sessionQuery(sessionID))
     }
 
     func indexStatus(_ sessionID: String? = nil) async throws -> J {

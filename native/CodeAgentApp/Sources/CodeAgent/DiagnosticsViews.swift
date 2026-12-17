@@ -14,12 +14,14 @@ struct DiagnosticsPane: View {
     private var wiki: J { state.ui.diagWiki }
     private var lsp: J { state.ui.diagLsp }
     private var auto: J { state.ui.diagAuto }
+    private var metrics: J { state.ui.diagMetrics }
+    private var msum: J { metrics["summary"] }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: DS.gapS) {
                 IconChip(symbol: "stethoscope", color: DS.accent2, size: 20)
-                Text("用量 · 路由 · 索引 · 百科 · LSP")
+                Text("用量 · 运行指标 · 路由 · 索引 · 百科 · LSP")
                     .font(.system(size: 11)).foregroundStyle(DS.sub)
                 Spacer()
                 if state.ui.diagRebuilding { ProgressView().controlSize(.mini) }
@@ -37,6 +39,7 @@ struct DiagnosticsPane: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: DS.gapM) {
                     usageSection
+                    metricsSection
                     autoSection
                     indexSection
                     wikiSection
@@ -263,6 +266,40 @@ struct DiagnosticsPane: View {
                 }
             }
         }
+    }
+
+    private var metricsSection: some View {
+        section("运行指标（本进程，/api/metrics）") {
+            if !metrics.exists || !msum.exists {
+                empty(state.ui.diagLoading ? "读取中…" : "暂无运行指标")
+            } else {
+                usageRow("运行时长 / 轮次",
+                         fmtUptime(metrics["uptime_s"].doubleOr(0)) + " · \(msum["rounds"].intOr(0)) 轮")
+                usageRow("模型调用",
+                         "\(msum["llm_calls"].intOr(0)) 次 · 均值 \(fmtMs(msum["llm_latency"]["avg_ms"])) · p95 \(fmtMs(msum["llm_latency"]["p95_ms"]))")
+                usageRow("首字延迟 TTFT",
+                         "均值 \(fmtMs(msum["ttft"]["avg_ms"])) · p50 \(fmtMs(msum["ttft"]["p50_ms"])) · p95 \(fmtMs(msum["ttft"]["p95_ms"])) · p99 \(fmtMs(msum["ttft"]["p99_ms"]))")
+                usageRow("Token",
+                         "输入 \(fmtM(msum["prompt_tokens"].intOr(0))) · 输出 \(fmtM(msum["completion_tokens"].intOr(0))) · 缓存 \(fmtM(msum["cached_tokens"].intOr(0)))")
+                usageRow("缓存命中", pctText(msum["cache_hit_ratio"].double))
+                usageRow("工具调用",
+                         "\(msum["tool_calls"].intOr(0)) 次 · 均值 \(fmtMs(msum["tool_latency"]["avg_ms"])) · p95 \(fmtMs(msum["tool_latency"]["p95_ms"]))")
+                usageRow("压缩 / 无进展",
+                         "\(msum["compactions"].intOr(0)) 次压缩 · 警告 \(msum["no_progress_warns"].intOr(0)) · 熔断 \(msum["no_progress_blocks"].intOr(0))")
+            }
+        }
+    }
+
+    private func fmtMs(_ v: J) -> String {
+        guard let d = v.double else { return "-" }
+        if d >= 1000 { return String(format: "%.2fs", d / 1000) }
+        return String(format: "%.0fms", d)
+    }
+
+    private func fmtUptime(_ s: Double) -> String {
+        if s >= 3600 { return String(format: "%.1fh", s / 3600) }
+        if s >= 60 { return String(format: "%.1fm", s / 60) }
+        return String(format: "%.0fs", s)
     }
 
     /// 与 Web 用量面板同口径：token/字符一律按百万两位小数展示

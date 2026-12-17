@@ -132,6 +132,7 @@ struct SettingsSheet: View {
                 connectionTab.tag(0).tabItem { Label("连接", systemImage: "network") }
                 securityTab.tag(1).tabItem { Label("安全", systemImage: "lock.shield") }
                 modelsTab.tag(2).tabItem { Label("管理", systemImage: "slider.horizontal.3") }
+                memoryTab.tag(4).tabItem { Label("记忆", systemImage: "memorychip") }
                 aboutTab.tag(3).tabItem { Label("关于", systemImage: "info.circle") }
             }
             Rectangle().fill(DS.line).frame(height: 1)
@@ -244,6 +245,21 @@ struct SettingsSheet: View {
                         .font(.system(size: 10)).foregroundStyle(DS.faint)
                 }
                 VStack(alignment: .leading, spacing: 6) {
+                    SectionLabel(text: "上下文压缩（全局 settings.compact）")
+                    Toggle("自动压缩（关闭后手动 /compact 仍执行）", isOn: state.binding(\.ui.compactEnabled))
+                        .toggleStyle(.switch).controlSize(.mini).font(.system(size: 11))
+                    Toggle("阈值自适应（按缓存命中率/窗口压力/累计花费微调）", isOn: state.binding(\.ui.compactAdaptive))
+                        .toggleStyle(.switch).controlSize(.mini).font(.system(size: 11))
+                    formRow("驱逐", TextField("evict_ratio 0.5~0.95（留空用默认）", text: state.binding(\.ui.compactEvict))
+                        .textFieldStyle(.roundedBorder))
+                    formRow("摘要", TextField("summary_ratio 0.5~0.95（留空用默认）", text: state.binding(\.ui.compactSummary))
+                        .textFieldStyle(.roundedBorder))
+                    Button("保存压缩设置") { Task { await state.saveCompactSettings() } }
+                        .buttonStyle(.webGhost).controlSize(.small)
+                    Text("阈值留空用默认（evict 0.55 / summary 0.85），且 evict_ratio 须小于 summary_ratio；增量摘要自动合并上一轮摘要；自适应开启后暖缓存推迟驱逐、冷缓存提前驱逐。")
+                        .font(.system(size: 10)).foregroundStyle(DS.faint)
+                }
+                VStack(alignment: .leading, spacing: 6) {
                     SectionLabel(text: "语义检索 embedding（OpenAI 兼容 /embeddings，可空）")
                     formRow("model", TextField("如 text-embedding-v4", text: state.binding(\.ui.embModel))
                         .textFieldStyle(.roundedBorder))
@@ -310,6 +326,136 @@ struct SettingsSheet: View {
         }
         .background(DS.bg)
         .task { await state.loadManagement() }
+    }
+
+    private var memoryTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DS.gapL) {
+                VStack(alignment: .leading, spacing: 6) {
+                    SectionLabel(text: "记忆（跨会话，用户级 + 项目级）")
+                    if !state.ui.memMeta.isEmpty {
+                        Text(state.ui.memMeta).font(DS.mono(10)).foregroundStyle(DS.faint)
+                            .lineLimit(2).truncationMode(.middle)
+                    }
+                    HStack(spacing: 6) {
+                        Picker("", selection: state.binding(\.ui.memScope)) {
+                            Text("全部").tag("")
+                            Text("用户级").tag("user")
+                            Text("项目级").tag("project")
+                        }
+                        .labelsHidden().frame(width: 100)
+                        .onChange(of: state.ui.memScope) { _, _ in
+                            Task { await state.loadMemory() }
+                        }
+                        TextField("搜索标题/正文", text: state.binding(\.ui.memQuery))
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { Task { await state.loadMemory() } }
+                        Button {
+                            Task { await state.loadMemory() }
+                        } label: {
+                            Label("搜索", systemImage: "magnifyingglass")
+                        }
+                        .buttonStyle(.webGhost).controlSize(.small)
+                        Button("+ 新建记忆") {
+                            Task { await state.openMemoryForm(nil) }
+                        }
+                        .buttonStyle(.webGhost).controlSize(.small)
+                    }
+                    if state.ui.memLoading {
+                        ProgressView().controlSize(.mini)
+                    }
+                    if state.ui.memEntries.isEmpty && !state.ui.memLoading {
+                        Text("暂无记忆（模型可用 Remember 写入，或点「新建记忆」）")
+                            .font(.system(size: 11)).foregroundStyle(DS.faint)
+                    }
+                    ForEach(Array(state.ui.memEntries.enumerated()), id: \.offset) { _, e in
+                        HStack(spacing: 6) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    badge(e["scope"].text == "user" ? "用户级" : "项目级",
+                                          e["scope"].text == "user" ? DS.accent2 : DS.accent)
+                                    Text(e["title"].text.isEmpty ? e["name"].text : e["title"].text)
+                                        .font(DS.mono(11, .semibold)).foregroundStyle(DS.fg)
+                                        .lineLimit(1).truncationMode(.tail)
+                                }
+                                Text(memoryBits(e)).font(DS.mono(10)).foregroundStyle(DS.dim2)
+                                    .lineLimit(1).truncationMode(.tail)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            Spacer(minLength: 4)
+                            Button("编辑") { Task { await state.openMemoryForm(e) } }
+                                .buttonStyle(.webMini)
+                            Button("删除") { confirmDeleteMemory(e) }
+                                .buttonStyle(.webMini).foregroundStyle(DS.err)
+                        }
+                        .padding(.vertical, 3)
+                    }
+                    if state.ui.memFormOpen { memoryForm }
+                    Text("记忆以 Markdown 存于项目 memory/ 或用户记忆目录，改动下一轮注入生效；写入/删除均即时落盘。")
+                        .font(.system(size: 10)).foregroundStyle(DS.faint)
+                }
+            }
+            .padding(DS.gapL)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(DS.bg)
+        .task { await state.loadMemory() }
+    }
+
+    private func memoryBits(_ e: J) -> String {
+        var bits: [String] = []
+        if !e["type"].text.isEmpty { bits.append(e["type"].text) }
+        if !e["written_at"].text.isEmpty { bits.append("更新 " + e["written_at"].text) }
+        if !e["name"].text.isEmpty { bits.append(e["name"].text + ".md") }
+        bits.append("\(e["size"].intOr(0))B")
+        return bits.joined(separator: " · ")
+    }
+
+    private var memoryForm: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            formRow("层级", Picker("", selection: state.binding(\.ui.memDraftScope)) {
+                Text("项目级").tag("project")
+                Text("用户级").tag("user")
+            }.labelsHidden().disabled(state.ui.memEditingName != nil))
+            formRow("标题", TextField("标题（如：构建命令约定）", text: state.binding(\.ui.memDraftTitle))
+                .textFieldStyle(.roundedBorder))
+            formRow("类型", TextField("type（如 经验 / 约束 / user / note）", text: state.binding(\.ui.memDraftType))
+                .textFieldStyle(.roundedBorder))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("正文（Markdown，改动下一轮注入生效）").font(.system(size: 11)).foregroundStyle(DS.dim)
+                TextEditor(text: state.binding(\.ui.memDraftBody))
+                    .font(DS.mono(11))
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 150)
+                    .padding(4)
+                    .background(DS.panel2, in: RoundedRectangle(cornerRadius: 5))
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(DS.line, lineWidth: 1))
+            }
+            HStack(spacing: 8) {
+                Button("保存记忆") { Task { await state.saveMemoryDraft() } }.buttonStyle(.webPrimary)
+                Button("取消") {
+                    state.ui.memFormOpen = false
+                    state.ui.memEditingName = nil
+                    state.ui.memEditingScope = ""
+                }.buttonStyle(.webGhost)
+            }
+        }
+        .padding(10)
+        .background(DS.panel, in: RoundedRectangle(cornerRadius: DS.rMD, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: DS.rMD, style: .continuous).stroke(DS.accent, lineWidth: 1))
+    }
+
+    private func confirmDeleteMemory(_ e: J) {
+        let name = e["name"].text
+        let scopeText = e["scope"].text == "user" ? "用户级" : "项目级"
+        let a = NSAlert()
+        a.messageText = "删除记忆 \(name)（\(scopeText)）？"
+        a.informativeText = "将永久删除该记忆的 Markdown 文件，下一轮起不再注入。"
+        a.addButton(withTitle: "删除")
+        a.addButton(withTitle: "取消")
+        if a.runModal() == .alertFirstButtonReturn {
+            Task { await state.deleteMemory(e) }
+        }
     }
 
     private func mcpBits(_ sv: J) -> String {

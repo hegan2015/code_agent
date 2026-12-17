@@ -16,6 +16,7 @@ extension AppState {
         do { ui.diagWiki = try await backend.wikiStatus(id) } catch { errors.append("百科：\(error.localizedDescription)") }
         do { ui.diagLsp = try await backend.lspStatus(id) } catch { errors.append("LSP：\(error.localizedDescription)") }
         do { ui.diagAuto = try await backend.models(id)["auto"] } catch { errors.append("路由：\(error.localizedDescription)") }
+        do { ui.diagMetrics = try await backend.metrics() } catch { errors.append("指标：\(error.localizedDescription)") }
         ui.diagNote = errors.joined(separator: "；")
     }
 

@@ -138,4 +138,26 @@ struct UIState {
     var embBaseURL = ""
     var embKeyEnv = ""
     var embBatchSize = ""
+    // 会话行实测高度：拖拽排序判定落在上半还是下半（对应 Web drop 的 after 判定）
+    var sessionRowH: [String: CGFloat] = [:]
+    // 压缩设置（全局 merged.compact）
+    var compactEnabled = true
+    var compactAdaptive = true
+    var compactEvict = ""
+    var compactSummary = ""
+    // 记忆治理（设置 → 记忆）
+    var memEntries: [J] = []
+    var memMeta = ""
+    var memScope = ""
+    var memQuery = ""
+    var memLoading = false
+    var memFormOpen = false
+    var memEditingName: String?
+    var memEditingScope = ""
+    var memDraftScope = "project"
+    var memDraftTitle = ""
+    var memDraftType = ""
+    var memDraftBody = ""
+    // 诊断运行指标（/api/metrics）
+    var diagMetrics = J(nil)
 }

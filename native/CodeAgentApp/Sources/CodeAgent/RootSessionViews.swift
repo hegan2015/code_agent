@@ -103,7 +103,9 @@ struct RootView: View {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     group("运行中", state.live, empty: "没有运行中的会话", kind: .live,
                           needs: state.pendingCount > 0)
-                    if !state.persisted.isEmpty { group("本地记录", state.persisted, empty: nil, kind: .paused) }
+                    ForEach(Array(pausedBuckets.enumerated()), id: \.offset) { _, b in
+                        group("本地记录 · \(b.0)", b.1, empty: nil, kind: .paused, bucket: b.0)
+                    }
                     if !state.archived.isEmpty { group("归档", state.archived, empty: nil, kind: .archived) }
                 }
                 .padding(.horizontal, 8).padding(.bottom, 8)
@@ -144,10 +146,22 @@ struct RootView: View {
         .help(help)
     }
 
+    /// 已暂停会话按活动日期分桶（今天 / 昨天 / 近 7 天 / 更早），过滤后空桶不渲染
+    private var pausedBuckets: [(String, [SessionInfo])] {
+        let q = state.ui.sidebarFilter.lowercased()
+        let rows = state.orderedByMeta(state.persisted).filter { s in
+            q.isEmpty || [s.title, s.id, s.workspace].joined(separator: " ").lowercased().contains(q)
+        }
+        return ["今天", "昨天", "近 7 天", "更早"].compactMap { k in
+            let xs = rows.filter { $0.dateBucket == k }
+            return xs.isEmpty ? nil : (k, xs)
+        }
+    }
+
     /// .sess-group：小号大写分组标题；有待审批时整组标黄
     @ViewBuilder
     private func group(_ title: String, _ rows: [SessionInfo], empty: String?,
-                         kind: SessionKind, needs: Bool = false) -> some View {
+                         kind: SessionKind, needs: Bool = false, bucket: String? = nil) -> some View {
         let filtered = self.filtered(rows)
         HStack(spacing: 6) {
             SectionLabel(text: title)
@@ -161,8 +175,9 @@ struct RootView: View {
         if filtered.isEmpty, let empty {
             Text(empty).font(DS.mono(12)).foregroundStyle(DS.dim2).padding(.horizontal, 8).padding(.vertical, 6)
         }
-        ForEach(ordered(filtered)) { s in
-            SessionRow(session: s, state: state, kind: kind, active: state.selectedID == s.id) {
+        ForEach(state.displayOrder(filtered)) { s in
+            SessionRow(session: s, state: state, kind: kind, active: state.selectedID == s.id,
+                       dragBucket: bucket) {
                 if kind == .live { state.select(s.id) } else { Task { await state.loadSession(s.id) } }
             }
         }
@@ -197,7 +212,7 @@ struct RootView: View {
     }
 
     private func ordered(_ rows: [SessionInfo]) -> [SessionInfo] {
-        rows.filter(\.pinned) + rows.filter { !$0.pinned }
+        state.displayOrder(rows)
     }
 }
 
@@ -254,11 +269,35 @@ struct NoSessionView: View {
 enum SessionKind { case live, paused, archived }
 
 /// .sess-item：一张卡，选中态用 accent 描边 + ring
+private extension View {
+    /// 已暂停分区：行可拖拽，落到目标行上半=插到前面、下半=插到后面（与 Web drop 判定一致）
+    @ViewBuilder
+    func sessionDragDrop(enabled: Bool, id: String, bucket: String, state: AppState) -> some View {
+        if enabled {
+            self
+                .draggable(id)
+                .dropDestination(for: String.self) { items, location in
+                    guard let src = items.first, src != id else { return false }
+                    Task { @MainActor in
+                        let h = state.ui.sessionRowH[id] ?? 58
+                        let after = location.y > h / 2
+                        await state.moveSession(bucket: bucket, draggedID: src, targetID: id, after: after)
+                    }
+                    return true
+                }
+        } else {
+            self
+        }
+    }
+}
+
 struct SessionRow: View {
     let session: SessionInfo
     let state: AppState
     var kind: SessionKind = .live
     let active: Bool
+    /// 非 nil 表示该行处于可按日期桶拖拽排序的「已暂停」分区
+    var dragBucket: String? = nil
     let onTap: () -> Void
 
     var body: some View {
@@ -294,6 +333,10 @@ struct SessionRow: View {
                 }
                 HStack(spacing: 6) {
                     if !session.group.isEmpty { tag(session.group, DS.accent2) }
+                    if !session.sideOf.isEmpty {
+                        tag("Side of " + String(session.sideOf.prefix(10)), DS.accent2)
+                            .help(session.sideOfTitle.isEmpty ? session.sideOf : session.sideOfTitle)
+                    }
                     if !session.mode.isEmpty { tag(session.mode, DS.accent) }
                     if !session.model.isEmpty { tag(session.model, DS.dim2) }
                     Spacer(minLength: 4)
@@ -313,9 +356,14 @@ struct SessionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .background(GeometryReader { g in
+            Color.clear.onAppear { state.ui.sessionRowH[session.id] = g.size.height }
+        })
+        .sessionDragDrop(enabled: dragBucket != nil && kind == .paused,
+                         id: session.id, bucket: dragBucket ?? "", state: state)
     }
 
-    /// .sess-acts：行内迷你动作；live=删除，paused=加载/归档，archived=加载/永久删除
+    /// .sess-acts：行内迷你动作；live=删除，paused=加载/归档，archived=加载/派生 Side/永久删除
     @ViewBuilder
     private var rowActs: some View {
         HStack(spacing: 4) {
@@ -333,6 +381,9 @@ struct SessionRow: View {
             case .archived:
                 rowAct("加载", help: "原会话就地加载并继续（不复制新会话）") {
                     Task { await state.loadSession(session.id) }
+                }
+                rowAct("派生 Side", help: "基于该归档会话的工作区/模式/模型派生独立 Side task") {
+                    Task { await state.sideTask(session.id) }
                 }
                 rowAct("删除", danger: true, help: "永久删除归档，不可恢复") { confirmDeleteArchived() }
             }

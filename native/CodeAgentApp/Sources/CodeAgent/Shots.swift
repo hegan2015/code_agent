@@ -34,6 +34,12 @@ func runShot() {
             await s.loadCheckpoints()
             await s.loadTree(path: "")
         }
+        if target == "management-compact" { await s.loadManagement() }
+        if target == "memory" || target == "memory-open" { await s.loadMemory() }
+        if target == "memory-open", let e = s.ui.memEntries.first {
+            await s.openMemoryForm(e)
+            print("[shot] memory-open name=\(e["name"].text) title=\(s.ui.memDraftTitle) body=\(s.ui.memDraftBody.count) err=\(s.failure ?? "-")")
+        }
         if target.hasPrefix("live") {
             // 不注入样本：等 SSE 连上，看真实事件驱动出来的状态
             // 服务端回放已合并 subagent_progress（21 万条 → 2.6 万条，2s 内发完），等 5s 足够
@@ -265,6 +271,23 @@ enum ShotData {
                "scope": "plugin", "loaded": false]),
         ]
         s.ui.mgResident = "常驻 4 个 · 会话可再加载"
+        s.ui.compactEnabled = true
+        s.ui.compactAdaptive = true
+        s.ui.compactEvict = "0.55"
+        s.ui.compactSummary = "0.85"
+        s.ui.diagMetrics = J([
+            "uptime_s": 7_420.5,
+            "summary": [
+                "rounds": 5_402, "llm_calls": 6_118,
+                "prompt_tokens": 372_100_000, "completion_tokens": 4_610_000, "cached_tokens": 331_900_000,
+                "cache_hit_ratio": 0.892,
+                "ttft": ["avg_ms": 820.0, "p50_ms": 690.0, "p95_ms": 2_140.0, "p99_ms": 3_860.0, "count": 6_118],
+                "llm_latency": ["avg_ms": 4_120.0, "p50_ms": 3_400.0, "p95_ms": 9_800.0, "p99_ms": 18_200.0, "count": 6_118],
+                "tool_calls": 7_210,
+                "tool_latency": ["avg_ms": 340.0, "p50_ms": 120.0, "p95_ms": 1_560.0, "p99_ms": 4_200.0, "count": 7_210],
+                "compactions": 14, "no_progress_warns": 3, "no_progress_blocks": 1,
+            ],
+        ])
     }
 
     /// 离屏验证要把按终态折叠的执行卡/步卡展开（真实交互中用户点标题即可）
@@ -575,6 +598,44 @@ enum ShotData {
             s.ui.embKeyEnv = "DASHSCOPE_API_KEY"
             s.ui.embBatchSize = "10"
             shot(SettingsSheet(state: s), "ca_management_emb", 720, 760)
+        case "management-compact":
+            s.ui.settingsTab = 2
+            shot(SettingsSheet(state: s), "ca_management_compact", 720, 1100)
+        case "memory":
+            s.ui.settingsTab = 4
+            shot(SettingsSheet(state: s), "ca_memory", 720, 760)
+        case "memory-open":
+            s.ui.settingsTab = 4
+            shot(SettingsSheet(state: s), "ca_memory_open", 720, 900)
+        case "memory-form":
+            s.ui.settingsTab = 4
+            s.ui.memFormOpen = true
+            s.ui.memEditingName = nil
+            s.ui.memDraftScope = "project"
+            s.ui.memDraftTitle = "构建命令约定"
+            s.ui.memDraftType = "约束"
+            s.ui.memDraftBody = "离线构建用 `./mvnw -o -q -DskipTests package`。"
+            shot(SettingsSheet(state: s), "ca_memory_form", 720, 900)
+        case "sidebar-buckets":
+            let now = Date().timeIntervalSince1970 * 1000
+            func row(_ id: String, _ title: String, _ ago: Double, _ order: Double,
+                     sideOf: String = "", sideTitle: String = "", created: Bool = false) -> SessionInfo {
+                SessionInfo(id: id, title: title, state: "PAUSED", mode: "ASK", model: "deepseek-flash",
+                            workspace: "/Users/hegan/codeagent-workspace", rounds: 12, cost: 0.42,
+                            currency: "CNY", pending: 0, queued: 0, isolated: false, pinned: false,
+                            unread: false, group: created ? "分派" : "", createdAt: Int64(now - ago - 60_000),
+                            updatedAt: Int64(now - ago), order: order, sideOf: sideOf, sideOfTitle: sideTitle)
+            }
+            s.persisted = [
+                row("s_today_1", "今天 · 排序 1", 60_000, 1),
+                row("s_today_2", "今天 · 排序 2", 120_000, 2),
+                row("s_yday_1", "昨天 · 唯一", 90_000_000, 1, sideOf: "s_parent_123456789", sideTitle: "父会话"),
+                row("s_week_1", "近 7 天 · 甲", 300_000_000, 1),
+                row("s_week_2", "近 7 天 · 乙", 400_000_000, 2),
+                row("s_old_1", "更早 · 甲", 900_000_000, 1),
+            ]
+            s.archived = [row("s_arch_1", "归档 · 可派生 Side", 500_000_000, 1)]
+            shot(sidebarBuckets(s), "ca_sidebar_buckets", 400, 760)
         case "diag":
             s.ui.diagUsage = J([
                 "days": 30,
@@ -679,6 +740,35 @@ enum ShotData {
             Spacer(minLength: 0)
         }
         .padding(8)
+        .background(DS.panel)
+    }
+
+    /// 已暂停分区按日期桶分组的样本渲染（与 RootView 侧栏同口径）
+    static func sidebarBuckets(_ s: AppState) -> some View {
+        let order = ["今天", "昨天", "近 7 天", "更早"]
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(order, id: \.self) { b in
+                    let rows = s.persisted.filter { $0.dateBucket == b }
+                    if !rows.isEmpty {
+                        SectionLabel(text: "本地记录 · \(b)")
+                        ForEach(s.displayOrder(rows)) { row in
+                            SessionRow(session: row, state: s, kind: .paused, active: false,
+                                       dragBucket: b) {}
+                        }
+                    }
+                }
+                let arch = s.archived
+                if !arch.isEmpty {
+                    SectionLabel(text: "归档").padding(.top, 6)
+                    ForEach(arch) { row in
+                        SessionRow(session: row, state: s, kind: .archived, active: false) {}
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(8)
+        }
         .background(DS.panel)
     }
 
