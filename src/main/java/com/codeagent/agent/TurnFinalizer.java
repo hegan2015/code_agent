@@ -205,19 +205,42 @@ final class TurnFinalizer {
     /** 轮末产物：自动记忆萃取、只读污染检测、蒸馏观察、未完成清单。 */
     private void applyEndArtifacts(TurnState t, Map<String, Object> rp, TaskLedger.Ledger finalLedger) {
         AgentSession s = t.s;
-        /* 自动记忆萃取：用户新说的约束落项目记忆，下次会话直接继承。
+        /* 自动记忆萃取：用户新说的约束落项目记忆，偏好落用户级记忆（固定召回），下次会话直接继承。
            约束是用户意图而非本轮成果，失败/部分完成的轮次同样要落盘，否则重启即丢。 */
         if (s.depth == 0 && !t.internal) {
             List<String> fresh = new ArrayList<>(s.pinnedConstraints);
             fresh.removeAll(t.constraintsBefore);
-            if (!fresh.isEmpty()) {
+            boolean prefEnabled = props.isPreferenceMemoryEnabled();
+            UserPreferenceSediment.Result split = prefEnabled
+                    ? UserPreferenceSediment.extract(t.userText, fresh)
+                    : new UserPreferenceSediment.Result(List.of(), fresh);
+            if (!split.projectConstraints().isEmpty()) {
                 try {
-                    String body = "- " + String.join("\n- ", fresh);
+                    String body = "- " + String.join("\n- ", split.projectConstraints());
                     String title = "约束-" + Integer.toHexString(body.hashCode());
                     String path = memory.remember(s, "project", "约束", title, body);
                     rp.put("memory_written", path);
                 } catch (Exception e) {
                     log.debug("auto memory fail session={} msg={}", s.id, e.getMessage());
+                }
+            }
+            if (!split.preferences().isEmpty()) {
+                List<String> saved = new ArrayList<>();
+                for (UserPreferenceSediment.Preference pref : split.preferences()) {
+                    try {
+                        String path = memory.remember(s, "user", "user", pref.title(), pref.body());
+                        saved.add(path);
+                        Map<String, Object> pp = new LinkedHashMap<>();
+                        pp.put("title", pref.title());
+                        pp.put("path", path);
+                        pp.put("line", pref.line());
+                        bus.emit(s.id, "preference_saved", pp);
+                    } catch (Exception e) {
+                        log.debug("auto preference fail session={} msg={}", s.id, e.getMessage());
+                    }
+                }
+                if (!saved.isEmpty()) {
+                    rp.put("preference_written", saved);
                 }
             }
         }

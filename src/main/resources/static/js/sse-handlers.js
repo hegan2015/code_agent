@@ -4,6 +4,7 @@ import { applyTimeline } from './blocks.js';
 import { collectTurnChanges, renderChangesPanel, renderPlanCard, resultChangesBlock, shouldRenderPlanCard } from './changes.js';
 import { send } from './compose.js';
 import { addMsgActs, attachUserImages, clearCompacting, clipReceipt, compactLine, compactOutcomeLine, eventCard, eventDetails, eventMeta, eventMetrics, finalizeTurnSteps, fmtEventNumber, fmtTok, mdBody, row, rowWithImages, shapeResultSummary, toolCard, updateFileToolResult } from './messages.js';
+import { webNotify } from './notify.js';
 import { paintExplorerRoot, relocateExplorer } from './panels.js';
 import { renderQueue, syncApprovals } from './queue.js';
 import { resetStream } from './sessions.js';
@@ -299,6 +300,10 @@ handlers['permission_result'] = (p) => {
 
 handlers['question_ask'] = (p) => {
     /* 历史里的提问也渲染成卡（关闭态）；仍在挂起的由 hello/snapshot 的 pending_questions 重新打开 */
+    if (!p.replayed) {
+      const first = (p.questions && p.questions[0] && p.questions[0].question) || '';
+      webNotify('approval', '需要你拍板', first, null, 'question-' + (p.request_id || ''));
+    }
     addQuestion(p);
     return;
 };
@@ -309,7 +314,9 @@ handlers['question_result'] = (p) => {
 };
 
 handlers['cost_notice'] = (p) => {
-  compactLine('warn', '¥', String(p.message || '')); return;
+  compactLine('warn', '¥', String(p.message || ''));
+  webNotify('cost', '成本提醒', String(p.message || p.note || ''));
+  return;
 };
 
 handlers['cost_estimate'] = (p) => {
@@ -605,11 +612,17 @@ v2Side.permission_result = (p) => {
 };
 v2Side.question_ask = (p) => {
   if (!p.replayed && p.request_id) S.pendingQuestions.add(p.request_id);
+  if (!p.replayed) {
+    const first = (p.questions && p.questions[0] && p.questions[0].question) || '';
+    webNotify('approval', '需要你拍板', first, null, 'question-' + (p.request_id || ''));
+  }
 };
 v2Side.question_result = (p) => {
   applyQuestionResult(p);
 };
-v2Side.cost_notice = () => {};
+v2Side.cost_notice = (p) => {
+  webNotify('cost', '成本提醒', String(p.message || p.note || ''));
+};
 v2Side.cost_estimate = handlers['cost_estimate'];
 v2Side.failure_hint = () => {};
 v2Side.verify_nudge = () => {};

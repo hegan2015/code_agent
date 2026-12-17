@@ -190,7 +190,7 @@ public class MemoryService {
         return out;
     }
 
-    /** 写入记忆：只追加条目文件 + 索引行，不覆盖既有内容。 */
+    /** 写入记忆：条目文件按标题 slug 幂等覆盖（同标题重复写入不新增条目），索引行按 slug 去重追加。 */
     public String remember(AgentSession s, String scope, String type, String title, String body) throws Exception {
         if (Boolean.TRUE.equals(s.extra.get("readonly_memory"))) {
             throw new IllegalStateException("子会话/团队成员记忆只读：请把结论写进回执，由主会话决定是否落记忆");
@@ -205,6 +205,7 @@ public class MemoryService {
         String content = "---\nname: " + slug + "\ntype: " + type + "\nwritten_at: "
                 + java.time.LocalDate.now() + "\n---\n\n" + body + "\n";
         Files.writeString(file, content);
+        TEXT_CACHE.remove(file.toAbsolutePath().normalize().toString());
         Path index = dir.resolve("MEMORY.md");
         String line = "- [" + title + "](" + slug + ".md) — " + firstLine(body) + "\n";
         if (!Files.exists(index)) {
@@ -215,6 +216,7 @@ public class MemoryService {
                 Files.writeString(index, existing + (existing.endsWith("\n") ? "" : "\n") + line);
             }
         }
+        TEXT_CACHE.remove(index.toAbsolutePath().normalize().toString());
         return file.toString();
     }
 

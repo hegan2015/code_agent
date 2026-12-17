@@ -67,6 +67,8 @@ public class AppProps {
     private int failureMemoryWindowDays = 30;
     /** 长期经验沉淀开关：把本轮验证命令/失败归类写入项目记忆，跨会话继承。 */
     private boolean lessonMemoryEnabled = true;
+    /** 用户偏好自动沉淀开关：把用户原话中的稳定偏好写入用户级记忆（type=user，固定召回）。 */
+    private boolean preferenceMemoryEnabled = true;
     /** 可选 API 访问令牌：空=关闭鉴权（默认，仅回环监听）；设置后 /api/**（除 /api/health）需 Bearer 或 SSE ?token=。 */
     private String authToken = "";
 
@@ -437,6 +439,14 @@ public class AppProps {
 
     public void setLessonMemoryEnabled(boolean v) {
         this.lessonMemoryEnabled = v;
+    }
+
+    public boolean isPreferenceMemoryEnabled() {
+        return preferenceMemoryEnabled;
+    }
+
+    public void setPreferenceMemoryEnabled(boolean v) {
+        this.preferenceMemoryEnabled = v;
     }
 
     public String getAuthToken() {

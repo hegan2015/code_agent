@@ -115,6 +115,7 @@ public final class TimelineProjector {
                  "model_switch", "second_opinion", "self_review", "subagent_start", "subagent_progress",
                  "subagent_done", "command_result", "workspace_lock", "plan_approved", "checkpoint_reverted",
                  "worktree", "pollution", "citation_warning", "rollback_suggestion", "lesson_saved",
+                 "preference_saved",
                  "prompt_trim", "plan_review", "ambiguity_clarified", "second_opinion_request", "model_usage",
                  "budget", "todos", "tasks", "stage", "escalate" ->
                     notice(event, p, when, seq, upserts);
@@ -790,6 +791,13 @@ public final class TimelineProjector {
                 Map<String, Object> b = noticeBlock("memory", event, p, ts, seq, "ok");
                 b.put("title", "已沉淀经验");
                 b.put("message", str(p.get("title")));
+                put(b, upserts);
+            }
+            case "preference_saved" -> {
+                Map<String, Object> b = noticeBlock("memory", event, p, ts, seq, "ok");
+                b.put("title", "已沉淀用户偏好");
+                String line = str(p.get("line"));
+                b.put("message", line.isEmpty() ? str(p.get("title")) : line);
                 put(b, upserts);
             }
             default -> {

@@ -1,5 +1,6 @@
 import { api } from './api.js';
 import { row } from './messages.js';
+import { webNotify } from './notify.js';
 import { $, RT, S, el, pageHidden } from './state.js';
 import { push, scrollStick } from './timeline.js';
 /* ── 审批 ─────────────────────────────────────────── */
@@ -51,6 +52,10 @@ export function addApproval(p) {
   $('approvals').appendChild(box);
   S.approvals[p.request_id] = { box: box, timer: timer };
   y.focus();
+  if (!p.replayed) {
+    const body = [p.reason, p.detail].filter(Boolean).join('\n') || JSON.stringify(p.args || {});
+    webNotify('approval', '待审批 · ' + p.tool, body, null, 'approval-' + p.request_id);
+  }
 }
 export function removeApproval(id) {
   const a = S.approvals[id];

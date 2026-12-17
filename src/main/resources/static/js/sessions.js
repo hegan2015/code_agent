@@ -328,7 +328,7 @@ export function notifyDone(s) {
 export function notifyNeedsMe(s) {
   markUnread(s);
   notifySession('会话等待审批',
-    '《' + (s.title || s.session_id) + '》有 ' + s.pending_approvals + ' 个待审批请求', s.session_id);
+    '《' + (s.title || s.session_id) + '》有 ' + s.pending_approvals + ' 个待审批请求', s.session_id, 'approval');
 }
 export function paintNeedsBadge() {
   const n = S.sessData.live.reduce((a, s) => a + (s.pending_approvals || 0), 0);

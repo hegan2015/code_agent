@@ -68,6 +68,8 @@ codeagent:
   failure-memory-window-days: 30
   # 长期经验沉淀：把本轮通过的验证命令/失败归类写入项目记忆，跨会话通过记忆索引继承
   lesson-memory-enabled: true
+  # 用户偏好自动沉淀：把用户原话中的稳定偏好写入用户级记忆（type=user，固定召回）
+  preference-memory-enabled: true
   # 可选 API 访问令牌（建议用环境变量注入，不进 argv/仓库）；留空=关闭鉴权，仅回环监听
   auth-token: ${CODEAGENT_AUTH_TOKEN:}
   headless: false

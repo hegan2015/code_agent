@@ -7,7 +7,7 @@ import { toggleModeMenu, toggleModelMenu, toggleWtMenu } from './menus.js';
 import { row } from './messages.js';
 import { closeExplorer, closeMonitor, closeUsage, collapseWholeTree, expandWholeTree, fpRenderRich, fpState, hidePreview, loadTree, loadUsage, refreshMonitor, runFileSearch, setTreeCollapsed, toggleExplorer, toggleMonitor, toggleUsage } from './panels.js';
 import { closeDrawer, closeDrawerIfOverlay, loadSessions, openDrawer, openNeedsInbox, openPersisted, panelMode, renderSessionList, setDrawer, setupPanelResizer, startFresh, switchLive, syncPanelWidth, wideScreen } from './sessions.js';
-import { toggleGear } from './settings.js';
+import { closeSessionSettings, closeSettings, openSessionSettings, openSettings } from './settings.js';
 import { RT, $, S, autoGrow, closeMenus, el, flushCacheSave, hideWelcome, input, pageHidden, showWelcome } from './state.js';
 import { closeTurnSummary, toggleAllSteps, toggleTurnSummary } from './timeline.js';
 import { refresh } from './view.js';
@@ -22,6 +22,7 @@ input.addEventListener('input', () => { autoGrow(); triggerSuggest(); });
 input.addEventListener('keydown', (ev) => {
   // 输入法组合中的 Enter/Esc 是候选确认与取消，不能当作发送/中断
   if (ev.isComposing || ev.keyCode === 229) return;
+  if (!$('settingsModal').classList.contains('hidden') || !$('sessionSettingsModal').classList.contains('hidden')) return;
   if (S.sugItems.length) {
     if (ev.key === 'ArrowDown') { ev.preventDefault(); moveSuggest(1); return; }
     if (ev.key === 'ArrowUp') { ev.preventDefault(); moveSuggest(-1); return; }
@@ -66,6 +67,14 @@ input.addEventListener('paste', (ev) => {
   }
 });
 document.addEventListener('keydown', (ev) => {
+  if (!$('settingsModal').classList.contains('hidden')) {
+    if (ev.key === 'Escape') { ev.preventDefault(); closeSettings(); }
+    return;
+  }
+  if (!$('sessionSettingsModal').classList.contains('hidden')) {
+    if (ev.key === 'Escape') { ev.preventDefault(); closeSessionSettings(); }
+    return;
+  }
   if (!$('changesModal').classList.contains('hidden') && ev.key === 'Escape') {
     ev.preventDefault(); closeChangesPanel(); return;
   }
@@ -164,7 +173,13 @@ $('sessSearch').addEventListener('input', renderSessionList);
 $('modelBtn').onclick = (ev) => { ev.stopPropagation(); toggleModelMenu(); };
 $('modeBtn').onclick = (ev) => { ev.stopPropagation(); toggleModeMenu(); };
 $('wtBtn').onclick = (ev) => { ev.stopPropagation(); toggleWtMenu(); };
-$('btnGear').onclick = (ev) => { ev.stopPropagation(); toggleGear(); };
+$('btnSideSettings').onclick = (ev) => { ev.stopPropagation(); openSettings(); };
+$('settingsDone').onclick = closeSettings;
+$('settingsModal').onclick = (ev) => { if (ev.target === $('settingsModal')) closeSettings(); };
+$('btnSessionSettings').onclick = (ev) => { ev.stopPropagation(); openSessionSettings(); };
+$('sessionSettingsClose').onclick = closeSessionSettings;
+$('sessionSettingsDone').onclick = closeSessionSettings;
+$('sessionSettingsModal').onclick = (ev) => { if (ev.target === $('sessionSettingsModal')) closeSessionSettings(); };
 $('btnAttach').onclick = () => $('fileInput').click();
 $('fileInput').onchange = (e) => { [...e.target.files].forEach(readImageFile); e.target.value = ''; };
 document.querySelectorAll('.starter').forEach((b) => {

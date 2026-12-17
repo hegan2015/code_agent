@@ -1,6 +1,7 @@
 import { api, fmtCompact, modelDisplay, setChip } from './api.js';
 import { syncQuestions } from './approvals.js';
 import { eventCard, eventDetails, fmtEventNumber } from './messages.js';
+import { webNotify } from './notify.js';
 import { estimateNote, paintExplorerRoot } from './panels.js';
 import { renderQueue, syncApprovals } from './queue.js';
 import { openPersisted, switchLive } from './sessions.js';
@@ -133,7 +134,7 @@ export function paintSubAgent(p, doneSummary) {
   scrollStick();
 }
 /* 后台会话完成/待审批的页面内提醒：轮询到状态跃迁才提示，点击跳到该会话。 */
-export function notifySession(title, text, sessId) {
+export function notifySession(title, text, sessId, kind) {
   let wrap = document.getElementById('toasts');
   if (!wrap) {
     wrap = el('div');
@@ -141,16 +142,17 @@ export function notifySession(title, text, sessId) {
     wrap.className = 'toast-wrap';
     document.body.appendChild(wrap);
   }
-  const t = el('div', 'toast');
-  t.appendChild(el('div', 't-title', title));
-  t.appendChild(el('div', 't-body', text));
-  t.onclick = () => {
-    t.remove();
+  const jump = () => {
     if (sessId && S.sessData.live.some((s) => s.session_id === sessId)) switchLive(sessId);
     else if (sessId) openPersisted(sessId);
   };
+  const t = el('div', 'toast');
+  t.appendChild(el('div', 't-title', title));
+  t.appendChild(el('div', 't-body', text));
+  t.onclick = () => { t.remove(); jump(); };
   wrap.appendChild(t);
   setTimeout(() => t.remove(), 8000);
+  if (kind) webNotify(kind, title, text, jump);
 }
 
 export function paintState(state) {

@@ -14,6 +14,10 @@ export const $ = (id) => document.getElementById(id);
 const _qsToken = new URLSearchParams(location.search).get('token');
 if (_qsToken) sessionStorage.setItem('codeagent_token', _qsToken);
 export const authToken = () => sessionStorage.getItem('codeagent_token') || '';
+export function setAuthToken(t) {
+  if (t) sessionStorage.setItem('codeagent_token', t);
+  else sessionStorage.removeItem('codeagent_token');
+}
 const _nativeFetch = window.fetch.bind(window);
 window.fetch = (url, opts) => {
   const t = authToken();
@@ -314,7 +318,6 @@ export function autoGrow() {
 export function closeMenus() {
   $('modelMenu').classList.add('hidden');
   $('modeMenu').classList.add('hidden');
-  $('gearMenu').classList.add('hidden');
   $('wtMenu').classList.add('hidden');
 }
 

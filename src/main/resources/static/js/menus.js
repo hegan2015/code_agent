@@ -1,7 +1,7 @@
 import { api } from './api.js';
 import { runCommand } from './compose.js';
 import { row } from './messages.js';
-import { toggleGear } from './settings.js';
+import { openSettings } from './settings.js';
 import { $, S, closeMenus, el } from './state.js';
 /* ── 隔离工作树 ───────────────────────────────────── */
 export async function toggleWtMenu() {
@@ -70,7 +70,7 @@ export async function toggleModelMenu() {
   autoItem.appendChild(el('span', 'pick-tag', '自动路由 · 按任务成本与能力选型'));
   autoItem.onclick = () => { closeMenus(); runCommand('/model auto'); };
   m.appendChild(autoItem);
-  if (!S.models.length) m.appendChild(el('div', 'pick-empty', '尚未配置模型 · 请在 ⚙ 设置中添加'));
+  if (!S.models.length) m.appendChild(el('div', 'pick-empty', '尚未配置模型 · 请在侧栏 ⚙ 设置中添加'));
   S.models.forEach((mo) => {
     const unavailable = mo.key_configured === false;
     const it = el('button', 'pick-item' + (mo.name === S.pendingModel ? ' active' : '')
@@ -82,7 +82,7 @@ export async function toggleModelMenu() {
     if (tags.length) it.appendChild(el('span', 'pick-tag', tags.join(' · ')));
     if (unavailable) {
       it.disabled = true;
-      it.title = '未配置 API Key，暂不可用；请到 ⚙ 设置里配置 Key 或改选其他模型';
+      it.title = '未配置 API Key，暂不可用；请到侧栏 ⚙ 设置→管理里配置 Key 或改选其他模型';
     } else {
       it.onclick = () => { closeMenus(); runCommand('/model ' + mo.name); };
     }
@@ -90,7 +90,7 @@ export async function toggleModelMenu() {
   });
   const manage = el('button', 'pick-item pick-manage');
   manage.appendChild(el('span', 'pick-name', '⚙ 管理模型…'));
-  manage.onclick = () => { closeMenus(); toggleGear(); };
+  manage.onclick = () => { closeMenus(); openSettings('manage'); };
   m.appendChild(manage);
   m.classList.remove('hidden');
 }

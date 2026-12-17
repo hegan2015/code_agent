@@ -9,7 +9,7 @@
 <link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
 <link rel="manifest" href="manifest.webmanifest">
 <title>code-agent</title>
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=20261217">
 </head>
 <body>
 <header id="bar">
@@ -34,7 +34,7 @@
   <button id="btnFiles" class="ghost" title="文件浏览：目录树 / 文件名搜索 / 预览">文件</button>
   <button id="btnChanges" class="ghost" title="执行与变更：变更文件 / 全量对比">变更</button>
   <button id="btnMonitor" class="ghost" title="任务监控：并行会话 / 后台进程 / 团队">监控</button>
-  <button id="btnUsage" class="ghost" title="跨会话用量：轮次 / token / 缓存命中 / 金额 / 工具">用量</button>
+  <button id="btnUsage" class="ghost" title="诊断：用量 / 运行指标 / 路由 / 索引 / 百科 / LSP">诊断</button>
   <button id="btnInterrupt" class="ghost" title="Esc">中断</button>
 </header>
 
@@ -43,6 +43,7 @@
     <span>会话</span>
     <div class="drawer-acts">
       <button id="btnDrawerNew" class="ghost mini" title="新会话">＋ 新建</button>
+      <button id="btnSideSettings" class="ghost icon" title="设置" aria-label="设置">⚙</button>
       <button id="btnDrawerClose" class="ghost icon" title="关闭">×</button>
     </div>
   </div>
@@ -58,6 +59,7 @@
   <div class="drawer-head">
     <span>任务监控</span>
     <div class="drawer-acts">
+      <button id="btnSessionSettings" class="ghost mini" title="当前会话设置：审批超时 / 轮次上限 / 金额硬闸 / 权限规则">会话设置</button>
       <button id="btnMonitorRefresh" class="ghost mini">刷新</button>
       <button id="btnMonitorClose" class="ghost icon" title="关闭">×</button>
     </div>
@@ -65,9 +67,9 @@
   <div id="monitorBody" class="monitor-body"></div>
 </aside>
 
-<aside id="usage" class="monitor hidden" aria-label="跨会话用量">
+<aside id="usage" class="monitor hidden" aria-label="诊断">
   <div class="drawer-head">
-    <span>用量 · 近 30 天</span>
+    <span>诊断 · 用量 / 索引 / 百科 / LSP</span>
     <div class="drawer-acts">
       <button id="btnUsageRefresh" class="ghost mini">刷新</button>
       <button id="btnUsageClose" class="ghost icon" title="关闭">×</button>
@@ -234,10 +236,6 @@
       <div id="modeMenu" class="pick-menu hidden"></div>
     </div>
     <div class="picker">
-      <button id="btnGear" class="pick-btn" title="设置">⚙ 设置<span class="chev">▾</span></button>
-      <div id="gearMenu" class="gear-menu hidden"></div>
-    </div>
-    <div class="picker">
       <button id="wtBtn" class="pick-btn hidden" title="隔离工作树">🌿 工作树<span class="chev">▾</span></button>
       <div id="wtMenu" class="pick-menu hidden"></div>
     </div>
@@ -248,7 +246,38 @@
   </div>
 </footer>
 
-<script src="md.js?v=20261216"></script>
-<script type="module" src="js/main.js?v=20261216"></script>
+<div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="设置">
+  <div class="settings-card" role="document">
+    <div class="settings-tabs" role="tablist" aria-label="设置分类">
+      <button class="settings-tab" data-tab="connection" role="tab" type="button">连接</button>
+      <button class="settings-tab" data-tab="security" role="tab" type="button">安全</button>
+      <button class="settings-tab" data-tab="manage" role="tab" type="button">管理</button>
+      <button class="settings-tab" data-tab="memory" role="tab" type="button">记忆</button>
+      <button class="settings-tab" data-tab="about" role="tab" type="button">关于</button>
+    </div>
+    <div id="settingsBody" class="settings-body"></div>
+    <div class="settings-foot">
+      <span id="settingsNotice" class="settings-notice"></span>
+      <button id="settingsDone" type="button">完成</button>
+    </div>
+  </div>
+</div>
+
+<div id="sessionSettingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="会话设置">
+  <div class="modal-card session-settings-card" role="document">
+    <div class="modal-head">
+      <div class="modal-title-wrap"><span class="modal-kicker">会话设置</span><span class="modal-path">当前会话覆盖项</span></div>
+      <button id="sessionSettingsClose" class="ghost icon" title="关闭">×</button>
+    </div>
+    <div id="sessionSettingsBody" class="session-settings-body"></div>
+    <div class="settings-foot">
+      <span id="sessionSettingsNotice" class="settings-notice">审批超时 / 轮次上限 / 金额硬闸 / 权限规则仅影响当前会话</span>
+      <button id="sessionSettingsDone" type="button">完成</button>
+    </div>
+  </div>
+</div>
+
+<script src="md.js?v=20261217"></script>
+<script type="module" src="js/main.js?v=20261217"></script>
 </body>
 </html>

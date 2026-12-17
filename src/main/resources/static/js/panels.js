@@ -38,7 +38,7 @@ export function toggleMonitor() {
     closeMonitor();
   }
 }
-/* ── 用量面板：跨会话聚合，数据来自 /api/usage ── */
+/* ── 诊断面板用量段：跨会话聚合，数据来自 /api/usage ── */
 export function estimateNote() {
   const p = S.costEstimate;
   if (!p || p.priced === false) return '';
@@ -71,84 +71,309 @@ export function toggleUsage() {
     closeUsage();
   }
 }
+/* ── 诊断面板：用量 / 运行指标 / auto 路由 / 索引 / 百科 / LSP（顺序与原生 DiagnosticsPane 对齐） ── */
 export async function loadUsage() {
   const body = $('usageBody');
   body.textContent = '加载中…';
-  let u;
-  try { u = await api('/usage?days=30'); }
-  catch (e) { body.textContent = '加载失败：' + e.message; return; }
+  const sid = S.id;
+  const wsQuery = sid ? '?session_id=' + encodeURIComponent(sid) : '';
+  const [usageR, metricsR, modelsR, settingsR, indexR, wikiR, lspR] = await Promise.allSettled([
+    api('/usage?days=30'),
+    api('/metrics'),
+    api('/models' + wsQuery),
+    api('/settings'),
+    api('/index/status' + wsQuery),
+    api('/wiki' + wsQuery),
+    api('/lsp/status' + wsQuery),
+  ]);
+  if (S.id !== sid || $('usage').classList.contains('hidden')) return;
   body.textContent = '';
-  const t = u.totals || {};
-  const fmtM = (n) => (Number(n || 0) / 1e6).toFixed(2) + 'M';
-  const row = (label, value) => {
-    const r = el('div', 'mon-row');
-    const head = el('div', 'mon-head');
-    head.appendChild(el('div', 'mon-title', label));
-    head.appendChild(el('div', 'mon-sub', value));
-    r.appendChild(head);
-    return r;
-  };
+  const errors = [];
+  const reasonOf = (r) => (r.reason && r.reason.message) || String(r.reason);
+
   const sec = (label) => {
     const s = el('div', 'mon-sec');
     s.appendChild(el('div', 'mon-label', label));
     body.appendChild(s);
     return s;
   };
-
-  const sum = sec('总计 · ' + (u.days || 30) + ' 天 · ' + (t.sessions || 0) + ' 个会话');
-  sum.appendChild(row('轮次 / 对话', (t.rounds || 0) + ' 轮 · ' + (t.turns || 0) + ' 次提交'));
-  sum.appendChild(row('输入 / 输出', fmtM(t.prompt_tokens) + ' / ' + fmtM(t.completion_tokens)
-    + (t.in_out_ratio ? ' · 比 ' + t.in_out_ratio + ':1' : '')));
-  sum.appendChild(row('缓存命中', t.cache_hit_rate == null ? '-' : (Number(t.cache_hit_rate) * 100).toFixed(1) + '%'));
-  sum.appendChild(row('金额', '¥' + Number(t.cost || 0).toFixed(4) + '（各会话累计值之和'
-    + (t.fx_usd_cny ? '，USD 按 ' + t.fx_usd_cny + ' 折算' : '') + '）'));
-  if (Number(t.cost_unconverted || 0) > 0) {
-    sum.appendChild(row('未折算金额', Number(t.cost_unconverted).toFixed(4)
-      + '（缺分币种明细，未计入上方总额）'));
-  }
-  sum.appendChild(row('工具调用 / 结果字符', (t.tool_calls || 0) + ' 次 · '
-    + fmtM(t.tool_result_chars) + ' 字符'));
-  if (t.cost_basis) sum.appendChild(el('div', 'mon-sub', t.cost_basis));
-
-  const top = sec('工具用量 TOP');
-  (u.top_tools || []).forEach((x) => top.appendChild(row(x.name, x.calls + ' 次')));
-  const reads = sec('重复读取 TOP（读得越多越值得做摘要/台账）');
-  (u.top_read_files || []).forEach((x) => reads.appendChild(row(x.path, x.reads + ' 次')));
-
-  const met = sec('运行指标（本进程，/api/metrics）');
-  try {
-    const m = await api('/metrics');
-    const sm = m.summary || {};
-    const f = (v, d = 0) => Number(v || 0).toFixed(d);
-    const ll = sm.llm_latency || {};
-    const ttft = sm.ttft || {};
-    const tl = sm.tool_latency || {};
-    met.appendChild(row('模型调用', (sm.llm_calls || 0) + ' 次 · 均延迟 ' + f(ll.avg_ms) + 'ms · TTFT p50 '
-      + f(ttft.p50_ms) + 'ms / p95 ' + f(ttft.p95_ms) + 'ms'));
-    met.appendChild(row('Token / 缓存', '入 ' + fmtM(sm.prompt_tokens) + ' · 出 ' + fmtM(sm.completion_tokens)
-      + ' · 缓存命中 ' + (sm.cache_hit_ratio == null ? '-' : (Number(sm.cache_hit_ratio) * 100).toFixed(1) + '%')));
-    met.appendChild(row('工具 / 压缩 / 熔断', (sm.tool_calls || 0) + ' 次 · 均 ' + f(tl.avg_ms) + 'ms · 压缩 '
-      + (sm.compactions || 0) + ' · 无进展预警 ' + (sm.no_progress_warns || 0) + ' / 熔断 '
-      + (sm.no_progress_blocks || 0)));
-  } catch (e) { met.appendChild(row('运行指标', '读取失败：' + e.message)); }
-
-  const list = sec('会话明细（按金额降序）');
-  (u.sessions || []).forEach((s) => {
+  const empty = (s, text) => s.appendChild(el('div', 'mon-empty', text));
+  const kv = (s, label, value, title) => {
     const r = el('div', 'mon-row');
     const head = el('div', 'mon-head');
-    head.appendChild(el('div', 'mon-title', s.id));
-    head.appendChild(el('div', 'mon-sub', '¥' + Number(s.cost || 0).toFixed(4)));
+    head.appendChild(el('div', 'mon-title', label));
+    head.appendChild(el('div', 'mon-sub', value));
     r.appendChild(head);
-    r.appendChild(el('div', 'mon-sub', [
-      s.rounds + ' 轮', s.turns + ' 提交',
-      'in ' + fmtM(s.prompt_tokens), 'out ' + fmtM(s.completion_tokens),
-      s.cache_hit_rate == null ? null : '缓存 ' + (Number(s.cache_hit_rate) * 100).toFixed(1) + '%',
-      s.tool_calls + ' 工具', s.compressions + ' 压缩',
-      s.subagents ? s.subagents + ' 子代理' : null
-    ].filter(Boolean).join(' · ')));
-    if (s.last_active) r.appendChild(el('div', 'mon-sub', String(s.last_active)));
-    list.appendChild(r);
+    if (title) r.title = title;
+    s.appendChild(r);
+    return r;
+  };
+  const fmtM = (n) => (Number(n || 0) / 1e6).toFixed(2) + 'M';
+  const pct = (hit) => (hit == null ? '-' : (Number(hit) * 100).toFixed(1) + '%');
+  const ratio = (v) => String(Number(v));
+  const fmtMs = (v) => {
+    if (v == null || !Number.isFinite(Number(v))) return '-';
+    const d = Number(v);
+    return d >= 1000 ? (d / 1000).toFixed(2) + 's' : Math.round(d) + 'ms';
+  };
+  const fmtUptime = (s) => {
+    const v = Number(s || 0);
+    if (v >= 3600) return (v / 3600).toFixed(1) + 'h';
+    if (v >= 60) return (v / 60).toFixed(1) + 'm';
+    return Math.round(v) + 's';
+  };
+  const fmtBytesDiag = (n) => {
+    const v = Number(n || 0);
+    if (v >= 1048576) return (v / 1048576).toFixed(1) + ' MB';
+    if (v >= 1024) return (v / 1024).toFixed(1) + ' KB';
+    return v + ' B';
+  };
+
+  /* 1) 用量（近 N 天 + 工具/重复读取 TOP + 会话明细） */
+  const u = usageR.status === 'fulfilled' ? usageR.value : null;
+  const days = u && u.days != null ? u.days : 30;
+  const t = u && u.totals;
+  const usec = sec('用量 · 近 ' + days + ' 天' + (t ? ' · ' + (t.sessions || 0) + ' 个会话' : ''));
+  if (usageR.status === 'rejected') errors.push('用量：' + reasonOf(usageR));
+  if (!t) {
+    empty(usec, usageR.status === 'rejected' ? '读取失败：' + reasonOf(usageR) : '暂无用量数据');
+  } else {
+    kv(usec, '轮次 / 对话', (t.rounds || 0) + ' 轮 · ' + (t.turns || 0) + ' 次提交');
+    kv(usec, '输入 / 输出', fmtM(t.prompt_tokens) + ' / ' + fmtM(t.completion_tokens)
+      + (t.in_out_ratio != null ? ' · 比 ' + ratio(t.in_out_ratio) + ':1' : ''));
+    kv(usec, '缓存命中', pct(t.cache_hit_rate));
+    kv(usec, '金额', '¥' + Number(t.cost || 0).toFixed(4) + '（各会话累计值之和'
+      + (t.fx_usd_cny != null ? '，USD 按 ' + ratio(t.fx_usd_cny) + ' 折算' : '') + '）');
+    if (Number(t.cost_unconverted || 0) > 0) {
+      kv(usec, '未折算金额', Number(t.cost_unconverted).toFixed(4) + '（缺分币种明细，未计入上方总额）');
+    }
+    kv(usec, '工具调用 / 结果字符', (t.tool_calls || 0) + ' 次 · ' + fmtM(t.tool_result_chars) + ' 字符');
+    if (t.cost_basis) usec.appendChild(el('div', 'mon-sub', t.cost_basis));
+
+    const tools = u.top_tools || [];
+    if (tools.length) {
+      usec.appendChild(el('div', 'diag-sub', '工具用量 TOP'));
+      tools.forEach((x) => kv(usec, x.name, (x.calls || 0) + ' 次'));
+    }
+    const reads = u.top_read_files || [];
+    if (reads.length) {
+      usec.appendChild(el('div', 'diag-sub', '重复读取 TOP（读得越多越值得做摘要/台账）'));
+      reads.forEach((x) => kv(usec, x.path, (x.reads || 0) + ' 次', x.path));
+    }
+    const list = u.sessions || [];
+    if (list.length) {
+      usec.appendChild(el('div', 'diag-sub', '会话明细（按金额降序）'));
+      list.forEach((s) => {
+        const r = el('div', 'mon-row');
+        const head = el('div', 'mon-head');
+        const title = el('span', 'mon-title', s.id);
+        title.title = s.id;
+        head.append(title, el('span', 'mon-sub', '¥' + Number(s.cost || 0).toFixed(4)));
+        r.appendChild(head);
+        const bits = [s.rounds + ' 轮', s.turns + ' 提交',
+          'in ' + fmtM(s.prompt_tokens), 'out ' + fmtM(s.completion_tokens)];
+        if (s.cache_hit_rate != null) bits.push('缓存 ' + pct(s.cache_hit_rate));
+        bits.push(s.tool_calls + ' 工具', s.compressions + ' 压缩');
+        if (s.subagents) bits.push(s.subagents + ' 子代理');
+        r.appendChild(el('div', 'mon-sub', bits.join(' · ')));
+        if (s.last_active) r.appendChild(el('div', 'mon-sub', String(s.last_active)));
+        usec.appendChild(r);
+      });
+    }
+  }
+
+  /* 2) 运行指标（本进程，/api/metrics） */
+  const m = metricsR.status === 'fulfilled' ? metricsR.value : null;
+  const msum = m && m.summary;
+  const msec = sec('运行指标（本进程，/api/metrics）');
+  if (metricsR.status === 'rejected') errors.push('指标：' + reasonOf(metricsR));
+  if (!msum) {
+    empty(msec, metricsR.status === 'rejected' ? '读取失败：' + reasonOf(metricsR) : '暂无运行指标');
+  } else {
+    const ll = msum.llm_latency || {};
+    const ttft = msum.ttft || {};
+    const tl = msum.tool_latency || {};
+    kv(msec, '运行时长 / 轮次', fmtUptime(m.uptime_s) + ' · ' + (msum.rounds || 0) + ' 轮');
+    kv(msec, '模型调用', (msum.llm_calls || 0) + ' 次 · 均值 ' + fmtMs(ll.avg_ms) + ' · p95 ' + fmtMs(ll.p95_ms));
+    kv(msec, '首字延迟 TTFT', '均值 ' + fmtMs(ttft.avg_ms) + ' · p50 ' + fmtMs(ttft.p50_ms)
+      + ' · p95 ' + fmtMs(ttft.p95_ms) + ' · p99 ' + fmtMs(ttft.p99_ms));
+    kv(msec, 'Token', '输入 ' + fmtM(msum.prompt_tokens) + ' · 输出 ' + fmtM(msum.completion_tokens)
+      + ' · 缓存 ' + fmtM(msum.cached_tokens));
+    kv(msec, '缓存命中', pct(msum.cache_hit_ratio));
+    kv(msec, '工具调用', (msum.tool_calls || 0) + ' 次 · 均值 ' + fmtMs(tl.avg_ms) + ' · p95 ' + fmtMs(tl.p95_ms));
+    kv(msec, '压缩 / 无进展', (msum.compactions || 0) + ' 次压缩 · 警告 '
+      + (msum.no_progress_warns || 0) + ' · 熔断 ' + (msum.no_progress_blocks || 0));
+  }
+
+  /* 3) 模型路由 auto */
+  const auto = modelsR.status === 'fulfilled' && modelsR.value ? modelsR.value.auto : null;
+  const asec = sec('模型路由 auto' + (sid ? ' · 当前会话' : ' · 进入会话看实际选择'));
+  if (modelsR.status === 'rejected') errors.push('路由：' + reasonOf(modelsR));
+  if (!auto) {
+    empty(asec, modelsR.status === 'rejected' ? '读取失败：' + reasonOf(modelsR) : '暂无路由信息');
+  } else {
+    const head = el('div', 'model-name', '强模型 ' + (auto.strong || '-') + ' · 默认 ' + (auto.default || '-'));
+    asec.appendChild(head);
+    [['工作', 'work'], ['计划', 'plan'], ['轻量', 'light']].forEach(([label, key]) => {
+      const d = auto[key];
+      if (!d || d.model == null) return;
+      const r = el('div', 'diag-row');
+      const lb = el('span', 'gear-mini', label);
+      lb.style.width = '44px';
+      lb.style.flex = 'none';
+      const mo = el('span', 'diag-model', d.model || '默认');
+      const rs = el('span', 'diag-ext', d.reason || '');
+      if (d.fallbacks && d.fallbacks.length) rs.title = '备选 ' + d.fallbacks.join(' → ');
+      r.append(lb, mo, rs);
+      asec.appendChild(r);
+    });
+    if (auto.note) asec.appendChild(el('div', 'settings-note', auto.note));
+  }
+
+  /* 4) 向量索引 / 语义检索（含重建 + 可折叠的 Web 端全局索引配置） */
+  const isec = sec('向量索引 / 语义检索');
+  const idxSummary = el('div', 'model-name');
+  const idxBuilt = el('div', 'gear-mini');
+  const idxNote = el('div', 'gear-mini diag-warn');
+  const idxActions = el('div', 'diag-actions');
+  const rebuild = el('button', 'ghost mini', '重建索引');
+  const idxDir = el('span', 'diag-ext');
+  const rebuildMsg = el('div', 'gear-mini');
+  idxActions.append(rebuild, idxDir);
+  isec.append(idxSummary, idxBuilt, idxNote, idxActions, rebuildMsg);
+  const paintIdx = (r) => {
+    if (!r) {
+      idxSummary.textContent = '暂无索引状态';
+      idxSummary.className = 'mon-empty';
+      idxBuilt.classList.add('hidden');
+      idxNote.classList.add('hidden');
+      idxDir.classList.add('hidden');
+      return;
+    }
+    idxSummary.className = 'model-name';
+    idxSummary.textContent = (r.enabled !== false ? '启用' : '关闭')
+      + ' · embedder ' + (r.embedder || '未建')
+      + ' · ' + (r.files || 0) + ' 文件 / ' + (r.chunks || 0) + ' chunks';
+    idxBuilt.textContent = r.built_at ? '构建 ' + r.built_at : '';
+    idxBuilt.classList.toggle('hidden', !r.built_at);
+    idxNote.textContent = r.note || '';
+    idxNote.classList.toggle('hidden', !r.note);
+    idxDir.textContent = r.dir || '';
+    idxDir.title = r.dir || '';
+    idxDir.classList.toggle('hidden', !r.dir);
+  };
+  if (indexR.status === 'rejected') errors.push('索引：' + reasonOf(indexR));
+  paintIdx(indexR.status === 'fulfilled' ? indexR.value : null);
+
+  const gs = settingsR.status === 'fulfilled' ? settingsR.value : null;
+  const idxCfg = (gs && gs.merged && gs.merged.index) || {};
+  const idxDetails = el('details', 'raw-details diag-index-config');
+  idxDetails.appendChild(el('summary', null, '索引设置（全局 settings.index）'));
+  const idxForm = el('div', 'diag-index-form');
+  const ien = el('input');
+  ien.type = 'checkbox';
+  ien.checked = idxCfg.enabled !== false;
+  const ienLabel = el('label', 'settings-check');
+  ienLabel.append(ien, el('span', null, '启用索引'));
+  const emb = el('select', 'gear-select');
+  [['auto', 'auto（配了远程用远程，否则本地）'], ['local', 'local（确定性 TF-IDF）'],
+   ['remote', 'remote（OpenAI 兼容 embeddings）']].forEach(([v, txt]) => {
+    const o = el('option', null, txt);
+    o.value = v;
+    emb.appendChild(o);
   });
+  emb.value = idxCfg.embedder || 'auto';
+  emb.style.width = 'auto';
+  const saveIdx = el('button', 'ghost mini', '保存索引设置');
+  saveIdx.onclick = async () => {
+    saveIdx.disabled = true;
+    try {
+      await api('/settings', { method: 'POST', body: JSON.stringify({ index: { enabled: ien.checked, embedder: emb.value } }) });
+      rebuildMsg.className = 'gear-mini';
+      rebuildMsg.textContent = '索引设置已保存（下次检索或重建后生效）';
+      row('system', '诊断', '索引设置已保存（下次检索生效）');
+      const latest = await api('/index/status' + wsQuery);
+      if (S.id === sid) paintIdx(latest);
+    } catch (e) {
+      rebuildMsg.className = 'gear-mini diag-err';
+      rebuildMsg.textContent = '索引设置保存失败：' + e.message;
+      row('error', '设置失败', e.message);
+    } finally {
+      saveIdx.disabled = false;
+    }
+  };
+  idxForm.append(ienLabel, emb, saveIdx);
+  idxDetails.appendChild(idxForm);
+  idxDetails.appendChild(el('div', 'settings-note', '未配远程端点时自动本地 TF-IDF 兜底；检索为向量+字面混合召回。'));
+  isec.appendChild(idxDetails);
+
+  rebuild.onclick = async () => {
+    rebuild.disabled = true;
+    rebuild.textContent = '重建中…';
+    rebuildMsg.className = 'gear-mini';
+    rebuildMsg.textContent = '索引重建中：远端 embedding 逐批请求，可能需要较长时间，可继续使用其他面板';
+    try {
+      const r = await api('/index/refresh', { method: 'POST', body: JSON.stringify(sid ? { session_id: sid } : {}) });
+      if (S.id !== sid) return;
+      paintIdx(r);
+      rebuildMsg.textContent = r.note ? '索引重建完成 · ' + r.note : '索引重建完成';
+      row('system', '诊断', rebuildMsg.textContent);
+    } catch (e) {
+      if (S.id !== sid) return;
+      rebuildMsg.className = 'gear-mini diag-err';
+      rebuildMsg.textContent = '索引重建失败：' + e.message;
+      row('error', '索引重建失败', e.message);
+    } finally {
+      rebuild.disabled = false;
+      rebuild.textContent = '重建索引';
+    }
+  };
+
+  /* 5) 代码库百科 */
+  const wsec = sec('代码库百科');
+  const w = wikiR.status === 'fulfilled' ? wikiR.value : null;
+  if (wikiR.status === 'rejected') errors.push('百科：' + reasonOf(wikiR));
+  if (!w) {
+    empty(wsec, wikiR.status === 'rejected' ? '读取失败：' + reasonOf(wikiR) : '尚未读取百科状态');
+  } else if (w.exists) {
+    const line = el('div', 'model-name', fmtBytesDiag(w.bytes) + ' · 更新于 ' + (w.modified_at || ''));
+    line.title = w.modified_at || '';
+    wsec.appendChild(line);
+    if (w.plan_exists) wsec.appendChild(el('span', 'set-badge ok', 'wiki-plan 已配置'));
+    if (w.hint) wsec.appendChild(el('div', 'gear-mini', w.hint));
+  } else {
+    wsec.appendChild(el('div', 'gear-mini', w.hint || '尚未生成'));
+  }
+
+  /* 6) LSP 生效服务 */
+  const l = lspR.status === 'fulfilled' ? lspR.value : null;
+  const lservers = l && Array.isArray(l.servers) ? l.servers : [];
+  const lsec = sec('LSP 生效服务' + (lservers.length ? ' · ' + lservers.length : ''));
+  if (lspR.status === 'rejected') errors.push('LSP：' + reasonOf(lspR));
+  if (!l) {
+    empty(lsec, lspR.status === 'rejected' ? '读取失败：' + reasonOf(lspR) : '暂无 LSP 状态');
+  } else if (!lservers.length) {
+    empty(lsec, l.hint || '未配置且 PATH 未发现语言服务');
+  } else {
+    lservers.forEach((sv) => {
+      const r = el('div', 'diag-row');
+      const dot = el('span', 'diag-dot' + (sv.running ? ' on' : ''));
+      dot.title = sv.running ? '运行中' : '未运行';
+      r.appendChild(dot);
+      r.appendChild(el('span', 'model-name', sv.name || ''));
+      r.appendChild(el('span', 'diag-ext', (sv.extensions || []).join(',')));
+      const badge = el('span', 'set-badge', sv.source === 'detected' ? 'PATH 发现' : '配置');
+      badge.style.marginLeft = 'auto';
+      r.appendChild(badge);
+      lsec.appendChild(r);
+    });
+  }
+
+  if (errors.length) {
+    const errEl = el('div', 'diag-err', errors.join('；'));
+    errEl.title = errEl.textContent;
+    body.appendChild(errEl);
+  }
 }
 
 export async function refreshMonitor() {
