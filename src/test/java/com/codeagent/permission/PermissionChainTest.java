@@ -2,8 +2,12 @@ package com.codeagent.permission;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
+import com.codeagent.team.TeamOwnership;
+import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
+import com.codeagent.tool.ToolResult;
 import com.codeagent.tool.builtin.BashTool;
+import com.codeagent.tool.builtin.RecordAssumptionTool;
 import com.codeagent.tool.builtin.TaskStopTool;
 import com.codeagent.tool.builtin.TaskUpdateTool;
 import com.codeagent.tool.builtin.WriteFileTool;
@@ -21,7 +25,7 @@ class PermissionChainTest {
     @TempDir
     Path temp;
 
-    private final PermissionChain chain = new PermissionChain(new com.codeagent.team.TeamOwnership());
+    private final PermissionChain chain = new PermissionChain(new TeamOwnership());
     private final TaskStopTool tool = new TaskStopTool();
 
     @Test
@@ -394,7 +398,7 @@ class PermissionChainTest {
     @Test
     void l1AutoAllowsWorkspaceWritesOnlyWhenEnabled() {
         AppProps props = new AppProps();
-        PermissionChain c = new PermissionChain(new com.codeagent.team.TeamOwnership(), props);
+        PermissionChain c = new PermissionChain(new TeamOwnership(), props);
         AgentSession session = session(temp);
 
         PermissionDecision allow = c.evaluate(new WriteFileTool(),
@@ -410,7 +414,7 @@ class PermissionChainTest {
 
     @Test
     void l1DoesNotWeakenSensitivePathRules() {
-        PermissionChain c = new PermissionChain(new com.codeagent.team.TeamOwnership(), new AppProps());
+        PermissionChain c = new PermissionChain(new TeamOwnership(), new AppProps());
         AgentSession session = session(temp);
 
         assertThat(c.evaluate(new WriteFileTool(), Map.of("path", ".env", "content", "x"), ctx(session)).verdict)
@@ -423,7 +427,7 @@ class PermissionChainTest {
     @Test
     void internalToolsAreNotAsked() {
         AgentSession session = session(temp);
-        PermissionDecision d = chain.evaluate(new com.codeagent.tool.builtin.RecordAssumptionTool(),
+        PermissionDecision d = chain.evaluate(new RecordAssumptionTool(),
                 Map.of("text", "沿用 8104 端口"), ctx(session));
         assertThat(d.verdict).isEqualTo(PermissionDecision.Verdict.ALLOW);
         assertThat(d.layer).isEqualTo(50);
@@ -432,7 +436,7 @@ class PermissionChainTest {
     @Test
     void sessionScopedMcpToolAllowedByName() {
         AgentSession session = session(temp);
-        com.codeagent.tool.Tool mcp = new com.codeagent.tool.Tool() {
+        Tool mcp = new Tool() {
             @Override
             public String name() {
                 return "mcp__demo__search";
@@ -449,8 +453,8 @@ class PermissionChainTest {
             }
 
             @Override
-            public com.codeagent.tool.ToolResult execute(ToolContext c, Map<String, Object> a) {
-                return com.codeagent.tool.ToolResult.ok("");
+            public ToolResult execute(ToolContext c, Map<String, Object> a) {
+                return ToolResult.ok("");
             }
         };
 

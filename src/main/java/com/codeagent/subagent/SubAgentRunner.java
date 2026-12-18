@@ -19,7 +19,17 @@ import com.codeagent.llm.ModelRouter;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolRegistry;
+import com.codeagent.tool.builtin.Evidence;
+import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.util.Json;
+import com.codeagent.util.Money;
+import com.codeagent.util.Threads;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -42,7 +52,7 @@ import java.util.concurrent.Semaphore;
 @Component
 public class SubAgentRunner {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SubAgentRunner.class);
+    private static final Logger log = LoggerFactory.getLogger(SubAgentRunner.class);
 
     /** 子任务结果性质。与父轮次的 ResultStatus 是两套枚举，不得复用（§2.8）。partial=跑完但回执未核实。 */
     public enum SubAgentStatus {completed, failed, timeout, cancelled, partial}
@@ -60,8 +70,8 @@ public class SubAgentRunner {
     /** 可选：auto 父会话下按子代理类型路由模型；测试旧构造不注入时退回父层实际模型。 */
     private volatile ModelRouter router;
     private final Semaphore slots;
-    private final java.util.concurrent.atomic.AtomicInteger inflight = new java.util.concurrent.atomic.AtomicInteger();
-    private final ExecutorService pool = com.codeagent.util.Threads.virtual("subagent-run");
+    private final AtomicInteger inflight = new AtomicInteger();
+    private final ExecutorService pool = Threads.virtual("subagent-run");
     private final Map<String, Map<String, Object>> summaries = new ConcurrentHashMap<>();
     /** 子代理进度节流：token/thinking/budget 这类高频事件按任务合并，关键状态事件仍即时。 */
     private static final long PROGRESS_MIN_MS = Math.max(0, envLong("CA_SUBAGENT_PROGRESS_MS", 200));
@@ -71,9 +81,9 @@ public class SubAgentRunner {
      * 父会话未配金额闸（<=0）时子会话的独立默认上限（元）：子代理不能裸奔烧钱。
      * 先用常量兜底，后续可配置化到 AppProps（配置文件不在本批改动范围）。
      */
-    private static final java.math.BigDecimal DEFAULT_CHILD_HARD_COST = new java.math.BigDecimal("2.0");
-    private static final java.math.BigDecimal MIN_REMAINING_BUDGET = new java.math.BigDecimal("0.05");
-    private static final java.math.BigDecimal RESERVATION_EPSILON = new java.math.BigDecimal("0.0001");
+    private static final BigDecimal DEFAULT_CHILD_HARD_COST = new BigDecimal("2.0");
+    private static final BigDecimal MIN_REMAINING_BUDGET = new BigDecimal("0.05");
+    private static final BigDecimal RESERVATION_EPSILON = new BigDecimal("0.0001");
     private final Map<String, Long> lastProgressAt = new ConcurrentHashMap<>();
 
     private static long envLong(String key, long fallback) {
@@ -157,17 +167,17 @@ public class SubAgentRunner {
             }
         }
         // 派发前检查父会话剩余金额预算并按子任务预留，避免并发子代理在父闸反应过来前烧穿
-        java.math.BigDecimal reservedBudget = java.math.BigDecimal.ZERO;
-        if (com.codeagent.util.Money.positive(parent.hardCost)) {
-            java.math.BigDecimal spent = cost.gateAmount(parent);
-            java.math.BigDecimal reserved = reservedCost(parent);
-            java.math.BigDecimal remaining = parent.hardCost.subtract(spent).subtract(reserved);
+        BigDecimal reservedBudget = BigDecimal.ZERO;
+        if (Money.positive(parent.hardCost)) {
+            BigDecimal spent = cost.gateAmount(parent);
+            BigDecimal reserved = reservedCost(parent);
+            BigDecimal remaining = parent.hardCost.subtract(spent).subtract(reserved);
             if (remaining.compareTo(MIN_REMAINING_BUDGET) <= 0) {
                 return new Dispatch(null, String.format(
                         "父会话金额预算不足（闸 %s，已用 %s，子任务已预留 %s），不再派发子任务；请父层收敛或自行完成",
-                        com.codeagent.util.Money.plain(parent.hardCost),
-                        com.codeagent.util.Money.plain(spent),
-                        com.codeagent.util.Money.plain(reserved)), null);
+                        Money.plain(parent.hardCost),
+                        Money.plain(spent),
+                        Money.plain(reserved)), null);
             }
             reservedBudget = DEFAULT_CHILD_HARD_COST.min(remaining);
         }
@@ -215,9 +225,9 @@ public class SubAgentRunner {
         child.askRules.addAll(parent.askRules);
         child.additionalDirectories.addAll(parent.additionalDirectories);
         // 父有闸随父；父无闸（默认 0/-1）时子会话用独立默认上限，不继承「无闸」
-        child.hardCost = com.codeagent.util.Money.positive(parent.hardCost)
+        child.hardCost = Money.positive(parent.hardCost)
                 ? parent.hardCost : DEFAULT_CHILD_HARD_COST;
-        if (com.codeagent.util.Money.positive(reservedBudget)) {
+        if (Money.positive(reservedBudget)) {
             reserveCost(parent, reservedBudget);
             child.extra.put("reserved_cost", reservedBudget);
         }
@@ -484,7 +494,7 @@ public class SubAgentRunner {
      * 回执核对（轻量版）：逐条验证 changed_files 真的动过、completed 台账项的 acceptance 真有通过证据。
      * 可写子任务（general-purpose）核对失败先在同一会话自动修复 1 次；仍失败才降为 failed，防止「说改了没改」。
      */
-    static Map<String, Object> receiptCheck(java.nio.file.Path workspace, String sessionId,
+    static Map<String, Object> receiptCheck(Path workspace, String sessionId,
                                             long startMs, List<?> changedFiles) {
         return receiptCheck(workspace, sessionId, startMs, changedFiles, null);
     }
@@ -494,11 +504,11 @@ public class SubAgentRunner {
      * citations 的 file/line 真实存在（citations 传 null 表示该通道未提供，跳过引用核对）。
      * 可写子任务（general-purpose）核对失败先在同一会话自动修复 1 次；仍失败才降为 failed，防止「说改了没改」。
      */
-    static Map<String, Object> receiptCheck(java.nio.file.Path workspace, String sessionId,
+    static Map<String, Object> receiptCheck(Path workspace, String sessionId,
                                             long startMs, List<?> changedFiles, List<?> citations) {
         List<String> issues = new ArrayList<>();
         int checked = 0;
-        java.nio.file.Path root = workspace.toAbsolutePath().normalize();
+        Path root = workspace.toAbsolutePath().normalize();
         for (Object o : changedFiles == null ? List.of() : changedFiles) {
             String path = null;
             String change = "modified";
@@ -513,7 +523,7 @@ public class SubAgentRunner {
             if (path == null || path.isBlank() || path.startsWith("http")) {
                 continue;
             }
-            java.nio.file.Path f = workspace.resolve(path).normalize();
+            Path f = workspace.resolve(path).normalize();
             if (!f.toAbsolutePath().normalize().startsWith(root)) {
                 issues.add("改动路径越界：" + path);
                 continue;
@@ -521,14 +531,14 @@ public class SubAgentRunner {
             checked++;
             boolean deleted = "deleted".equalsIgnoreCase(change);
             if (deleted) {
-                if (java.nio.file.Files.exists(f)) {
+                if (Files.exists(f)) {
                     issues.add("声明删除但文件仍存在：" + path);
                 }
-            } else if (!java.nio.file.Files.exists(f)) {
+            } else if (!Files.exists(f)) {
                 issues.add("声明改动但文件不存在：" + path);
             } else if (startMs > 0) {
                 try {
-                    if (java.nio.file.Files.getLastModifiedTime(f).toMillis() < startMs - 3000) {
+                    if (Files.getLastModifiedTime(f).toMillis() < startMs - 3000) {
                         issues.add("声明改动但文件时间早于任务开始：" + path);
                     }
                 } catch (Exception ignored) {
@@ -536,8 +546,8 @@ public class SubAgentRunner {
                 }
             }
         }
-        com.codeagent.tool.builtin.TaskLedger.Ledger led =
-                com.codeagent.tool.builtin.TaskLedger.load(workspace, sessionId);
+        TaskLedger.Ledger led =
+                TaskLedger.load(workspace, sessionId);
         for (Map<String, Object> t : led.tasks()) {
             if (!"completed".equals(String.valueOf(t.get("status")))) {
                 continue;
@@ -547,7 +557,7 @@ public class SubAgentRunner {
                 continue;
             }
             String id = String.valueOf(t.get("id"));
-            if (!com.codeagent.tool.builtin.Evidence.passed(workspace, sessionId, id, acceptance)) {
+            if (!Evidence.passed(workspace, sessionId, id, acceptance)) {
                 issues.add("台账项 " + id + " 标记完成但验收命令无通过证据：" + acceptance);
             }
         }
@@ -566,12 +576,12 @@ public class SubAgentRunner {
                     issues.add("引用缺少 file");
                     continue;
                 }
-                java.nio.file.Path f = workspace.resolve(file).normalize();
+                Path f = workspace.resolve(file).normalize();
                 if (!f.toAbsolutePath().normalize().startsWith(root)) {
                     issues.add("引用路径越界：" + file);
                     continue;
                 }
-                if (!java.nio.file.Files.exists(f)) {
+                if (!Files.exists(f)) {
                     issues.add("引用文件不存在：" + file);
                     continue;
                 }
@@ -579,7 +589,7 @@ public class SubAgentRunner {
                     issues.add("引用缺行号：" + file);
                     continue;
                 }
-                try (var lines = java.nio.file.Files.lines(f)) {
+                try (var lines = Files.lines(f)) {
                     if (lines.skip(Math.max(0, line - 1L)).findFirst().isEmpty()) {
                         issues.add("引用行号超出文件长度：" + file + ":" + line);
                         continue;
@@ -818,22 +828,22 @@ public class SubAgentRunner {
         return effectiveModel(parent);
     }
 
-    private static java.math.BigDecimal reservedCost(AgentSession parent) {
-        java.math.BigDecimal v = com.codeagent.util.Money.of(parent.extra.get("subagent_reserved_cost"));
-        return v == null ? java.math.BigDecimal.ZERO : v;
+    private static BigDecimal reservedCost(AgentSession parent) {
+        BigDecimal v = Money.of(parent.extra.get("subagent_reserved_cost"));
+        return v == null ? BigDecimal.ZERO : v;
     }
 
-    private static void reserveCost(AgentSession parent, java.math.BigDecimal amount) {
+    private static void reserveCost(AgentSession parent, BigDecimal amount) {
         synchronized (parent.extra) {
             parent.extra.put("subagent_reserved_cost", reservedCost(parent).add(amount));
         }
     }
 
     private static void releaseReservation(AgentSession parent, AgentSession child) {
-        java.math.BigDecimal amount = com.codeagent.util.Money.of(child.extra.remove("reserved_cost"));
-        if (amount != null && com.codeagent.util.Money.positive(amount)) {
+        BigDecimal amount = Money.of(child.extra.remove("reserved_cost"));
+        if (amount != null && Money.positive(amount)) {
             synchronized (parent.extra) {
-                java.math.BigDecimal left = reservedCost(parent).subtract(amount);
+                BigDecimal left = reservedCost(parent).subtract(amount);
                 if (left.compareTo(RESERVATION_EPSILON) <= 0) {
                     parent.extra.remove("subagent_reserved_cost");
                 } else {

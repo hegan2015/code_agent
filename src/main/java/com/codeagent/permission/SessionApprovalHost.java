@@ -4,6 +4,8 @@ import com.codeagent.agent.AgentSession;
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.agent.SessionState;
 import com.codeagent.config.AppProps;
+import com.codeagent.hook.HookBus;
+import com.codeagent.hook.HookEvent;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Path;
@@ -22,9 +24,9 @@ public class SessionApprovalHost implements ApprovalHost {
 
     private final AppProps props;
     private final SessionEventBus bus;
-    private final com.codeagent.hook.HookBus hooks;
+    private final HookBus hooks;
 
-    public SessionApprovalHost(AppProps props, SessionEventBus bus, com.codeagent.hook.HookBus hooks) {
+    public SessionApprovalHost(AppProps props, SessionEventBus bus, HookBus hooks) {
         this.props = props;
         this.bus = bus;
         this.hooks = hooks;
@@ -82,7 +84,7 @@ public class SessionApprovalHost implements ApprovalHost {
         session.leaveRunning(SessionState.AWAITING_APPROVAL);
         bus.emit(session.id, "phase", Map.of("state", SessionState.AWAITING_APPROVAL.name()));
         bus.emit(owner.id, "permission_ask", payload);
-        hooks.fire(com.codeagent.hook.HookEvent.PERMISSION_REQUEST, session, payload);
+        hooks.fire(HookEvent.PERMISSION_REQUEST, session, payload);
 
         try {
             long wait = Math.max(1, req.expiresAt - System.currentTimeMillis());

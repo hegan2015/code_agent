@@ -2,6 +2,7 @@ package com.codeagent.context;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
+import com.codeagent.llm.Usage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -48,7 +49,7 @@ class CostEstimateTest {
     void estimateUsesRecentCompletionAverage() throws Exception {
         CostAccountant c = accountant();
         AgentSession s = new AgentSession("s", temp, "m");
-        com.codeagent.llm.Usage u = new com.codeagent.llm.Usage();
+        Usage u = new Usage();
         u.promptTokens = 1000;
         u.cacheHitTokens = 500;
         u.cacheMissTokens = 500;

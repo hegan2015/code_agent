@@ -4,6 +4,10 @@ import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
 import com.codeagent.context.ResourceGuard;
 import com.codeagent.error.ErrorCode;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.File;
@@ -26,7 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Component
 public class WorktreeManager {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(WorktreeManager.class);
+    private static final Logger log = LoggerFactory.getLogger(WorktreeManager.class);
 
     private final AppProps props;
     private final ResourceGuard guard;
@@ -471,8 +475,8 @@ public class WorktreeManager {
 
     private static String hash12(Path repo) {
         try {
-            var md = java.security.MessageDigest.getInstance("SHA-256");
-            byte[] d = md.digest(repo.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            var md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(repo.toString().getBytes(StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < 6; i++) {
                 sb.append(String.format("%02x", d[i]));

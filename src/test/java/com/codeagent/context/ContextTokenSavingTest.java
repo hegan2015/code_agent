@@ -2,9 +2,11 @@ package com.codeagent.context;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.agent.SystemPrompts;
+import com.codeagent.config.AppProps;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.llm.ToolCall;
 import com.codeagent.tool.ToolContext;
+import java.lang.reflect.Method;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -88,8 +90,8 @@ class ContextTokenSavingTest {
         s.history.add(call);
         s.history.add(ChatMessage.tool("tu_9", out.toString()));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
         ev.setAccessible(true);
         assertEquals(Boolean.TRUE, ev.invoke(cm, s), "首次淘汰应截断长 Bash 输出");
         assertEquals(Boolean.FALSE, ev.invoke(cm, s), "同一历史再次淘汰必须无变更，否则每轮都发「节省 0」压缩卡");
@@ -128,8 +130,8 @@ class ContextTokenSavingTest {
             s.history.add(ChatMessage.user("filler " + i));
         }
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
         ev.setAccessible(true);
         assertEquals(Boolean.TRUE, ev.invoke(cm, s));
         assertFalse(s.readState.containsKey("a.txt"),
@@ -174,8 +176,8 @@ class ContextTokenSavingTest {
         s.history.add(call);
         s.history.add(ChatMessage.tool("tu_a", "1\tclass A {}\n"));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        java.lang.reflect.Method cap = ContextManager.class.getDeclaredMethod(
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        Method cap = ContextManager.class.getDeclaredMethod(
                 "captureAnchors", AgentSession.class, ToolContext.class);
         cap.setAccessible(true);
         cap.invoke(cm, s, new ToolContext(s, ws, s.additionalDirectories));
@@ -229,8 +231,8 @@ class ContextTokenSavingTest {
         AgentSession s = new AgentSession("s_img", ws, "local-stub");
         s.history.add(ChatMessage.user("看看这张图", List.of("data:image/png;base64," + "A".repeat(875_000))));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        BudgetBreakdown b = cm.budget(s, "", java.util.List.of(), "", "");
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        BudgetBreakdown b = cm.budget(s, "", List.of(), "", "");
 
         assertTrue(b.messages() >= ContextManager.IMAGE_TOKEN_ESTIMATE
                         && b.messages() < ContextManager.IMAGE_TOKEN_ESTIMATE + 100,
@@ -246,9 +248,9 @@ class ContextTokenSavingTest {
         s.charToTokenRatio = 1.0;
         s.history.add(ChatMessage.user("x".repeat(60_000)));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        BudgetBreakdown small = cm.budget(s, "", java.util.List.of(), "", "", 128_000);
-        BudgetBreakdown large = cm.budget(s, "", java.util.List.of(), "", "", 1_000_000);
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        BudgetBreakdown small = cm.budget(s, "", List.of(), "", "", 128_000);
+        BudgetBreakdown large = cm.budget(s, "", List.of(), "", "", 1_000_000);
 
         assertTrue(small.ratio() > 0.4, "128k 窗口下 6 万字符应接近半窗：" + small.ratio());
         assertTrue(large.ratio() < 0.1, "1M 窗口下同一历史只占几个百分点：" + large.ratio());
@@ -259,12 +261,12 @@ class ContextTokenSavingTest {
     void evictDropsOnlyOlderImagesAndKeepsLatest() throws Exception {
         Path ws = temp.resolve("ws-evict-img");
         AgentSession s = new AgentSession("s_evict_img", ws, "local-stub");
-        s.history.add(ChatMessage.user("图一", java.util.List.of("data:image/png;base64,AAA")));
-        s.history.add(ChatMessage.user("图二", java.util.List.of("data:image/png;base64,BBB")));
-        s.history.add(ChatMessage.user("图三（最新）", java.util.List.of("data:image/png;base64,CCC")));
+        s.history.add(ChatMessage.user("图一", List.of("data:image/png;base64,AAA")));
+        s.history.add(ChatMessage.user("图二", List.of("data:image/png;base64,BBB")));
+        s.history.add(ChatMessage.user("图三（最新）", List.of("data:image/png;base64,CCC")));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
         ev.setAccessible(true);
 
         assertEquals(Boolean.TRUE, ev.invoke(cm, s));
@@ -282,10 +284,10 @@ class ContextTokenSavingTest {
         AgentSession s = new AgentSession("s_cal", ws, "local-stub");
         s.charToTokenRatio = 0.2;
         s.history.add(ChatMessage.user("x".repeat(1_000),
-                java.util.List.of("data:image/png;base64," + "A".repeat(400_000))));
+                List.of("data:image/png;base64," + "A".repeat(400_000))));
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        cm.budget(s, "", java.util.List.of(), "", "");
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        cm.budget(s, "", List.of(), "", "");
         assertEquals(1_000 + ContextManager.hostTail(s).length(), s.lastTotalChars,
                 "校准分母只统计文本字符，不把 base64 算进去");
 
@@ -349,8 +351,8 @@ class ContextTokenSavingTest {
             s.history.add(ChatMessage.user("filler " + i));
         }
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
         ev.setAccessible(true);
         assertEquals(Boolean.TRUE, ev.invoke(cm, s));
         assertFalse(s.readLedger.get("a.txt").full(),
@@ -375,8 +377,8 @@ class ContextTokenSavingTest {
             s.history.add(ChatMessage.user("filler " + i));
         }
 
-        ContextManager cm = new ContextManager(new com.codeagent.config.AppProps(), null, null, null, null, null);
-        java.lang.reflect.Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
+        ContextManager cm = new ContextManager(new AppProps(), null, null, null, null, null);
+        Method ev = ContextManager.class.getDeclaredMethod("evict", AgentSession.class);
         ev.setAccessible(true);
         assertEquals(Boolean.TRUE, ev.invoke(cm, s), "保留窗口外的失败输出也该摘要，不能每轮重发");
         String kept = s.history.get(1).content;

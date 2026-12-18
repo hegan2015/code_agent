@@ -2,6 +2,9 @@ package com.codeagent.llm;
 
 import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
+import com.codeagent.context.PricingTable;
+import java.util.Comparator;
+import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -23,10 +26,10 @@ public class ModelCatalog {
 
     private final AppProps props;
     private final SettingsStore settings;
-    private final com.codeagent.context.PricingTable pricing;
+    private final PricingTable pricing;
     private final StubChatModel stub = new StubChatModel();
 
-    public ModelCatalog(AppProps props, SettingsStore settings, com.codeagent.context.PricingTable pricing) {
+    public ModelCatalog(AppProps props, SettingsStore settings, PricingTable pricing) {
         this.props = props;
         this.settings = settings;
         this.pricing = pricing;
@@ -164,7 +167,7 @@ public class ModelCatalog {
             m.put("vision", Boolean.TRUE.equals(def.get("vision")));
             m.put("cache_style", def.getOrDefault("cache_style", "auto"));
             m.put("measured_usage", true);
-            com.codeagent.context.PricingTable.Lookup l = pricing.lookup(n);
+            PricingTable.Lookup l = pricing.lookup(n);
             if (l.price() != null) {
                 m.put("input_price", l.price().input());
                 m.put("output_price", l.price().output());
@@ -174,10 +177,10 @@ public class ModelCatalog {
             out.add(m);
         }
         /* 设置面板与模型选择器统一按便宜到贵：输入+输出单价之和；无单价的排最后，同价保持声明顺序。 */
-        out.sort(java.util.Comparator.comparing((Map<String, Object> m) -> {
-            com.codeagent.context.PricingTable.Lookup l = pricing.lookup(String.valueOf(m.get("name")));
+        out.sort(Comparator.comparing((Map<String, Object> m) -> {
+            PricingTable.Lookup l = pricing.lookup(String.valueOf(m.get("name")));
             return l.price() == null ? null : l.price().input().add(l.price().output());
-        }, java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())));
+        }, Comparator.nullsLast(Comparator.naturalOrder())));
         return out;
     }
 
@@ -187,9 +190,9 @@ public class ModelCatalog {
         return o instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : new LinkedHashMap<>();
     }
 
-    private static final java.util.regex.Pattern NAME =
-            java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
-    private static final java.util.regex.Pattern ENV = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
+    private static final Pattern NAME =
+            Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
+    private static final Pattern ENV = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     /** 新增/更新自定义模型（写用户级 settings.json）。密钥不入界面，只声明环境变量名或落盘文件。 */
     public synchronized Map<String, Object> upsert(Map<String, Object> body) {

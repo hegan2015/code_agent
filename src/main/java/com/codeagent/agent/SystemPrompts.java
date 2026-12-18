@@ -1,5 +1,8 @@
 package com.codeagent.agent;
 
+import com.codeagent.build.FailureTriage;
+import com.codeagent.permission.PermissionMode;
+import com.codeagent.project.ProjectRules;
 import com.codeagent.tool.ToolContext;
 
 import java.util.List;
@@ -160,7 +163,7 @@ public final class SystemPrompts {
         }
         /* 稳定段优先：项目规则/技能/记忆变化频率低，放前缀；会话信息与模式说明其后，
            硬约束每轮可能变化放最后，尽量减少提示前缀的漂移（提升服务端缓存命中）。 */
-        String projectRules = com.codeagent.project.ProjectRules.render(ctx.workspaceRoot);
+        String projectRules = ProjectRules.render(ctx.workspaceRoot);
         if (!projectRules.isBlank()) {
             sb.append('\n').append(projectRules).append('\n');
         }
@@ -176,7 +179,7 @@ public final class SystemPrompts {
         if (!ctx.additionalDirectories.isEmpty()) {
             sb.append("- 附加可访问目录：").append(ctx.additionalDirectories).append('\n');
         }
-        if (s.mode == com.codeagent.permission.PermissionMode.READ_ONLY) {
+        if (s.mode == PermissionMode.READ_ONLY) {
             sb.append("""
                     \n[只读定位]
                     当前权限模式是 READ_ONLY：Bash 已从工具列表摘除，写工具也不可用。
@@ -184,7 +187,7 @@ public final class SystemPrompts {
                     引用必须来自实际读到的内容：写 path:line 前先确认文件存在、行号在该文件范围内。
                     """);
         }
-        if (s.mode == com.codeagent.permission.PermissionMode.PLAN) {
+        if (s.mode == PermissionMode.PLAN) {
             sb.append("""
                     \n[计划模式]
                     当前权限模式是 PLAN：只能用只读工具调研，写文件与命令会被权限链拒绝。
@@ -353,7 +356,7 @@ public final class SystemPrompts {
                 .formatted(limit, limit);
     }
 
-    public static String verifyTriageHint(String command, com.codeagent.build.FailureTriage.Result triage) {
+    public static String verifyTriageHint(String command, FailureTriage.Result triage) {
         if (triage == null) {
             return "";
         }
@@ -361,7 +364,7 @@ public final class SystemPrompts {
                 + "。\n" + triage.hint();
     }
 
-    public static String verifyStreakStop(com.codeagent.build.FailureTriage.Result triage) {
+    public static String verifyStreakStop(FailureTriage.Result triage) {
         if (triage == null) {
             return VERIFY_STREAK_STOP;
         }
@@ -410,7 +413,7 @@ public final class SystemPrompts {
     }
 
     /** 验证连续失败/回答含糊时的第二意见：切换能力档模型重新诊断，而不是继续原样重试。 */
-    public static String secondOpinionHint(String reason, com.codeagent.build.FailureTriage.Result triage,
+    public static String secondOpinionHint(String reason, FailureTriage.Result triage,
                                            String command) {
         StringBuilder sb = new StringBuilder("[宿主指令] 当前已触发第二意见（").append(reason).append("）");
         if (command != null && !command.isBlank()) {
@@ -483,7 +486,7 @@ public final class SystemPrompts {
                     + "先对照基线差异，确认是修既有问题还是如实报告，不要盲目改代码。";
         } else {
             note = "先按报错定位并修复，修完重新验证；修复前不要宣布完成。";
-            var triage = com.codeagent.build.FailureTriage.classify(command, output);
+            var triage = FailureTriage.classify(command, output);
             note += "\n根因归类：" + triage.kind() + "。" + triage.hint();
         }
         return """
@@ -496,7 +499,7 @@ public final class SystemPrompts {
     }
 
     /** 子代理回执核对失败后，在同一会话/工作区的修复指令。 */
-    public static String receiptRepair(java.util.List<String> issues) {
+    public static String receiptRepair(List<String> issues) {
         String list = issues == null || issues.isEmpty() ? "- 回执核对未通过" : String.join("\n- ", issues);
         return """
                 [宿主指令] 子任务收尾时的回执核对未通过，请在当前工作区就地修正后重新给出结论：
@@ -505,7 +508,7 @@ public final class SystemPrompts {
                 确实无法修正的写进 open_questions，不要虚构。""".formatted(list);
     }
 
-    public static String replanHint(java.util.List<String> dependents) {
+    public static String replanHint(List<String> dependents) {
         return """
                 [宿主指令] 以下任务依赖的台账项已被放弃/阻塞，不要按原计划硬做：
                 %s

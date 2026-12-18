@@ -4,6 +4,8 @@ import com.codeagent.agent.SessionManager;
 import com.codeagent.config.AppProps;
 import com.codeagent.memory.MemoryService;
 import com.codeagent.store.SessionStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -26,7 +28,7 @@ import java.util.Map;
 @RequestMapping("/api")
 public class MemoryController {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(MemoryController.class);
+    private static final Logger log = LoggerFactory.getLogger(MemoryController.class);
 
     private final SessionManager sessions;
     private final SessionStore store;

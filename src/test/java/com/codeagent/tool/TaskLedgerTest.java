@@ -3,6 +3,8 @@ package com.codeagent.tool;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.tool.builtin.Evidence;
 import com.codeagent.tool.builtin.TaskLedger;
+import com.codeagent.tool.builtin.TaskUpdateTool;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -129,7 +131,7 @@ class TaskLedgerTest {
         TaskLedger.Ledger reloaded = TaskLedger.load(ctx.session.workspace, "s1");
         assertEquals(List.of(dep), reloaded.tasks().get(1).get("after"), "after 依赖落盘");
 
-        List<String> notes = TaskLedger.dependents(reloaded.tasks(), java.util.Set.of(dep));
+        List<String> notes = TaskLedger.dependents(reloaded.tasks(), Set.of(dep));
         assertEquals(1, notes.size());
         assertTrue(notes.get(0).contains(dependent));
         assertTrue(notes.get(0).contains("再改接口"));
@@ -264,7 +266,7 @@ class TaskLedgerTest {
         s.turnFiles = List.of(Map.of("path", "src/main/java/com/x/Router.java"));
         ToolContext ctx = new ToolContext(s, ws, s.additionalDirectories);
 
-        ToolResult r = new com.codeagent.tool.builtin.TaskUpdateTool().execute(ctx,
+        ToolResult r = new TaskUpdateTool().execute(ctx,
                 Map.of("operations", List.of(op("add", "content", "改 Router"))));
         assertTrue(r.ok);
         assertTrue(r.text.contains("建议验收命令"));

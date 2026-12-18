@@ -4,6 +4,7 @@ import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
 import com.codeagent.context.ResourceGuard;
 import com.codeagent.permission.PermissionMode;
+import java.util.ArrayList;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -199,7 +200,7 @@ class SessionWorktreeTest {
     }
 
     private String git(Path dir, String... args) throws Exception {
-        List<String> cmd = new java.util.ArrayList<>(List.of("git"));
+        List<String> cmd = new ArrayList<>(List.of("git"));
         cmd.addAll(List.of(args));
         Process p = new ProcessBuilder(cmd).directory(dir.toFile()).redirectErrorStream(true).start();
         String out = new String(p.getInputStream().readAllBytes());

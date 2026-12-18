@@ -5,6 +5,8 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.io.IOException;
+import java.util.regex.Matcher;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.AtomicMoveNotSupportedException;
@@ -53,7 +55,7 @@ public class WriteFileTool implements Tool {
         if (!(c instanceof String content)) {
             return ToolResult.fail("缺少参数 content（string，完整文件内容）。");
         }
-        java.util.regex.Matcher m = PLACEHOLDER.matcher(content);
+        Matcher m = PLACEHOLDER.matcher(content);
         if (m.find()) {
             return ToolResult.fail("content 含省略占位符「" + m.group() + "」。WriteFile 是全量覆盖，必须给出完整内容，否则会把原代码删掉。");
         }
@@ -87,7 +89,7 @@ public class WriteFileTool implements Tool {
             long lines = content.isEmpty() ? 0 : content.split("\n", -1).length;
             return ToolResult.ok("已写入 " + path + "，" + content.length() + " 字符 / " + lines + " 行")
                     .change(path, existed ? "modified" : "created", before, content, beforeTruncated, false);
-        } catch (java.io.IOException e) {
+        } catch (IOException e) {
             long usable = usableSpace(file);
             return ToolResult.fail("写入失败：" + path + "，原因 " + e.getMessage()
                     + "。当前可用空间 " + usable + " 字节。若为磁盘满请清理后重试，不得视为已写入。");

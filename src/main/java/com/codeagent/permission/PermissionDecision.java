@@ -1,5 +1,7 @@
 package com.codeagent.permission;
 
+
+import com.codeagent.error.ErrorCode;
 /** 权限判定。ask 是判定结果，不是终态决策（详细设计 §2.8）。 */
 public class PermissionDecision {
 
@@ -9,7 +11,7 @@ public class PermissionDecision {
     public final int layer;
     public final String reason;
     /** 非 null 时覆盖默认的 E_PERM_DENIED，让专用错误码（如团队越界）能如实上报。 */
-    public com.codeagent.error.ErrorCode code;
+    public ErrorCode code;
 
     public PermissionDecision(Verdict verdict, int layer, String reason) {
         this.verdict = verdict;
@@ -29,7 +31,7 @@ public class PermissionDecision {
         return new PermissionDecision(Verdict.ASK, layer, reason);
     }
 
-    public PermissionDecision withCode(com.codeagent.error.ErrorCode code) {
+    public PermissionDecision withCode(ErrorCode code) {
         this.code = code;
         return this;
     }

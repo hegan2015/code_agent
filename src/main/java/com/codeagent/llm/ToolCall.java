@@ -2,6 +2,7 @@ package com.codeagent.llm;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.TreeMap;
 
 /** 模型发出的工具调用：调用 ID、工具名与参数，并负责 Map 互转。 */
 public class ToolCall {
@@ -34,6 +35,6 @@ public class ToolCall {
 
     /** 重复调用检测与审批签名用的稳定指纹。 */
     public String signature() {
-        return name + "(" + new java.util.TreeMap<>(arguments) + ")";
+        return name + "(" + new TreeMap<>(arguments) + ")";
     }
 }

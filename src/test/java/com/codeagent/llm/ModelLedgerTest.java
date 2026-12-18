@@ -1,6 +1,7 @@
 package com.codeagent.llm;
 
 import com.codeagent.config.AppProps;
+import java.nio.file.StandardOpenOption;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -52,7 +53,7 @@ class ModelLedgerTest {
         ledger.record("m-a", "turn", new BigDecimal("0.5"), 1000, 100, 0, 1000);
         Files.writeString(ledger.file(),
                 "{\"ts\":\"2020-01-01T00:00:00Z\",\"model\":\"m-a\",\"kind\":\"turn\",\"cost_cny\":99.0}\n",
-                java.nio.file.StandardOpenOption.APPEND);
+                StandardOpenOption.APPEND);
 
         assertEquals(0, new BigDecimal("0.5").compareTo(ledger.avgCostPerCall("m-a", "turn")), "30 天窗口外的老样本不参与均值");
     }

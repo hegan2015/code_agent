@@ -1,5 +1,6 @@
 package com.codeagent.index;
 
+import java.io.IOException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -75,7 +76,7 @@ public final class IndexFiles {
                 }
 
                 @Override
-                public FileVisitResult visitFileFailed(Path file, java.io.IOException e) {
+                public FileVisitResult visitFileFailed(Path file, IOException e) {
                     return FileVisitResult.CONTINUE;
                 }
             });

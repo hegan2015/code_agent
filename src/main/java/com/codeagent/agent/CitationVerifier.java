@@ -4,6 +4,7 @@ import com.codeagent.index.FileIndex;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -167,7 +168,7 @@ final class CitationVerifier {
     private static String shortHash(Path file) {
         try (var in = Files.newInputStream(file)) {
             byte[] head = in.readNBytes(64 * 1024);
-            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(head);
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(head);
             StringBuilder sb = new StringBuilder("#");
             for (int i = 0; i < 4; i++) {
                 sb.append(String.format("%02x", d[i]));

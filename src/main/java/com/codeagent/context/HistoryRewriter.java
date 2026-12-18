@@ -4,17 +4,23 @@ import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.llm.ToolCall;
+import com.codeagent.tool.ResultDigest;
 import com.codeagent.tool.ToolContext;
+import com.codeagent.tool.builtin.Assumptions;
+import com.codeagent.tool.builtin.Requirements;
 import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.tool.builtin.TodoListTool;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 历史改写与宿主尾注入：分级淘汰、摘要输入渲染、摘要落史、证据锚点与尾消息渲染。
@@ -28,8 +34,8 @@ final class HistoryRewriter {
     static final String ANCHOR_KEY = "evidence_anchors";
     static final int ANCHOR_CAP = 20;
 
-    private static final java.util.regex.Pattern ANCHOR_LINE =
-            java.util.regex.Pattern.compile("(?m)((?:[\\w.\\-]+/)+[\\w.\\-]+\\.[A-Za-z]{1,8}):(\\d+)");
+    private static final Pattern ANCHOR_LINE =
+            Pattern.compile("(?m)((?:[\\w.\\-]+/)+[\\w.\\-]+\\.[A-Za-z]{1,8}):(\\d+)");
     private static final int EVICT_READ_HEAD = 20;
     private static final int EVICT_READ_TAIL = 5;
     private static final int EVICT_SEARCH_LINES = 15;
@@ -128,7 +134,7 @@ final class HistoryRewriter {
                     if (failed && i < keepWindow && !text.contains("[输出摘要：")) {
                         /* 保留窗口外的失败输出：错误行仍要留，但整段 stdout 不必每轮重发。
                            ResultDigest 保首尾与关键错误行，比字符级截断更不容易丢根因。 */
-                        String digested = com.codeagent.tool.ResultDigest.bash(text);
+                        String digested = ResultDigest.bash(text);
                         if (!digested.equals(m.content)) {
                             m.content = digested;
                             changed = true;
@@ -278,10 +284,10 @@ final class HistoryRewriter {
         TaskLedger.Ledger ledger = TaskLedger.load(s.workspace, s.id);
         String tasks = TaskLedger.renderHost(ledger);
         String steps = TodoListTool.render(TodoListTool.stepsFile(s.workspace, s.id));
-        String origin = com.codeagent.tool.builtin.Requirements.origin(s.workspace, s.id);
-        String recent = com.codeagent.tool.builtin.Requirements.since(s.workspace, s.id, s.turnStartRound);
+        String origin = Requirements.origin(s.workspace, s.id);
+        String recent = Requirements.since(s.workspace, s.id, s.turnStartRound);
         String requirements = requirementsBlock(origin, recent);
-        String assumptions = com.codeagent.tool.builtin.Assumptions.render(s.workspace, s.id);
+        String assumptions = Assumptions.render(s.workspace, s.id);
         List<String> anchorList = anchors(s);
         String readLedger = readLedgerBlock(s);
         String focus = focusBlock(s);
@@ -412,7 +418,7 @@ final class HistoryRewriter {
                 continue;
             }
             int hits = 0;
-            java.util.regex.Matcher mm = ANCHOR_LINE.matcher(m.content);
+            Matcher mm = ANCHOR_LINE.matcher(m.content);
             while (mm.find() && anchors.size() < ANCHOR_CAP && hits < 4) {
                 String key = mm.group(1) + ":" + mm.group(2);
                 if (anchors.add(key + " " + shortHash(ctx.workspaceRoot.resolve(mm.group(1))))) {
@@ -441,7 +447,7 @@ final class HistoryRewriter {
     static String shortHash(Path file) {
         try (var in = Files.newInputStream(file)) {
             byte[] head = in.readNBytes(64 * 1024);
-            byte[] d = java.security.MessageDigest.getInstance("SHA-256").digest(head);
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(head);
             StringBuilder sb = new StringBuilder("#");
             for (int i = 0; i < 4; i++) {
                 sb.append(String.format("%02x", d[i]));

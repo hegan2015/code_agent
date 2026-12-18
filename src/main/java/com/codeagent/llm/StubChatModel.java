@@ -1,9 +1,13 @@
 package com.codeagent.llm;
 
+import com.codeagent.util.Json;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -99,7 +103,7 @@ public class StubChatModel implements ChatModel {
         ChatResponse resp = new ChatResponse();
         StringBuilder sb = new StringBuilder();
         sb.append("任务与约束：").append(firstLines(body, 3)).append('\n');
-        java.util.LinkedHashSet<String> paths = collectPaths(body);
+        LinkedHashSet<String> paths = collectPaths(body);
         sb.append("涉及文件：").append(paths.isEmpty() ? "（无）" : String.join(", ", paths)).append('\n');
         sb.append("已验证结论：").append(grepLines(body, "已写入|已替换|exit|通过|失败")).append('\n');
         sb.append("未完成：以最近一条待办与用户要求为准，工具原始输出已丢弃。");
@@ -108,8 +112,8 @@ public class StubChatModel implements ChatModel {
         return resp;
     }
 
-    private java.util.LinkedHashSet<String> collectPaths(String body) {
-        java.util.LinkedHashSet<String> set = new java.util.LinkedHashSet<>();
+    private LinkedHashSet<String> collectPaths(String body) {
+        LinkedHashSet<String> set = new LinkedHashSet<>();
         Matcher m = PATH.matcher(body);
         while (m.find()) {
             String p = m.group();
@@ -170,7 +174,7 @@ public class StubChatModel implements ChatModel {
         String scriptBody = outerScript(text);
         if (scriptBody != null) {
             try {
-                Object parsed = com.codeagent.util.Json.read(scriptBody);
+                Object parsed = Json.read(scriptBody);
                 if (parsed instanceof List<?> list) {
                     for (Object o : list) {
                         if (o instanceof Map<?, ?> map) {
@@ -186,7 +190,7 @@ public class StubChatModel implements ChatModel {
         if (toolSchemas == null || toolSchemas.isEmpty()) {
             return plan;
         }
-        java.util.Set<String> available = new java.util.HashSet<>();
+        Set<String> available = new HashSet<>();
         for (Map<String, Object> s : toolSchemas) {
             available.add(String.valueOf(s.get("name")));
         }

@@ -2,6 +2,14 @@ package com.codeagent.index;
 
 import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.time.Duration;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -196,10 +204,10 @@ class VectorIndexTest {
         VectorIndex index = index(home);
         index.refresh(ws);
         Files.writeString(ws.resolve("b.txt"), "betaFreshMarker document\n");
-        java.util.concurrent.atomic.AtomicReference<List<VectorIndex.Hit>> hits =
-                new java.util.concurrent.atomic.AtomicReference<>(List.of());
-        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(8))
-                .pollInterval(java.time.Duration.ofMillis(100))
+        AtomicReference<List<VectorIndex.Hit>> hits =
+                new AtomicReference<>(List.of());
+        Awaitility.await().atMost(Duration.ofSeconds(8))
+                .pollInterval(Duration.ofMillis(100))
                 .until(() -> {
                     index.refresh(ws);
                     hits.set(index.search(ws, "betaFreshMarker", 5));
@@ -217,7 +225,7 @@ class VectorIndexTest {
 
     @Test
     void capDoesNotSplitSurrogatePairs() throws Exception {
-        java.lang.reflect.Method m = VectorIndex.class.getDeclaredMethod("cap", String.class, int.class);
+        Method m = VectorIndex.class.getDeclaredMethod("cap", String.class, int.class);
         m.setAccessible(true);
         String s = "a".repeat(9) + "\uD83D\uDE00" + "b".repeat(5);
         String out = (String) m.invoke(null, s, 10);
@@ -259,16 +267,16 @@ class VectorIndexTest {
         VectorIndex.Status built = index.refresh(ws);
 
         // 模拟重建持锁（远端 embedding 重建全程 synchronized(ws.lock)）
-        java.lang.reflect.Field byHashField = VectorIndex.class.getDeclaredField("byHash");
+        Field byHashField = VectorIndex.class.getDeclaredField("byHash");
         byHashField.setAccessible(true);
-        java.util.Map<String, Object> byHash = castMap(byHashField.get(index));
+        Map<String, Object> byHash = castMap(byHashField.get(index));
         Object wsState = byHash.get(VectorIndex.wsHash(ws));
-        java.lang.reflect.Field lockField = wsState.getClass().getDeclaredField("lock");
+        Field lockField = wsState.getClass().getDeclaredField("lock");
         lockField.setAccessible(true);
         Object lock = lockField.get(wsState);
 
-        java.util.concurrent.CountDownLatch held = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
         Thread holder = new Thread(() -> {
             synchronized (lock) {
                 held.countDown();
@@ -281,7 +289,7 @@ class VectorIndexTest {
         });
         holder.start();
         try {
-            assertTrue(held.await(2, java.util.concurrent.TimeUnit.SECONDS), "辅助线程应已持锁");
+            assertTrue(held.await(2, TimeUnit.SECONDS), "辅助线程应已持锁");
             long t0 = System.nanoTime();
             VectorIndex.Status during = index.status(ws);
             long ms = (System.nanoTime() - t0) / 1_000_000;
@@ -295,7 +303,7 @@ class VectorIndexTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static java.util.Map<String, Object> castMap(Object o) {
-        return (java.util.Map<String, Object>) o;
+    private static Map<String, Object> castMap(Object o) {
+        return (Map<String, Object>) o;
     }
 }

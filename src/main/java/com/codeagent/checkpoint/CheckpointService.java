@@ -4,6 +4,9 @@ import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.util.Json;
+import java.nio.file.LinkOption;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -26,7 +29,7 @@ import java.util.regex.Pattern;
 @Component
 public class CheckpointService {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CheckpointService.class);
+    private static final Logger log = LoggerFactory.getLogger(CheckpointService.class);
 
     private static final long MAX_SNAPSHOT_BYTES = 2_000_000L;
     private static final List<String> PATH_KEYS = List.of("path", "file_path", "notebook_path");
@@ -266,7 +269,7 @@ public class CheckpointService {
     private boolean insideRealWorkspace(Path workspace, Path target) {
         try {
             Path probe = target;
-            while (probe != null && !Files.exists(probe, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            while (probe != null && !Files.exists(probe, LinkOption.NOFOLLOW_LINKS)) {
                 probe = probe.getParent();
             }
             if (probe == null || !Files.exists(probe)) {

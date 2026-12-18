@@ -2,6 +2,7 @@ package com.codeagent.lsp;
 
 import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
+import com.codeagent.util.Json;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -36,7 +37,7 @@ class LspManagerTest {
 
     private String serverJson() throws Exception {
         return "[{\"name\":\"fake\",\"command\":[\"java\",\"-cp\","
-                + com.codeagent.util.Json.write(classpath())
+                + Json.write(classpath())
                 + ",\"com.codeagent.lsp.FakeLspServer\"],\"extensions\":[\"java\"]}]";
     }
 

@@ -3,6 +3,7 @@ package com.codeagent.index;
 import com.codeagent.config.SettingsStore;
 import com.codeagent.util.Json;
 
+import com.codeagent.util.Threads;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -15,11 +16,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** OpenAI 兼容 embeddings 客户端；配置来自用户级 settings 的 embedding 段，密钥只从环境变量或仓库外 key 文件读。 */
 public final class RemoteEmbedder implements Embedder {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RemoteEmbedder.class);
+    private static final Logger log = LoggerFactory.getLogger(RemoteEmbedder.class);
 
     private static final int MAX_INPUT_CHARS = 8000;
     /** 默认批量 10：对齐 DashScope text-embedding-v4 等常见上限，避免默认 64 靠 400 对半重试浪费请求；
@@ -28,8 +34,8 @@ public final class RemoteEmbedder implements Embedder {
     /** 批间并发上限：保持向量顺序与 L2 归一不变，只缩短批间串行等待。 */
     private static final int BATCH_CONCURRENCY = 3;
     private static final int BATCH_QUEUE_CAPACITY = 64;
-    private static final java.util.concurrent.ExecutorService BATCH_POOL =
-            com.codeagent.util.Threads.fixed("embed-batch", BATCH_CONCURRENCY, BATCH_QUEUE_CAPACITY);
+    private static final ExecutorService BATCH_POOL =
+            Threads.fixed("embed-batch", BATCH_CONCURRENCY, BATCH_QUEUE_CAPACITY);
 
     private final String model;
     private final String baseUrl;
@@ -136,15 +142,15 @@ public final class RemoteEmbedder implements Embedder {
             return callAdaptive(batches.get(0), 0);
         }
         // 批间并发（≤3）：future 按提交顺序收集，向量顺序与输入一一对应不变；共享有界线程池避免每次请求重建
-        List<java.util.concurrent.Future<List<float[]>>> futures = new ArrayList<>(batches.size());
+        List<Future<List<float[]>>> futures = new ArrayList<>(batches.size());
         for (List<String> b : batches) {
             futures.add(BATCH_POOL.submit(() -> callAdaptive(b, 0)));
         }
         List<float[]> out = new ArrayList<>(texts.size());
-        for (java.util.concurrent.Future<List<float[]>> f : futures) {
+        for (Future<List<float[]>> f : futures) {
             try {
                 out.addAll(f.get());
-            } catch (java.util.concurrent.ExecutionException e) {
+            } catch (ExecutionException e) {
                 Throwable c = e.getCause();
                 if (c instanceof RuntimeException re) {
                     throw re;

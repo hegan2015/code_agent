@@ -1,6 +1,7 @@
 package com.codeagent.lsp;
 
 import com.codeagent.util.Json;
+import java.util.LinkedHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -257,7 +258,7 @@ public class LspClient implements AutoCloseable {
         if (id != null) {
             /* 服务端反向请求：workspace/configuration 等一律回 null，否则部分语言服务器会卡住等答复。 */
             try {
-                Map<String, Object> reply = new java.util.LinkedHashMap<>();
+                Map<String, Object> reply = new LinkedHashMap<>();
                 reply.put("jsonrpc", "2.0");
                 reply.put("id", id);
                 reply.put("result", null);

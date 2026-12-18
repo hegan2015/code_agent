@@ -7,6 +7,7 @@ import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolProvider;
 import com.codeagent.tool.ToolResult;
 import com.codeagent.util.Json;
+import java.util.Set;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -21,7 +22,7 @@ public class TeamToolProvider implements ToolProvider {
      * 团队成立后才存在的工具。校验成员 tools 时必须计入，
      * 否则任何声明 TeamMessage 的团队定义都会被「父会话没有这个工具」误拒。
      */
-    public static final java.util.Set<String> TEAM_SCOPED = java.util.Set.of("TeamMessage", "TeamClose");
+    public static final Set<String> TEAM_SCOPED = Set.of("TeamMessage", "TeamClose");
 
     private final TeamRunner runner;
 

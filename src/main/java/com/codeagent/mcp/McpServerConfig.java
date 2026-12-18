@@ -1,7 +1,11 @@
 package com.codeagent.mcp;
 
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** MCP server 配置（详细设计 §9.1）。command 与 url 恰好其一。 */
 public record McpServerConfig(String name, String command, List<String> args, Map<String, String> env,
@@ -15,14 +19,14 @@ public record McpServerConfig(String name, String command, List<String> args, Ma
             throw new IllegalArgumentException("MCP server " + name + " 必须恰好配置 command 或 url 之一");
         }
         List<String> args = raw.get("args") instanceof List<?> l ? l.stream().map(String::valueOf).toList() : List.of();
-        Map<String, String> env = new java.util.LinkedHashMap<>();
+        Map<String, String> env = new LinkedHashMap<>();
         if (raw.get("env") instanceof Map<?, ?> em) {
             for (Map.Entry<String, Object> e : ((Map<String, Object>) em).entrySet()) {
                 env.put(e.getKey(), resolveEnv(String.valueOf(e.getValue())));
             }
         }
         String cwd = raw.get("cwd") instanceof String s ? s : null;
-        if (cwd != null && !java.nio.file.Path.of(cwd).isAbsolute()) {
+        if (cwd != null && !Path.of(cwd).isAbsolute()) {
             throw new IllegalArgumentException("MCP server " + name + " 的 cwd 必须是绝对路径：" + cwd);
         }
         String transport;
@@ -54,12 +58,12 @@ public record McpServerConfig(String name, String command, List<String> args, Ma
         if (value == null) {
             return "";
         }
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\$\\{env:([A-Za-z_][A-Za-z0-9_]*)}")
+        Matcher m = Pattern.compile("\\$\\{env:([A-Za-z_][A-Za-z0-9_]*)}")
                 .matcher(value);
         StringBuilder out = new StringBuilder();
         while (m.find()) {
             String v = System.getenv(m.group(1));
-            m.appendReplacement(out, java.util.regex.Matcher.quoteReplacement(v == null ? "" : v));
+            m.appendReplacement(out, Matcher.quoteReplacement(v == null ? "" : v));
         }
         m.appendTail(out);
         return out.toString();

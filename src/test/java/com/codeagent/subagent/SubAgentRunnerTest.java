@@ -10,10 +10,18 @@ import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
 import com.codeagent.context.CostAccountant;
 import com.codeagent.context.PricingTable;
+import com.codeagent.context.ResourceGuard;
 import com.codeagent.hook.HookBus;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.store.SessionStore;
 import com.codeagent.tool.ToolRegistry;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
@@ -83,7 +91,7 @@ class SubAgentRunnerTest {
     void childProgressIsVisibleOnParentWithToolAndRoundDetails() {
         Fixture f = new Fixture();
         // explore 回执核对不过会重试一次：只在首次运行发进度，断言才只针对「进度转发」本身
-        java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicInteger runs = new AtomicInteger();
         when(f.loop.run(any(), anyString())).thenAnswer(call -> {
             AgentSession child = call.getArgument(0);
             if (runs.getAndIncrement() == 0) {
@@ -125,9 +133,9 @@ class SubAgentRunnerTest {
     @Test
     void cancellingParentCancelsRunningChildAndEmitsTerminalReceipt() throws Exception {
         Fixture f = new Fixture();
-        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
-        java.util.concurrent.CompletableFuture<Event> done = new java.util.concurrent.CompletableFuture<>();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CompletableFuture<Event> done = new CompletableFuture<>();
         f.bus.subscribe(f.parent.id, (event, payload) -> {
             if ("subagent_done".equals(event)) {
                 done.complete(new Event(event, payload));
@@ -135,19 +143,19 @@ class SubAgentRunnerTest {
         });
         when(f.loop.run(any(), anyString())).thenAnswer(call -> {
             entered.countDown();
-            release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            release.await(5, TimeUnit.SECONDS);
             return new AgentLoop.Turn(StopReason.completed, "late result", 1);
         });
 
         SubAgentRunner.Dispatch dispatch = f.runner.dispatch(f.parent, "inspect", "prompt", "explore", "default", true, null);
-        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
         AgentSession.SubAgentTask task = f.parent.subagentTasks.get(dispatch.taskId());
         assertTrue(f.sessions.cancel(f.parent.id));
 
         assertTrue(task.execution.cancelled.get());
         assertEquals("cancelled", task.snapshot().get("status"));
         release.countDown();
-        Event receipt = done.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        Event receipt = done.get(5, TimeUnit.SECONDS);
         assertEquals("cancelled", ((Map<?, ?>) receipt.payload().get("summary")).get("status"));
     }
 
@@ -168,7 +176,7 @@ class SubAgentRunnerTest {
     @Test
     void directStructuredReceiptSkipsSummaryModelAndReportsCostCurrency() throws Exception {
         Fixture f = new Fixture();
-        java.nio.file.Files.writeString(temp.resolve("a.txt"), "line1\nline2\n");
+        Files.writeString(temp.resolve("a.txt"), "line1\nline2\n");
         when(f.loop.run(any(), anyString())).thenAnswer(call -> {
             AgentSession child = call.getArgument(0);
             if (child.depth > 0) {
@@ -177,7 +185,7 @@ class SubAgentRunnerTest {
             return new AgentLoop.Turn(StopReason.completed,
                     "{\"conclusion\":\"已确认\",\"changed_files\":[],\"citations\":[{\"file\":\"a.txt\",\"line\":1}]}", 1);
         });
-        f.parent.hardCost = java.math.BigDecimal.valueOf(8);
+        f.parent.hardCost = BigDecimal.valueOf(8);
 
         SubAgentRunner.Dispatch d = f.runner.dispatch(f.parent, "inspect", "prompt",
                 "general-purpose", "default", false, null);
@@ -196,9 +204,9 @@ class SubAgentRunnerTest {
     @Test
     void dispatchRejectedWhenParentBudgetExhausted() {
         Fixture f = new Fixture();
-        f.parent.hardCost = java.math.BigDecimal.ONE;
-        f.parent.cost = java.math.BigDecimal.valueOf(2);
-        f.parent.costCny = java.math.BigDecimal.valueOf(2);
+        f.parent.hardCost = BigDecimal.ONE;
+        f.parent.cost = BigDecimal.valueOf(2);
+        f.parent.costCny = BigDecimal.valueOf(2);
         f.parent.costCurrency = "CNY";
 
         SubAgentRunner.Dispatch d = f.runner.dispatch(f.parent, "inspect", "prompt",
@@ -213,8 +221,8 @@ class SubAgentRunnerTest {
     @Test
     void malformedFinalReceiptGetsOneFormatRepairContinuation() throws Exception {
         Fixture f = new Fixture();
-        java.nio.file.Files.writeString(temp.resolve("a.txt"), "line1\n");
-        java.util.concurrent.atomic.AtomicInteger runs = new java.util.concurrent.atomic.AtomicInteger();
+        Files.writeString(temp.resolve("a.txt"), "line1\n");
+        AtomicInteger runs = new AtomicInteger();
         when(f.loop.run(any(), anyString())).thenAnswer(call -> {
             AgentSession child = call.getArgument(0);
             if (child.depth > 0) {
@@ -263,7 +271,7 @@ class SubAgentRunnerTest {
         final ModelCatalog models = mock(ModelCatalog.class);
         final AgentTypeLoader types = mock(AgentTypeLoader.class);
         final WorktreeManager worktrees = mock(WorktreeManager.class);
-        final List<Event> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final List<Event> events = new CopyOnWriteArrayList<>();
         final SessionStore store;
         final SessionManager sessions;
         final SubAgentRunner runner;
@@ -276,7 +284,7 @@ class SubAgentRunnerTest {
             store = new SessionStore(props);
             HookBus hooks = new HookBus(List.of(), new SettingsStore(props));
             sessions = new SessionManager(props, loopProvider, store, bus, hooks, new SettingsStore(props), models,
-                    new WorktreeManager(props, new com.codeagent.context.ResourceGuard(props)));
+                    new WorktreeManager(props, new ResourceGuard(props)));
             CostAccountant cost = new CostAccountant(new PricingTable(props));
             runner = new SubAgentRunner(props, loopProvider, sessions, bus, cost, models, provider(mock(ToolRegistry.class)),
                     types, worktrees, hooks);

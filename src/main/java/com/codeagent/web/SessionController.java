@@ -5,15 +5,24 @@ import com.codeagent.agent.AgentSession;
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.agent.SessionManager;
 import com.codeagent.agent.SessionState;
+import com.codeagent.checkpoint.CheckpointService;
 import com.codeagent.command.Command;
 import com.codeagent.command.CommandRegistry;
 import com.codeagent.config.AppProps;
+import com.codeagent.context.CostAccountant;
+import com.codeagent.git.GitService;
 import com.codeagent.permission.PermissionMode;
 import com.codeagent.store.SessionStore;
 import com.codeagent.subagent.WorktreeManager;
 import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.tool.builtin.TodoListTool;
 import com.codeagent.util.Json;
+import com.codeagent.util.Money;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.time.Instant;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -44,7 +53,7 @@ import java.util.Set;
 @RequestMapping("/api")
 public class SessionController {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SessionController.class);
+    private static final Logger log = LoggerFactory.getLogger(SessionController.class);
 
     private final SessionManager sessions;
     private final AgentLoop loop;
@@ -53,16 +62,16 @@ public class SessionController {
     private final CommandRegistry commands;
     private final SessionStore store;
     private final AppProps props;
-    private final com.codeagent.checkpoint.CheckpointService checkpoints;
-    private final com.codeagent.git.GitService git;
+    private final CheckpointService checkpoints;
+    private final GitService git;
     private final WorktreeManager worktrees;
-    private final com.codeagent.context.CostAccountant accountant;
+    private final CostAccountant accountant;
 
     public SessionController(SessionManager sessions, AgentLoop loop, SseHub hub, SessionEventBus bus,
                              CommandRegistry commands, SessionStore store, AppProps props,
-                             com.codeagent.checkpoint.CheckpointService checkpoints,
-                             com.codeagent.git.GitService git, WorktreeManager worktrees,
-                             com.codeagent.context.CostAccountant accountant) {
+                             CheckpointService checkpoints,
+                             GitService git, WorktreeManager worktrees,
+                             CostAccountant accountant) {
         this.sessions = sessions;
         this.loop = loop;
         this.hub = hub;
@@ -168,7 +177,7 @@ public class SessionController {
         Object modified = row.get("modified");
         if (modified != null) {
             try {
-                m.put("updated_at", java.time.Instant.parse(String.valueOf(modified)).toEpochMilli());
+                m.put("updated_at", Instant.parse(String.valueOf(modified)).toEpochMilli());
             } catch (Exception e) {
                 log.debug("modified parse fail msg={}", e.getMessage());
             }
@@ -316,7 +325,7 @@ public class SessionController {
                     "session_id", id,
                     "message", message == null ? "" : message,
                     "recoverable", false))));
-        } catch (java.io.IOException e) {
+        } catch (IOException e) {
             log.debug("sse error frame send fail msg={}", e.getMessage());
         }
         em.complete();
@@ -568,7 +577,7 @@ public class SessionController {
             }
         }
         if (body.containsKey("hard_cost")) {
-            java.math.BigDecimal parsed = com.codeagent.util.Money.of(body.get("hard_cost"));
+            BigDecimal parsed = Money.of(body.get("hard_cost"));
             if (parsed == null) {
                 throw new IllegalArgumentException("hard_cost 须为数值");
             }

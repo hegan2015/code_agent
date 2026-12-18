@@ -4,6 +4,7 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.io.File;
 import org.springframework.stereotype.Component;
 
 import java.io.InputStream;
@@ -195,7 +196,7 @@ public class ScratchRunTool implements Tool {
         }
 
         List<String> runCmd = new ArrayList<>(List.of("java", "-cp",
-                cp.isEmpty() ? classesDir.toString() : classesDir + java.io.File.pathSeparator + cp,
+                cp.isEmpty() ? classesDir.toString() : classesDir + File.pathSeparator + cp,
                 mainClass));
         if (args.get("args") instanceof List<?> pas) {
             for (Object a : pas) {
@@ -224,7 +225,7 @@ public class ScratchRunTool implements Tool {
         StringBuilder sb = new StringBuilder();
         for (Path p : paths) {
             if (sb.length() > 0) {
-                sb.append(java.io.File.pathSeparator);
+                sb.append(File.pathSeparator);
             }
             sb.append(p);
         }

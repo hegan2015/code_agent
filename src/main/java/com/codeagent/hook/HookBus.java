@@ -3,6 +3,7 @@ package com.codeagent.hook;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.SettingsStore;
 import com.codeagent.util.Json;
+import java.util.LinkedHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -103,7 +104,7 @@ public class HookBus {
                                    Map<String, Object> payload, List<String> warnings) {
         Process proc = null;
         try {
-            Map<String, Object> stdin = new java.util.LinkedHashMap<>(payload);
+            Map<String, Object> stdin = new LinkedHashMap<>(payload);
             stdin.put("event", event.externalName());
             stdin.put("session_id", session.id);
             stdin.put("workspace", session.root().toString());

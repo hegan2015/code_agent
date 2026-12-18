@@ -1,6 +1,7 @@
 package com.codeagent.team;
 
 import com.codeagent.agent.AgentEventListener;
+import com.codeagent.agent.AgentLoop;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.agent.SessionManager;
@@ -8,6 +9,12 @@ import com.codeagent.agent.SessionState;
 import com.codeagent.agent.StopReason;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.llm.ModelRouter;
+import com.codeagent.util.Json;
+import com.codeagent.util.Money;
+import com.codeagent.util.Threads;
+import java.math.BigDecimal;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -29,17 +36,17 @@ import java.util.concurrent.ExecutorService;
 @Component
 public class TeamRunner {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TeamRunner.class);
+    private static final Logger log = LoggerFactory.getLogger(TeamRunner.class);
 
     private final TeamLoader loader;
     private final TeamOwnership ownership;
     private final SessionManager sessions;
     private final SessionEventBus bus;
     private final ModelCatalog models;
-    private final ObjectProvider<com.codeagent.agent.AgentLoop> loop;
+    private final ObjectProvider<AgentLoop> loop;
     /** 可选：父会话 auto 时给 default 成员按职责显式选具体模型，避免成员会话拿到虚拟模型名 AUTO。 */
     private volatile ModelRouter router;
-    private final ExecutorService pool = com.codeagent.util.Threads.virtual("team-run");
+    private final ExecutorService pool = Threads.virtual("team-run");
 
     private final Map<String, TeamLoader.Team> teams = new ConcurrentHashMap<>();
     private final Map<String, Map<String, AgentSession>> members = new ConcurrentHashMap<>();
@@ -52,7 +59,7 @@ public class TeamRunner {
 
     public TeamRunner(TeamLoader loader, TeamOwnership ownership, SessionManager sessions,
                       SessionEventBus bus, ModelCatalog models,
-                      ObjectProvider<com.codeagent.agent.AgentLoop> loop) {
+                      ObjectProvider<AgentLoop> loop) {
         this.loader = loader;
         this.ownership = ownership;
         this.sessions = sessions;
@@ -254,7 +261,7 @@ public class TeamRunner {
             return;
         }
         long tokens = 0;
-        java.math.BigDecimal money = java.math.BigDecimal.ZERO;
+        BigDecimal money = BigDecimal.ZERO;
         long active = 0;
         for (AgentSession s : members.get(teamId).values()) {
             tokens += s.promptTokens + s.completionTokens;
@@ -262,13 +269,13 @@ public class TeamRunner {
             active += s.activeMillis();
         }
         String why = null;
-        java.math.BigDecimal costBudget = def.limits().totalCostBudget();
+        BigDecimal costBudget = def.limits().totalCostBudget();
         if (def.limits().totalTokenBudget() > 0 && tokens >= def.limits().totalTokenBudget()) {
             why = "团队总 token " + tokens + " 触硬闸 " + def.limits().totalTokenBudget();
-        } else if (com.codeagent.util.Money.positive(costBudget)
+        } else if (Money.positive(costBudget)
                 && money.compareTo(costBudget) >= 0) {
-            why = "团队总金额 " + com.codeagent.util.Money.plain(money) + " 触硬闸 "
-                    + com.codeagent.util.Money.plain(costBudget);
+            why = "团队总金额 " + Money.plain(money) + " 触硬闸 "
+                    + Money.plain(costBudget);
         } else if (def.limits().totalWallClockMinutes() > 0
                 && active >= def.limits().totalWallClockMinutes() * 60_000L) {
             why = "团队活跃时长 " + active + "ms 触硬闸 " + def.limits().totalWallClockMinutes() + " 分钟";
@@ -293,7 +300,7 @@ public class TeamRunner {
         Map<String, AgentEventListener> watchers = budgetWatchers.remove(teamId);
         List<Map<String, Object>> summary = new ArrayList<>();
         long tokens = 0;
-        java.math.BigDecimal money = java.math.BigDecimal.ZERO;
+        BigDecimal money = BigDecimal.ZERO;
         for (Map.Entry<String, AgentSession> e : members.get(teamId).entrySet()) {
             AgentSession s = e.getValue();
             s.interruptRequested.set(true);
@@ -325,7 +332,7 @@ public class TeamRunner {
             AgentSession parent = sessions.all().stream().filter(x -> x.id.equals(parentId)).findFirst().orElse(null);
             if (parent != null) {
                 parent.childCost = parent.childCost.add(money);
-                sessions.deliverReceipt(parent, "[团队 " + teamId + " 汇总]\n" + com.codeagent.util.Json.write(out));
+                sessions.deliverReceipt(parent, "[团队 " + teamId + " 汇总]\n" + Json.write(out));
             }
         }
         ownership.drop(teamId);

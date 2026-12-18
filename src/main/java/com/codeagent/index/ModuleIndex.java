@@ -1,5 +1,6 @@
 package com.codeagent.index;
 
+import com.codeagent.util.Json;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -136,7 +137,7 @@ public class ModuleIndex {
             String hash = Integer.toHexString(workspace.toAbsolutePath().normalize().toString().hashCode());
             Path dir = workspace.resolve(".codeagent/knowledge").resolve(hash);
             Files.createDirectories(dir);
-            Files.writeString(dir.resolve("modules.json"), com.codeagent.util.Json.write(cards));
+            Files.writeString(dir.resolve("modules.json"), Json.write(cards));
         } catch (Exception e) {
             log.debug("module index export fail workspace={} msg={}", workspace, e.getMessage());
             // 只读工作区或磁盘错误时跳过导出

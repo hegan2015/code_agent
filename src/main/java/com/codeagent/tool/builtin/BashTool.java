@@ -1,11 +1,15 @@
 package com.codeagent.tool.builtin;
 
 import com.codeagent.agent.AgentSession;
+import com.codeagent.build.BuildOutputParser;
 import com.codeagent.config.AppProps;
+import com.codeagent.sandbox.CommandSandbox;
 import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.io.InputStream;
@@ -20,18 +24,18 @@ import java.util.concurrent.TimeUnit;
 @Component
 public class BashTool implements Tool {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(BashTool.class);
+    private static final Logger log = LoggerFactory.getLogger(BashTool.class);
 
     private static final List<String> ENV_WHITELIST = List.of(
             "PATH", "HOME", "LANG", "LC_ALL", "TZ", "JAVA_HOME", "TMPDIR");
     private static final int OUTPUT_CAP = 30_000;
 
     private final AppProps props;
-    private final com.codeagent.sandbox.CommandSandbox sandbox;
+    private final CommandSandbox sandbox;
 
     public BashTool(AppProps props) {
         this.props = props;
-        this.sandbox = new com.codeagent.sandbox.CommandSandbox(props);
+        this.sandbox = new CommandSandbox(props);
     }
 
     @Override
@@ -74,7 +78,7 @@ public class BashTool implements Tool {
         if (!Files.isDirectory(cwd)) {
             return ToolResult.fail("cwd 不是目录：" + cwd);
         }
-        com.codeagent.sandbox.CommandSandbox.Wrapped wrapped;
+        CommandSandbox.Wrapped wrapped;
         try {
             wrapped = sandbox.wrap(List.of("sh", "-c", command), cwd, ctx.session.workspace);
         } catch (IllegalStateException e) {
@@ -116,8 +120,8 @@ public class BashTool implements Tool {
                         + "\n已产生的 stdout：\n" + cap(out) + "\n如需长跑请改 run_in_background=true。");
             }
             int code = proc.exitValue();
-            String diag = com.codeagent.build.BuildOutputParser.render(
-                    com.codeagent.build.BuildOutputParser.parse(out + "\n" + err));
+            String diag = BuildOutputParser.render(
+                    BuildOutputParser.parse(out + "\n" + err));
             String body = "exit_code=" + code + "\n"
                     + (wrapped.sandboxed() ? "sandbox=" + wrapped.backend() + "\n" : "")
                     + (diag.isEmpty() ? "" : diag + "\n")
@@ -129,7 +133,7 @@ public class BashTool implements Tool {
     }
 
     private ToolResult startBackground(AgentSession s, String command, ProcessBuilder pb,
-                                       com.codeagent.sandbox.CommandSandbox.Wrapped wrapped) throws Exception {
+                                       CommandSandbox.Wrapped wrapped) throws Exception {
         Path logs = Path.of(props.getHome(), "logs");
         Files.createDirectories(logs);
         String taskId = "task_" + UUID.randomUUID().toString().substring(0, 8);

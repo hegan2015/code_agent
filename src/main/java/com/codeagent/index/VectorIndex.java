@@ -3,6 +3,9 @@ package com.codeagent.index;
 import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
 import com.codeagent.util.Json;
+import java.util.Comparator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -26,7 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class VectorIndex {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(VectorIndex.class);
+    private static final Logger log = LoggerFactory.getLogger(VectorIndex.class);
 
     /** 单 chunk 行数上限；实际切块以字符预算 TEXT_CAP 为准，行数只是兜底上限。 */
     private static final int WINDOW_LINES = 40;
@@ -330,7 +333,7 @@ public class VectorIndex {
                         .add(new Scored(c, Math.min(1.0, dot), order++));
             }
         }
-        java.util.Comparator<Scored> bestFirst = (a, b) -> {
+        Comparator<Scored> bestFirst = (a, b) -> {
             int cmp = Double.compare(b.score(), a.score());
             return cmp != 0 ? cmp : Integer.compare(a.order(), b.order());
         };

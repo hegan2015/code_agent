@@ -4,6 +4,7 @@ import com.codeagent.agent.AgentSession;
 import com.codeagent.hook.Hook;
 import com.codeagent.hook.HookEvent;
 import com.codeagent.hook.HookOutcome;
+import java.util.Map;
 import org.springframework.stereotype.Component;
 
 import java.util.Set;
@@ -41,11 +42,11 @@ public class BuildLockHook implements Hook {
     }
 
     @Override
-    public HookOutcome invoke(AgentSession session, HookEvent event, java.util.Map<String, Object> payload) {
+    public HookOutcome invoke(AgentSession session, HookEvent event, Map<String, Object> payload) {
         if (session.teamId == null) {
             return HookOutcome.pass();
         }
-        String command = payload.get("args") instanceof java.util.Map<?, ?> m
+        String command = payload.get("args") instanceof Map<?, ?> m
                 ? String.valueOf(m.get("command")) : "";
         if (!BUILD.matcher(command).find()) {
             return HookOutcome.pass();

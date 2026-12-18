@@ -1,8 +1,12 @@
 package com.codeagent.context;
 
 import com.codeagent.agent.AgentSession;
+import com.codeagent.llm.ModelCatalog;
+import com.codeagent.llm.ModelLedger;
 import com.codeagent.llm.Usage;
+import com.codeagent.observability.MetricsRegistry;
 import com.codeagent.util.Money;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -21,26 +25,26 @@ public class CostAccountant {
     private static final BigDecimal LEGACY_MIX_TOLERANCE = new BigDecimal("0.000001");
 
     private final PricingTable pricing;
-    private volatile com.codeagent.llm.ModelLedger modelLedger;
-    private volatile com.codeagent.observability.MetricsRegistry metrics;
+    private volatile ModelLedger modelLedger;
+    private volatile MetricsRegistry metrics;
 
     public CostAccountant(PricingTable pricing) {
         this.pricing = pricing;
     }
 
     /** 可选：进程内指标注册表；单测直接 new 时可为 null。 */
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setMetrics(com.codeagent.observability.MetricsRegistry metrics) {
+    @Autowired(required = false)
+    public void setMetrics(MetricsRegistry metrics) {
         this.metrics = metrics;
     }
 
     /** Spring 注入跨会话模型成本台账；单测直接 new 时可为 null。 */
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setModelLedger(com.codeagent.llm.ModelLedger modelLedger) {
+    @Autowired(required = false)
+    public void setModelLedger(ModelLedger modelLedger) {
         this.modelLedger = modelLedger;
     }
 
-    public com.codeagent.llm.ModelLedger modelLedger() {
+    public ModelLedger modelLedger() {
         return modelLedger;
     }
 
@@ -57,7 +61,7 @@ public class CostAccountant {
         int miss = usage.cacheMissTokens > 0 ? usage.cacheMissTokens
                 : Math.max(0, usage.promptTokens - usage.cacheHitTokens);
         int hit = usage.cacheHitTokens;
-        com.codeagent.observability.MetricsRegistry m = metrics;
+        MetricsRegistry m = metrics;
         if (m != null) {
             m.add("llm.tokens.prompt", usage.promptTokens, "model", model);
             m.add("llm.tokens.completion", usage.completionTokens, "model", model);
@@ -100,7 +104,7 @@ public class CostAccountant {
         synchronized (ledger) {
             ledger.add(entry);
         }
-        com.codeagent.llm.ModelLedger ml = modelLedger;
+        ModelLedger ml = modelLedger;
         if (ml != null) {
             ml.record(model, kind, cny, usage.promptTokens, usage.completionTokens, hit, miss);
         }
@@ -239,7 +243,7 @@ public class CostAccountant {
     public Map<String, Object> summary(AgentSession s) {
         String lookupModel = s.lastModelUsed != null ? s.lastModelUsed : s.modelName;
         /* auto 是虚拟模型：首轮前没有具体模型可查价，不能据此报「无单价」吓人。 */
-        boolean autoPending = com.codeagent.llm.ModelCatalog.AUTO.equals(lookupModel);
+        boolean autoPending = ModelCatalog.AUTO.equals(lookupModel);
         PricingTable.Lookup l = autoPending
                 ? new PricingTable.Lookup(null, null, null, false)
                 : pricing.lookup(lookupModel);

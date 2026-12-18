@@ -5,6 +5,10 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -215,8 +219,8 @@ public class SymbolSearchTool implements Tool {
         return ToolResult.ok(body.toString());
     }
 
-    private static final java.util.regex.Pattern CALL =
-            java.util.regex.Pattern.compile("([A-Za-z_$][\\w$]*)\\s*\\(");
+    private static final Pattern CALL =
+            Pattern.compile("([A-Za-z_$][\\w$]*)\\s*\\(");
 
     private static final Set<String> CALL_KEYWORDS = Set.of(
             "if", "for", "while", "switch", "catch", "return", "new", "synchronized",
@@ -253,7 +257,7 @@ public class SymbolSearchTool implements Tool {
         int limit = end <= start ? Math.min(start + 1, lines.size()) : end;
         String text = String.join("\n", lines.subList(start, limit));
         Set<String> names = new LinkedHashSet<>();
-        java.util.regex.Matcher m = CALL.matcher(text);
+        Matcher m = CALL.matcher(text);
         while (m.find() && names.size() < 30) {
             String n = m.group(1);
             if (n.equals(def.name()) || CALL_KEYWORDS.contains(n)) {
@@ -354,7 +358,7 @@ public class SymbolSearchTool implements Tool {
         private final Path ws;
         private final String typeName;
         private final String defPkg;
-        private final Map<String, JavaCtx> cache = new java.util.HashMap<>();
+        private final Map<String, JavaCtx> cache = new HashMap<>();
 
         Resolver(Path ws, String name) {
             this.ws = ws;
@@ -402,19 +406,19 @@ public class SymbolSearchTool implements Tool {
     /** package/import 摘要，用于判断某类型在引用文件里是否可见。 */
     private record JavaCtx(String pkg, Set<String> imports, Set<String> wildcardPkgs) {
 
-        private static final java.util.regex.Pattern PKG =
-                java.util.regex.Pattern.compile("(?m)^\\s*package\\s+([\\w.]+)\\s*;");
-        private static final java.util.regex.Pattern IMP =
-                java.util.regex.Pattern.compile("(?m)^\\s*import\\s+(?:static\\s+)?([\\w.*]+)\\s*;");
+        private static final Pattern PKG =
+                Pattern.compile("(?m)^\\s*package\\s+([\\w.]+)\\s*;");
+        private static final Pattern IMP =
+                Pattern.compile("(?m)^\\s*import\\s+(?:static\\s+)?([\\w.*]+)\\s*;");
 
         static JavaCtx parse(Path file) {
             try {
                 String text = Files.readString(file);
-                java.util.regex.Matcher pm = PKG.matcher(text);
+                Matcher pm = PKG.matcher(text);
                 String pkg = pm.find() ? pm.group(1) : "";
-                Set<String> imports = new java.util.HashSet<>();
-                Set<String> wildcard = new java.util.HashSet<>();
-                java.util.regex.Matcher im = IMP.matcher(text);
+                Set<String> imports = new HashSet<>();
+                Set<String> wildcard = new HashSet<>();
+                Matcher im = IMP.matcher(text);
                 while (im.find()) {
                     String fq = im.group(1);
                     if (fq.endsWith(".*")) {
@@ -448,7 +452,7 @@ public class SymbolSearchTool implements Tool {
 
     private static String pkgOf(Path file) {
         try {
-            java.util.regex.Matcher m = JavaCtx.PKG.matcher(Files.readString(file));
+            Matcher m = JavaCtx.PKG.matcher(Files.readString(file));
             return m.find() ? m.group(1) : "";
         } catch (Exception e) {
             return null;

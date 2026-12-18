@@ -1,5 +1,8 @@
 package com.codeagent.index;
 
+import java.util.HashSet;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -23,7 +26,7 @@ import java.util.regex.Pattern;
 @Component
 public class SymbolIndex {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SymbolIndex.class);
+    private static final Logger log = LoggerFactory.getLogger(SymbolIndex.class);
 
     private static final long TTL_MS = 30_000;
     private static final int MAX_SYMBOLS = 20_000;
@@ -221,7 +224,7 @@ public class SymbolIndex {
         int[] starts = lineStarts(text);
         addMatches(out, rel, text, C_TYPE, 1, "type", starts);
         Matcher m = C_FUNC.matcher(text);
-        Set<String> seen = new java.util.HashSet<>();
+        Set<String> seen = new HashSet<>();
         while (m.find()) {
             String qualifier = m.group(1) == null ? "" : m.group(1);
             String name = m.group(2);
@@ -404,7 +407,7 @@ public class SymbolIndex {
         if (!n.matches("[A-Za-z_$][\\w$]*") || limit <= 0) {
             return List.of();
         }
-        Set<String> defs = new java.util.HashSet<>();
+        Set<String> defs = new HashSet<>();
         for (Symbol s : find(workspace, n, 50)) {
             if (s.name().equals(n)) {
                 defs.add(s.path() + ":" + s.line());

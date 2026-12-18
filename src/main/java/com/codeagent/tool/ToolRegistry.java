@@ -1,6 +1,9 @@
 package com.codeagent.tool;
 
 import com.codeagent.agent.AgentSession;
+import com.codeagent.permission.PermissionMode;
+import java.util.LinkedHashSet;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -36,10 +39,10 @@ public class ToolRegistry {
     private static final Set<String> READONLY_HIDDEN = Set.of(
             "WriteFile", "EditFile", "RenameSymbol", "VerifyItem", "Bash", "ScratchRun");
 
-    private final org.springframework.beans.factory.ObjectProvider<ToolProvider> providerSource;
+    private final ObjectProvider<ToolProvider> providerSource;
     private volatile List<ToolProvider> cached;
 
-    public ToolRegistry(org.springframework.beans.factory.ObjectProvider<ToolProvider> providerSource) {
+    public ToolRegistry(ObjectProvider<ToolProvider> providerSource) {
         this.providerSource = providerSource;
     }
 
@@ -96,8 +99,8 @@ public class ToolRegistry {
             if (s.subagentType != null) {
                 out.remove("AskUserQuestion");
             }
-            if (s.mode == com.codeagent.permission.PermissionMode.READ_ONLY
-                    || s.mode == com.codeagent.permission.PermissionMode.PLAN) {
+            if (s.mode == PermissionMode.READ_ONLY
+                    || s.mode == PermissionMode.PLAN) {
                 out.keySet().removeAll(READONLY_HIDDEN);
             }
             Set<String> narrow = narrowing(s);
@@ -123,7 +126,7 @@ public class ToolRegistry {
             if (!(item instanceof List<?> one) || one.isEmpty()) {
                 continue;
             }
-            Set<String> cur = new java.util.LinkedHashSet<>();
+            Set<String> cur = new LinkedHashSet<>();
             for (Object n : one) {
                 cur.add(String.valueOf(n));
             }

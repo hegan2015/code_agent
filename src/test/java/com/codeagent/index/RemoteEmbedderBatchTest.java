@@ -1,5 +1,6 @@
 package com.codeagent.index;
 
+import com.codeagent.util.Json;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 
@@ -23,7 +24,7 @@ class RemoteEmbedderBatchTest {
         HttpServer s = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         s.createContext("/v1/embeddings", ex -> {
             requests.incrementAndGet();
-            Map<String, Object> req = com.codeagent.util.Json.readMap(
+            Map<String, Object> req = Json.readMap(
                     new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             List<?> input = req.get("input") instanceof List<?> l ? l : List.of();
             int n = input.size();

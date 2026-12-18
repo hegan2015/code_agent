@@ -4,6 +4,15 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
+import java.nio.file.PathMatcher;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.FileVisitResult;
@@ -84,10 +93,10 @@ public class GrepTool implements Tool {
             return ToolResult.fail("搜索根不存在：" + base);
         }
         String globPattern = args.get("glob") instanceof String g && !g.isBlank() ? g : null;
-        java.nio.file.PathMatcher glob = null;
+        PathMatcher glob = null;
         if (globPattern != null) {
             try {
-                glob = java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + globPattern);
+                glob = FileSystems.getDefault().getPathMatcher("glob:" + globPattern);
             } catch (RuntimeException e) {
                 return ToolResult.fail("glob 语法非法：" + globPattern + "，原因 " + e.getMessage());
             }
@@ -104,7 +113,7 @@ public class GrepTool implements Tool {
         }
         List<String> out = new ArrayList<>();
         int[] total = {0};
-        final java.nio.file.PathMatcher gm = glob;
+        final PathMatcher gm = glob;
         try {
             List<Path> files = new ArrayList<>();
             if (Files.isRegularFile(base)) {
@@ -126,7 +135,7 @@ public class GrepTool implements Tool {
                     }
 
                     @Override
-                    public FileVisitResult visitFileFailed(Path file, java.io.IOException e) {
+                    public FileVisitResult visitFileFailed(Path file, IOException e) {
                         return FileVisitResult.CONTINUE;
                     }
                 });
@@ -149,7 +158,7 @@ public class GrepTool implements Tool {
                 }
                 String rel = ctx.workspaceRoot.relativize(f).toString();
                 if (multiline) {
-                    java.util.regex.Matcher m = re.matcher(text);
+                    Matcher m = re.matcher(text);
                     int n = 0;
                     while (m.find()) {
                         n++;
@@ -246,7 +255,7 @@ public class GrepTool implements Tool {
         try {
             Process pr = new ProcessBuilder("which", "rg").redirectErrorStream(true).start();
             String out = new String(pr.getInputStream().readAllBytes()).strip();
-            if (pr.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) && pr.exitValue() == 0
+            if (pr.waitFor(5, TimeUnit.SECONDS) && pr.exitValue() == 0
                     && !out.isEmpty() && Files.isExecutable(Path.of(out.lines().findFirst().orElse(""))) ) {
                 return out.lines().findFirst().orElseThrow();
             }
@@ -309,8 +318,8 @@ public class GrepTool implements Tool {
             pr = new ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.DISCARD).start();
             List<String> out = new ArrayList<>();
             boolean truncated = false;
-            try (java.io.BufferedReader rd = new java.io.BufferedReader(
-                    new java.io.InputStreamReader(pr.getInputStream(), java.nio.charset.StandardCharsets.UTF_8))) {
+            try (BufferedReader rd = new BufferedReader(
+                    new InputStreamReader(pr.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = rd.readLine()) != null) {
                     if ("--".equals(line)) {
@@ -323,7 +332,7 @@ public class GrepTool implements Tool {
                     out.add(relativize(ctx, line, mode));
                 }
             }
-            if (!pr.waitFor(60, java.util.concurrent.TimeUnit.SECONDS)) {
+            if (!pr.waitFor(60, TimeUnit.SECONDS)) {
                 pr.destroyForcibly();
                 return null;
             }
@@ -366,7 +375,7 @@ public class GrepTool implements Tool {
     }
 
     private boolean isBinary(Path f) {
-        try (java.io.InputStream in = Files.newInputStream(f)) {
+        try (InputStream in = Files.newInputStream(f)) {
             byte[] buf = in.readNBytes(4000);
             for (byte b : buf) {
                 if (b == 0) {

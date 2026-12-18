@@ -7,6 +7,15 @@ import com.codeagent.error.ErrorCode;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.util.Json;
 import com.codeagent.util.Money;
+import com.codeagent.util.Threads;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.util.LinkedHashSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -51,15 +60,15 @@ public class SessionStore {
     /** 常驻 writer：避免每事件 open/write/close 四次 syscall；200ms 或 256KB 触发 flush。 */
     private static final int FLUSH_BYTES = 256 * 1024;
     private final Map<String, SessionWriter> writers = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService flushTicker = com.codeagent.util.Threads.scheduled("session-flush", 1);
+    private final ScheduledExecutorService flushTicker = Threads.scheduled("session-flush", 1);
 
     private static final class SessionWriter {
         final Path path;
-        final java.io.BufferedWriter out;
+        final BufferedWriter out;
         long pending;
         long size;
 
-        SessionWriter(Path path, java.io.BufferedWriter out) {
+        SessionWriter(Path path, BufferedWriter out) {
             this.path = path;
             this.out = out;
         }
@@ -78,7 +87,7 @@ public class SessionStore {
     private static final long STATS_TAIL_FAST = 512L * 1024;
     private static final long STATS_TAIL_MAX = 32L * 1024 * 1024;
     private static final byte[] RESULT_MARKER =
-            "\"event\":\"result\"".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            "\"event\":\"result\"".getBytes(StandardCharsets.UTF_8);
     private final Map<String, RowCache> rowCaches = new ConcurrentHashMap<>();
     private final Map<String, StatsCache> statsCaches = new ConcurrentHashMap<>();
     private volatile ListCache listCache;
@@ -146,8 +155,8 @@ public class SessionStore {
     public static String workspaceHash(String workspace) {
         String norm = Path.of(workspace == null ? "" : workspace).toAbsolutePath().normalize().toString();
         try {
-            byte[] d = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(norm.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] d = MessageDigest.getInstance("SHA-256")
+                    .digest(norm.getBytes(StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < 6; i++) {
                 sb.append(String.format("%02x", d[i]));
@@ -320,7 +329,7 @@ public class SessionStore {
         int budgetTurnRounds = 0;
         LinkedHashMap<String, Map<String, Object>> cur = new LinkedHashMap<>();
         LinkedHashMap<String, Map<String, Object>> last = new LinkedHashMap<>();
-        try (java.io.BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
             String line;
             while ((line = reader.readLine()) != null) {
                 if (line.isBlank()) {
@@ -384,9 +393,9 @@ public class SessionStore {
     private static void move(Path src, Path dst) throws Exception {
         Files.createDirectories(dst.getParent());
         try {
-            Files.move(src, dst, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
-        } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-            Files.move(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(src, dst, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -598,7 +607,7 @@ public class SessionStore {
                         }
                     }
                     long size = Files.exists(f) ? Files.size(f) : 0;
-                    java.io.BufferedWriter out = Files.newBufferedWriter(f, StandardCharsets.UTF_8,
+                    BufferedWriter out = Files.newBufferedWriter(f, StandardCharsets.UTF_8,
                             StandardOpenOption.CREATE, StandardOpenOption.APPEND);
                     w = new SessionWriter(f, out);
                     w.size = size;
@@ -660,7 +669,7 @@ public class SessionStore {
         }
         flush(sessionId);
         RestoreState st = new RestoreState();
-        try (java.io.BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+        try (BufferedReader reader = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
             // 单遍流式恢复：逐行解析并直接聚合，不再把整份轨迹的 Map 全部留在内存里
             String pendingLine = null;
             long pendingNo = 0;
@@ -711,12 +720,12 @@ public class SessionStore {
         String worktreeRepo = null;
         String worktreeBase = null;
         List<String> skills = new ArrayList<>();
-        java.util.Set<String> costCurrencies = new java.util.LinkedHashSet<>();
+        Set<String> costCurrencies = new LinkedHashSet<>();
         boolean openTurn = false;
-        java.util.Set<String> asked = new java.util.LinkedHashSet<>();
-        java.util.Set<String> answered = new java.util.HashSet<>();
-        java.util.Set<String> askedQuestions = new java.util.LinkedHashSet<>();
-        java.util.Set<String> answeredQuestions = new java.util.HashSet<>();
+        Set<String> asked = new LinkedHashSet<>();
+        Set<String> answered = new HashSet<>();
+        Set<String> askedQuestions = new LinkedHashSet<>();
+        Set<String> answeredQuestions = new HashSet<>();
 
         @SuppressWarnings("unchecked")
         void accept(Map<String, Object> r) {
@@ -978,8 +987,8 @@ public class SessionStore {
             return false;
         }
         byte[] window = new byte[len];
-        try (var ch = java.nio.channels.FileChannel.open(f, StandardOpenOption.READ)) {
-            java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(window);
+        try (var ch = FileChannel.open(f, StandardOpenOption.READ)) {
+            ByteBuffer bb = ByteBuffer.wrap(window);
             while (bb.hasRemaining() && ch.read(bb, from + bb.position()) > 0) {
                 // 读满窗口
             }

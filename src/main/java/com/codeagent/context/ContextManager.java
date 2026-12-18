@@ -7,10 +7,13 @@ import com.codeagent.hook.HookBus;
 import com.codeagent.hook.HookEvent;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.llm.ChatModel;
+import com.codeagent.llm.ModelCatalog;
+import com.codeagent.observability.MetricsRegistry;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.util.Json;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Path;
@@ -53,10 +56,10 @@ public class ContextManager {
     private final CompactionPlanner planner;
     private final HistoryRewriter rewriter;
     private final SummaryInvoker summaries = new SummaryInvoker();
-    private volatile com.codeagent.observability.MetricsRegistry metrics;
+    private volatile MetricsRegistry metrics;
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setMetrics(com.codeagent.observability.MetricsRegistry metrics) {
+    @Autowired(required = false)
+    public void setMetrics(MetricsRegistry metrics) {
         this.metrics = metrics;
     }
 
@@ -80,7 +83,7 @@ public class ContextManager {
     }
 
     public ContextManager(AppProps props, SettingsStore settings, HookBus hooks, CostAccountant cost,
-                          CompactEventBus bus, com.codeagent.llm.ModelCatalog models) {
+                          CompactEventBus bus, ModelCatalog models) {
         this.props = props;
         this.settings = settings;
         this.hooks = hooks;
@@ -181,7 +184,7 @@ public class ContextManager {
                                     String skillMeta, String memory, boolean force, String focus) {
         CompressResult cr = compressInternal(s, ctx, candidates, window, systemPrompt, toolSchemas,
                 skillMeta, memory, force, focus);
-        com.codeagent.observability.MetricsRegistry m = metrics;
+        MetricsRegistry m = metrics;
         if (m != null && cr.changed()) {
             String kind = cr.kind() == null ? "unknown" : cr.kind();
             m.inc("context.compactions", "kind", kind);

@@ -1,6 +1,9 @@
 package com.codeagent.config;
 
 import com.codeagent.util.Json;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -50,10 +53,10 @@ public class SettingsStore {
             Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
             Files.writeString(tmp, Json.write(all));
             try {
-                Files.move(tmp, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(tmp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (Exception e) {
             throw new IllegalStateException("写入 " + file + " 失败：" + e.getMessage(), e);
@@ -79,7 +82,7 @@ public class SettingsStore {
         if (!(hooks instanceof List<?> l)) {
             return List.of();
         }
-        List<Map<String, Object>> out = new java.util.ArrayList<>();
+        List<Map<String, Object>> out = new ArrayList<>();
         for (Object o : l) {
             if (o instanceof Map<?, ?> m) {
                 Map<String, Object> rule = (Map<String, Object>) m;

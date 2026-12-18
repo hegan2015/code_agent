@@ -1,11 +1,15 @@
 package com.codeagent.web;
 
+import com.codeagent.agent.AgentEventListener;
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.store.SessionStore;
 import com.codeagent.util.Json;
+import com.codeagent.util.Threads;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.type.TypeReference;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -47,7 +51,7 @@ import java.util.concurrent.atomic.AtomicLong;
 @Component
 public class SseHub {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SseHub.class);
+    private static final Logger log = LoggerFactory.getLogger(SseHub.class);
 
     private static final int BUFFER = 2000;
     private static final int CLIENT_QUEUE = 2048;
@@ -61,18 +65,18 @@ public class SseHub {
     private final Map<String, Deque<Frame>> buffers = new ConcurrentHashMap<>();
     private final Map<String, AtomicLong> seqs = new ConcurrentHashMap<>();
     private final Map<String, List<Client>> clients = new ConcurrentHashMap<>();
-    private final Map<String, com.codeagent.agent.AgentEventListener> subscribed = new ConcurrentHashMap<>();
+    private final Map<String, AgentEventListener> subscribed = new ConcurrentHashMap<>();
     private final Map<String, DeltaBatch> deltas = new ConcurrentHashMap<>();
     private final Map<String, TimelineProjector> projectors = new ConcurrentHashMap<>();
     private final long deltaMs;
     private final ScheduledExecutorService ticker;
-    private final ExecutorService senders = com.codeagent.util.Threads.virtual("sse-send");
+    private final ExecutorService senders = Threads.virtual("sse-send");
 
     public SseHub(SessionEventBus bus, SessionStore store) {
         this.bus = bus;
         this.store = store;
         this.deltaMs = envLong("CA_SSE_BATCH_MS", DEFAULT_DELTA_BATCH_MS);
-        this.ticker = com.codeagent.util.Threads.scheduled("sse-delta", 1);
+        this.ticker = Threads.scheduled("sse-delta", 1);
         if (deltaMs > 0) {
             ticker.scheduleWithFixedDelay(() -> {
                 for (String sid : deltas.keySet()) {
@@ -210,7 +214,7 @@ public class SseHub {
         }
         buffers.computeIfAbsent(sessionId, k -> new ArrayDeque<>());
         projectors.computeIfAbsent(sessionId, k -> seedProjector(sessionId));
-        com.codeagent.agent.AgentEventListener listener = (event, payload) -> {
+        AgentEventListener listener = (event, payload) -> {
             if (seqs.get(sessionId) == null) {
                 return;
             }
@@ -240,7 +244,7 @@ public class SseHub {
     }
 
     public void detach(String sessionId) {
-        com.codeagent.agent.AgentEventListener l = subscribed.remove(sessionId);
+        AgentEventListener l = subscribed.remove(sessionId);
         if (l != null) {
             bus.unsubscribe(sessionId, l);
         }

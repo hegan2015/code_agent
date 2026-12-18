@@ -7,6 +7,8 @@ import com.codeagent.llm.ChatMessage;
 import com.codeagent.llm.ToolCall;
 import com.codeagent.permission.PermissionChain;
 import com.codeagent.permission.PermissionDecision;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -29,7 +31,7 @@ class ToolExecutorIdempotencyTest {
     Path tmp;
 
     private final AtomicInteger runs = new AtomicInteger();
-    private final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+    private final CountDownLatch release = new CountDownLatch(1);
 
     private Tool tool(long timeoutMs) {
         return new Tool() {
@@ -59,7 +61,7 @@ class ToolExecutorIdempotencyTest {
                 int n = runs.incrementAndGet();
                 if (timeoutMs > 0) {
                     try {
-                        release.await(500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        release.await(500, TimeUnit.MILLISECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }

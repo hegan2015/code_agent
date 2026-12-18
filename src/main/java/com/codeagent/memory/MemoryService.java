@@ -2,6 +2,16 @@ package com.codeagent.memory;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
+import java.io.IOException;
+import java.time.LocalDate;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -107,8 +117,8 @@ public class MemoryService {
 
     /** 按主题检索记忆正文：两层目录全扫，标题命中加权，返回相关度最高的前 max 条全文。 */
     public String search(AgentSession s, String query, int max) {
-        java.util.Set<String> tokens = new java.util.LinkedHashSet<>();
-        for (String t : query.toLowerCase(java.util.Locale.ROOT).split("[^\\p{L}\\p{N}_]+")) {
+        Set<String> tokens = new LinkedHashSet<>();
+        for (String t : query.toLowerCase(Locale.ROOT).split("[^\\p{L}\\p{N}_]+")) {
             if (t.length() >= 2) {
                 tokens.add(t);
             }
@@ -128,10 +138,10 @@ public class MemoryService {
                     String name = p.getFileName().toString();
                     int hits = 0;
                     for (String t : tokens) {
-                        if (name.toLowerCase(java.util.Locale.ROOT).contains(t)) {
+                        if (name.toLowerCase(Locale.ROOT).contains(t)) {
                             hits += 2;
                         }
-                        if (body.toLowerCase(java.util.Locale.ROOT).contains(t)) {
+                        if (body.toLowerCase(Locale.ROOT).contains(t)) {
                             hits++;
                         }
                     }
@@ -163,9 +173,9 @@ public class MemoryService {
     }
 
     /** 记忆文件按 mtime+size 缓存：系统提示每轮/每 5s 快照都会读这些文件。 */
-    private static final Map<String, CachedText> TEXT_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, CachedText> TEXT_CACHE = new ConcurrentHashMap<>();
 
-    private static String readCached(Path p) throws java.io.IOException {
+    private static String readCached(Path p) throws IOException {
         long mtime = Files.getLastModifiedTime(p).toMillis();
         long size = Files.size(p);
         String key = p.toAbsolutePath().normalize().toString();
@@ -180,7 +190,7 @@ public class MemoryService {
 
     private List<String> linkedTopics(String index) {
         List<String> out = new ArrayList<>();
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\]\\(([^)]+\\.md)\\)").matcher(index);
+        Matcher m = Pattern.compile("\\]\\(([^)]+\\.md)\\)").matcher(index);
         while (m.find()) {
             String link = m.group(1);
             if (!link.contains("..") && !link.startsWith("/")) {
@@ -197,13 +207,13 @@ public class MemoryService {
         }
         Path dir = "user".equals(scope) ? userDir() : projectDir(s);
         Files.createDirectories(dir);
-        String slug = title.replaceAll("[^\\w\\u4e00-\\u9fa5-]+", "-").toLowerCase(java.util.Locale.ROOT);
+        String slug = title.replaceAll("[^\\w\\u4e00-\\u9fa5-]+", "-").toLowerCase(Locale.ROOT);
         if (slug.isBlank()) {
             slug = "entry-" + System.currentTimeMillis();
         }
         Path file = dir.resolve(slug + ".md");
         String content = "---\nname: " + slug + "\ntype: " + type + "\nwritten_at: "
-                + java.time.LocalDate.now() + "\n---\n\n" + body + "\n";
+                + LocalDate.now() + "\n---\n\n" + body + "\n";
         Files.writeString(file, content);
         TEXT_CACHE.remove(file.toAbsolutePath().normalize().toString());
         Path index = dir.resolve("MEMORY.md");
@@ -250,7 +260,7 @@ public class MemoryService {
     public record Entry(String scope, String name, String title, String type, String writtenAt,
                         long size, long mtime, String body) {
         public Map<String, Object> toMap(boolean withBody) {
-            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            Map<String, Object> m = new LinkedHashMap<>();
             m.put("scope", scope);
             m.put("name", name);
             m.put("title", title);
@@ -380,14 +390,14 @@ public class MemoryService {
         String oldRaw = exists ? Files.readString(file) : "";
         String writtenAt = frontmatterField(oldRaw, "written_at");
         if (writtenAt.isBlank()) {
-            writtenAt = java.time.LocalDate.now().toString();
+            writtenAt = LocalDate.now().toString();
         }
         String finalType = type == null || type.isBlank() ? frontmatterField(oldRaw, "type") : type.strip();
         if (finalType.isBlank()) {
             finalType = "note";
         }
         String content = "---\nname: " + slug + "\ntype: " + finalType + "\nwritten_at: " + writtenAt
-                + (exists ? "\nupdated_at: " + java.time.LocalDate.now() : "")
+                + (exists ? "\nupdated_at: " + LocalDate.now() : "")
                 + "\n---\n\n" + (body == null ? "" : body.strip()) + "\n";
         Files.writeString(file, content);
         TEXT_CACHE.remove(file.toAbsolutePath().normalize().toString());
@@ -419,7 +429,7 @@ public class MemoryService {
 
     private static String slugify(String title) {
         return title.strip().replaceAll("[^\\w\\u4e00-\\u9fa5-]+", "-")
-                .toLowerCase(java.util.Locale.ROOT).replaceAll("-+", "-")
+                .toLowerCase(Locale.ROOT).replaceAll("-+", "-")
                 .replaceAll("^-|-$", "");
     }
 
@@ -455,13 +465,13 @@ public class MemoryService {
     }
 
     private Map<String, String> indexTitles(Path dir) {
-        Map<String, String> out = new java.util.HashMap<>();
+        Map<String, String> out = new HashMap<>();
         Path index = dir.resolve("MEMORY.md");
         if (!Files.isRegularFile(index)) {
             return out;
         }
         try {
-            var m = java.util.regex.Pattern.compile("(?m)^- \\[(.*?)]\\(([^)]+\\.md)\\)").matcher(readCached(index));
+            var m = Pattern.compile("(?m)^- \\[(.*?)]\\(([^)]+\\.md)\\)").matcher(readCached(index));
             while (m.find()) {
                 out.put(m.group(2), m.group(1));
             }
@@ -476,10 +486,10 @@ public class MemoryService {
         String line = "- [" + title + "](" + slug + ".md) — " + summary + "\n";
         String existing = Files.isRegularFile(index) ? Files.readString(index)
                 : "# Memory Index\n\n";
-        java.util.regex.Pattern same = java.util.regex.Pattern.compile(
-                "(?m)^- \\[.*?]\\((?:" + java.util.regex.Pattern.quote(slug) + "\\.md)\\).*(?:\\R|$)");
+        Pattern same = Pattern.compile(
+                "(?m)^- \\[.*?]\\((?:" + Pattern.quote(slug) + "\\.md)\\).*(?:\\R|$)");
         if (same.matcher(existing).find()) {
-            existing = same.matcher(existing).replaceFirst(java.util.regex.Matcher.quoteReplacement(line));
+            existing = same.matcher(existing).replaceFirst(Matcher.quoteReplacement(line));
         } else {
             existing = existing + (existing.endsWith("\n") ? "" : "\n") + line;
         }
@@ -493,8 +503,8 @@ public class MemoryService {
             return;
         }
         String existing = Files.readString(index);
-        java.util.regex.Pattern same = java.util.regex.Pattern.compile(
-                "(?m)^- \\[.*?]\\((?:" + java.util.regex.Pattern.quote(slug) + "\\.md)\\).*(?:\\R|$)");
+        Pattern same = Pattern.compile(
+                "(?m)^- \\[.*?]\\((?:" + Pattern.quote(slug) + "\\.md)\\).*(?:\\R|$)");
         String updated = same.matcher(existing).replaceAll("");
         if (!updated.equals(existing)) {
             Files.writeString(index, updated);

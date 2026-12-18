@@ -1,6 +1,7 @@
 package com.codeagent.sandbox;
 
 import com.codeagent.config.AppProps;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -69,7 +70,7 @@ class CommandSandboxTest {
         pb.redirectErrorStream(true);
         Process p = pb.start();
         String out = new String(p.getInputStream().readAllBytes());
-        assertTrue(p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS), "沙箱命令超时");
+        assertTrue(p.waitFor(15, TimeUnit.SECONDS), "沙箱命令超时");
         assertTrue(out.contains("WROTE_IN"), out);
         assertTrue(out.contains("DENIED_OUT"), "不应允许写家目录：" + out);
         assertFalse(Files.exists(outside), "家目录探针文件不应被创建");

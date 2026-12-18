@@ -1,11 +1,15 @@
 package com.codeagent.permission;
 
 import com.codeagent.agent.AgentSession;
+import com.codeagent.config.AppProps;
+import com.codeagent.error.ErrorCode;
+import com.codeagent.team.TeamOwnership;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.PathMatcher;
 import java.util.ArrayList;
@@ -13,8 +17,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import java.util.TreeMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -66,18 +72,18 @@ public class PermissionChain {
             "TaskUpdate", "TodoList", "Remember", "RecordAssumption", "VerifyItem",
             "LoadSkill", "ReadSkillResource", "SearchSkills", "ReloadSkills", "ApprovalQuery");
 
-    private final com.codeagent.team.TeamOwnership ownership;
-    private final com.codeagent.config.AppProps props;
+    private final TeamOwnership ownership;
+    private final AppProps props;
 
-    @org.springframework.beans.factory.annotation.Autowired
-    public PermissionChain(com.codeagent.team.TeamOwnership ownership,
-                           com.codeagent.config.AppProps props) {
+    @Autowired
+    public PermissionChain(TeamOwnership ownership,
+                           AppProps props) {
         this.ownership = ownership;
         this.props = props;
     }
 
     /** 单参构造保留给测试：等价于关闭 L1 工作区写免询问。 */
-    public PermissionChain(com.codeagent.team.TeamOwnership ownership) {
+    public PermissionChain(TeamOwnership ownership) {
         this(ownership, null);
     }
 
@@ -89,7 +95,7 @@ public class PermissionChain {
         String owner = ownership.ownerOf(s.teamId, resolved, ctx.workspaceRoot);
         return PermissionDecision.deny(20, "该路径属 " + owner + "，你（" + member + "）无所有权：" + raw
                 + "。请用 TeamMessage 与 " + owner + " 协商，不要越界写。")
-                .withCode(com.codeagent.error.ErrorCode.E_TEAM_OWNERSHIP);
+                .withCode(ErrorCode.E_TEAM_OWNERSHIP);
     }
 
     /** 审批中的“此目录”：目标是已有目录则取自身，否则取父目录。 */
@@ -317,7 +323,7 @@ public class PermissionChain {
     }
 
     public static String signature(String tool, Map<String, Object> args) {
-        return tool + "(" + new java.util.TreeMap<>(args) + ")";
+        return tool + "(" + new TreeMap<>(args) + ")";
     }
 
     private PermissionDecision commandRule(Map<String, Object> args, AgentSession s, boolean ruleAllowed,
@@ -482,7 +488,7 @@ public class PermissionChain {
     private static boolean realInside(Path root, Path target) {
         try {
             Path probe = target;
-            while (probe != null && !Files.exists(probe, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            while (probe != null && !Files.exists(probe, LinkOption.NOFOLLOW_LINKS)) {
                 probe = probe.getParent();
             }
             if (probe == null || !Files.exists(probe)) {

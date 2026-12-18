@@ -1,5 +1,6 @@
 package com.codeagent.git;
 
+import java.util.HashMap;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -88,7 +89,7 @@ class GitServiceTest {
 
         Map<String, Object> d = git.diff(ws, null);
         assertEquals(true, d.get("is_repo"));
-        Map<String, Map<String, Object>> byPath = new java.util.HashMap<>();
+        Map<String, Map<String, Object>> byPath = new HashMap<>();
         for (Object o : (List<?>) d.get("files")) {
             @SuppressWarnings("unchecked")
             Map<String, Object> f = (Map<String, Object>) o;

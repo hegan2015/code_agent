@@ -4,6 +4,11 @@ import com.codeagent.agent.AgentEventListener;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.checkpoint.CheckpointService;
 import com.codeagent.error.ErrorCode;
+import com.codeagent.observability.MetricsRegistry;
+import com.codeagent.tool.builtin.TaskLedger;
+import com.codeagent.tool.builtin.TodoListTool;
+import com.codeagent.util.Json;
+import com.codeagent.util.Threads;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.codeagent.hook.HookBus;
@@ -12,6 +17,7 @@ import com.codeagent.llm.ToolCall;
 import com.codeagent.permission.ApprovalHost;
 import com.codeagent.permission.PermissionChain;
 import com.codeagent.permission.PermissionDecision;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -38,12 +44,12 @@ public class ToolExecutor {
     private final ApprovalHost approvalHost;
     private final HookBus hooks;
     private final CheckpointService checkpoints;
-    private final ExecutorService pool = com.codeagent.util.Threads.virtual("tool-exec");
-    private volatile com.codeagent.observability.MetricsRegistry metrics;
+    private final ExecutorService pool = Threads.virtual("tool-exec");
+    private volatile MetricsRegistry metrics;
 
     /** 可选：进程内指标注册表；单测直接 new 时可为 null。 */
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setMetrics(com.codeagent.observability.MetricsRegistry metrics) {
+    @Autowired(required = false)
+    public void setMetrics(MetricsRegistry metrics) {
         this.metrics = metrics;
     }
 
@@ -256,13 +262,13 @@ public class ToolExecutor {
         emit(listener, "tool_result", tr);
         if ("TodoList".equals(tool.name()) && result.ok) {
             Map<String, Object> todos = new LinkedHashMap<>();
-            todos.put("todos", com.codeagent.tool.builtin.TodoListTool.load(
-                    com.codeagent.tool.builtin.TodoListTool.todoFile(ctx)));
+            todos.put("todos", TodoListTool.load(
+                    TodoListTool.todoFile(ctx)));
             emit(listener, "todos", todos);
         }
         if ("TaskUpdate".equals(tool.name()) && result.ok) {
-            com.codeagent.tool.builtin.TaskLedger.Ledger ledger =
-                    com.codeagent.tool.builtin.TaskLedger.load(ctx.session.workspace, ctx.sessionId());
+            TaskLedger.Ledger ledger =
+                    TaskLedger.load(ctx.session.workspace, ctx.sessionId());
             Map<String, Object> tasks = new LinkedHashMap<>();
             tasks.put("tasks", ledger.tasks());
             tasks.put("rev", ledger.rev());
@@ -298,7 +304,7 @@ public class ToolExecutor {
             }
         }
         if (!missing.isEmpty()) {
-            return "缺少必填参数 " + missing + "。schema：" + com.codeagent.util.Json.write(spec.get("parameters"));
+            return "缺少必填参数 " + missing + "。schema：" + Json.write(spec.get("parameters"));
         }
         if (properties instanceof Map<?, ?> props) {
             for (Map.Entry<String, Object> e : args.entrySet()) {
@@ -321,7 +327,7 @@ public class ToolExecutor {
                 };
                 if (!ok) {
                     return "参数 " + e.getKey() + " 类型应为 " + type + "，实际 " + v.getClass().getSimpleName()
-                            + "。schema：" + com.codeagent.util.Json.write(d);
+                            + "。schema：" + Json.write(d);
                 }
             }
         }
@@ -353,7 +359,7 @@ public class ToolExecutor {
     }
 
     private void recordMetrics(String toolName, boolean ok, long durationMs) {
-        com.codeagent.observability.MetricsRegistry m = metrics;
+        MetricsRegistry m = metrics;
         if (m == null) {
             return;
         }

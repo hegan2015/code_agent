@@ -5,6 +5,8 @@ import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
 import com.codeagent.util.Json;
+import java.io.IOException;
+import java.time.Instant;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -144,7 +146,7 @@ public class TodoListTool implements Tool {
             try {
                 Files.createDirectories(dir);
                 Files.copy(legacy, file);
-                Files.writeString(marker, java.time.Instant.now().toString(),
+                Files.writeString(marker, Instant.now().toString(),
                         StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
             } catch (Exception ignored) {
                 // 迁移失败不阻断：下次访问重试
@@ -178,7 +180,7 @@ public class TodoListTool implements Tool {
     private record CachedList(long mtime, long size, List<Map<String, Object>> list) {
     }
 
-    private static final Map<String, CachedList> LIST_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, CachedList> LIST_CACHE = new ConcurrentHashMap<>();
 
     private static void invalidateList(Path file) {
         LIST_CACHE.remove(file.toAbsolutePath().normalize().toString());
@@ -198,7 +200,7 @@ public class TodoListTool implements Tool {
     }
 
     /** /clear 与永久删除会话时清理本会话步骤文件（旧工作区级文件保留）。 */
-    public static void clear(Path workspace, String sessionId) throws java.io.IOException {
+    public static void clear(Path workspace, String sessionId) throws IOException {
         Path f = stepsFile(workspace, sessionId);
         invalidateList(f);
         Files.deleteIfExists(f);

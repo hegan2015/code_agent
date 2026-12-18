@@ -2,6 +2,7 @@ package com.codeagent.distill;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.util.Json;
+import java.nio.file.StandardCopyOption;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -209,7 +210,7 @@ public class DistillStore {
             }
             Path tmp = f.resolveSibling(f.getFileName() + ".tmp");
             Files.writeString(tmp, sb.toString());
-            Files.move(tmp, f, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING);
         } catch (Exception e) {
             log.warn("distill save fail workspace={} msg={}", workspace, e.getMessage());
         }

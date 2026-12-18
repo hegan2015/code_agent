@@ -1,5 +1,7 @@
 package com.codeagent.observability;
 
+import java.math.BigDecimal;
+import java.util.Arrays;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -67,7 +69,7 @@ public class MetricsRegistry {
             }
             double[] copy = new double[filled];
             System.arraycopy(reservoir, 0, copy, 0, filled);
-            java.util.Arrays.sort(copy);
+            Arrays.sort(copy);
             int idx = (int) Math.ceil(p * filled) - 1;
             return copy[Math.max(0, Math.min(filled - 1, idx))];
         }
@@ -116,7 +118,7 @@ public class MetricsRegistry {
     }
 
     /** 金额类计数器统一用十进制转 double 入账，避免调用方浮点累加误差进入指标。 */
-    public void add(String name, java.math.BigDecimal delta, String... tags) {
+    public void add(String name, BigDecimal delta, String... tags) {
         if (delta != null) {
             add(name, delta.doubleValue(), tags);
         }

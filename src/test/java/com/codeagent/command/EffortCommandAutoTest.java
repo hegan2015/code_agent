@@ -9,10 +9,12 @@ import com.codeagent.context.PricingTable;
 import com.codeagent.context.ResourceGuard;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.llm.ModelRouter;
+import com.codeagent.mcp.McpManager;
 import com.codeagent.memory.MemoryService;
 import com.codeagent.permission.ApprovalHost;
 import com.codeagent.skill.SkillsLoader;
 import com.codeagent.store.SessionStore;
+import com.codeagent.subagent.WorktreeManager;
 import com.codeagent.tool.ToolRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -40,8 +42,8 @@ class EffortCommandAutoTest {
                 mock(CostAccountant.class), mock(ResourceGuard.class), mock(PricingTable.class),
                 mock(SkillsLoader.class), mock(MemoryService.class), mock(SessionStore.class),
                 mock(ToolRegistry.class), mock(ModelCatalog.class), mock(ModelRouter.class),
-                mock(ApprovalHost.class), provider(mock(com.codeagent.mcp.McpManager.class)),
-                provider(mock(com.codeagent.subagent.WorktreeManager.class)));
+                mock(ApprovalHost.class), provider(mock(McpManager.class)),
+                provider(mock(WorktreeManager.class)));
         return commands.list().stream().filter(c -> "effort".equals(c.name()))
                 .findFirst().orElseThrow().handler();
     }

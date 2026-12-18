@@ -4,9 +4,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -25,8 +27,8 @@ public final class TurnSelfReview {
     }
 
     public record Finding(String code, String detail) {
-        public java.util.Map<String, Object> toMap() {
-            java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        public Map<String, Object> toMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
             m.put("code", code);
             m.put("detail", detail);
             return m;

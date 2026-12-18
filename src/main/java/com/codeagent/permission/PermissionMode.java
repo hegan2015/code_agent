@@ -1,5 +1,7 @@
 package com.codeagent.permission;
 
+
+import java.util.Locale;
 /** 详细设计 §3.1。缺省 ASK，不是 AUTO。 */
 public enum PermissionMode {
     READ_ONLY, PLAN, ASK, AUTO;
@@ -12,7 +14,7 @@ public enum PermissionMode {
         if (s == null || s.isBlank()) {
             return ASK;
         }
-        return PermissionMode.valueOf(s.trim().toUpperCase(java.util.Locale.ROOT));
+        return PermissionMode.valueOf(s.trim().toUpperCase(Locale.ROOT));
     }
 
     public boolean isEscalationFrom(PermissionMode other) {

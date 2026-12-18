@@ -5,6 +5,7 @@ import com.codeagent.agent.SessionManager;
 import com.codeagent.config.AppProps;
 import com.codeagent.memory.MemoryService;
 import com.codeagent.store.SessionStore;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -75,7 +76,7 @@ class MemoryControllerTest {
     private static void assertListed(Map<String, Object> out, Path workspace, String expectedBody) {
         assertEquals(workspace.toAbsolutePath().normalize().toString(), out.get("workspace"));
         assertEquals(1, ((Number) out.get("count")).intValue());
-        var entries = (java.util.List<Map<String, Object>>) out.get("entries");
+        var entries = (List<Map<String, Object>>) out.get("entries");
         assertEquals(1, entries.size());
         assertTrue(String.valueOf(entries.get(0).get("title")).contains(expectedBody));
     }

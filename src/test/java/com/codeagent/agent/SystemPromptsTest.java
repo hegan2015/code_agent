@@ -1,5 +1,6 @@
 package com.codeagent.agent;
 
+import com.codeagent.build.FailureTriage;
 import com.codeagent.tool.ToolContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -123,7 +124,7 @@ class SystemPromptsTest {
         assertTrue(plan.contains("回滚"));
 
         String opinion = SystemPrompts.secondOpinionHint("验证连续失败",
-                new com.codeagent.build.FailureTriage.Result("test", "断言失败，先核对测试预期与实现"), "./mvnw -o test");
+                new FailureTriage.Result("test", "断言失败，先核对测试预期与实现"), "./mvnw -o test");
         assertTrue(opinion.contains("第二意见"));
         assertTrue(opinion.contains("验证连续失败"));
         assertTrue(opinion.contains("./mvnw -o test"));

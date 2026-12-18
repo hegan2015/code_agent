@@ -11,18 +11,25 @@ import com.codeagent.context.PricingTable;
 import com.codeagent.context.ResourceGuard;
 import com.codeagent.llm.ChatModel;
 import com.codeagent.llm.ModelCatalog;
+import com.codeagent.llm.ModelRouter;
+import com.codeagent.mcp.McpManager;
 import com.codeagent.memory.MemoryService;
 import com.codeagent.permission.ApprovalHost;
 import com.codeagent.permission.PermissionMode;
 import com.codeagent.skill.SkillMeta;
 import com.codeagent.skill.SkillsLoader;
 import com.codeagent.store.SessionStore;
+import com.codeagent.subagent.WorktreeManager;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolRegistry;
 import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.tool.builtin.TodoListTool;
 import com.codeagent.util.Json;
+import com.codeagent.util.Money;
+import java.math.BigDecimal;
+import java.util.HashSet;
+import java.util.Locale;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
@@ -49,18 +56,18 @@ public class BuiltinCommands {
     private final SessionStore store;
     private final ToolRegistry registry;
     private final ModelCatalog models;
-    private final com.codeagent.llm.ModelRouter router;
+    private final ModelRouter router;
     private final ApprovalHost approvals;
-    private final ObjectProvider<com.codeagent.mcp.McpManager> mcp;
-    private final ObjectProvider<com.codeagent.subagent.WorktreeManager> worktrees;
+    private final ObjectProvider<McpManager> mcp;
+    private final ObjectProvider<WorktreeManager> worktrees;
     private CommandRegistry commands;
 
     public BuiltinCommands(AppProps props, SessionManager sessions, ContextManager context, CostAccountant cost,
                            ResourceGuard guard, PricingTable pricing, SkillsLoader skills, MemoryService memory,
                            SessionStore store, ToolRegistry registry, ModelCatalog models,
-                           com.codeagent.llm.ModelRouter router, ApprovalHost approvals,
-                           ObjectProvider<com.codeagent.mcp.McpManager> mcp,
-                           ObjectProvider<com.codeagent.subagent.WorktreeManager> worktrees) {
+                           ModelRouter router, ApprovalHost approvals,
+                           ObjectProvider<McpManager> mcp,
+                           ObjectProvider<WorktreeManager> worktrees) {
         this.props = props;
         this.sessions = sessions;
         this.context = context;
@@ -112,7 +119,7 @@ public class BuiltinCommands {
             items.addAll(guard.expiredExports(s.workspace.resolve(".codeagent/exports")));
         }
         if (!"exports".equals(scope)) {
-            java.util.Set<String> live = new java.util.HashSet<>();
+            Set<String> live = new HashSet<>();
             for (AgentSession a : sessions.all()) {
                 live.add(store.file(a.id).toString());
             }
@@ -290,7 +297,7 @@ public class BuiltinCommands {
         }
         PermissionMode target;
         try {
-            target = PermissionMode.valueOf(args.trim().toUpperCase(java.util.Locale.ROOT));
+            target = PermissionMode.valueOf(args.trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             return Command.Result.fail("未知模式：" + args + "。可选 ASK / AUTO / READ_ONLY / PLAN。");
         }
@@ -325,7 +332,7 @@ public class BuiltinCommands {
             return Command.Result.ok(sb.toString(), Map.of("workspace", s.workspace.toString(), "roots", roots));
         }
         String[] parts = a.split("\\s+", 2);
-        String action = parts[0].toLowerCase(java.util.Locale.ROOT);
+        String action = parts[0].toLowerCase(Locale.ROOT);
         String raw = parts.length > 1 ? parts[1].trim() : "";
         if (raw.isEmpty()) {
             return Command.Result.fail("缺少路径。用法：/root add <路径> | /root remove <路径>");
@@ -411,7 +418,7 @@ public class BuiltinCommands {
     }
 
     private Command.Result mcpCmd(AgentSession s, String args, boolean confirmed) {
-        com.codeagent.mcp.McpManager mgr = mcp.getIfAvailable();
+        McpManager mgr = mcp.getIfAvailable();
         if (mgr == null) {
             return Command.Result.ok("MCP 未装配。", Map.of());
         }
@@ -522,12 +529,12 @@ public class BuiltinCommands {
                 "memory", b.memory(), "messages", b.messages()));
         m.put("window_percent", String.format("%.1f%%", b.percent()));
         List<Map<String, Object>> ledger = (List<Map<String, Object>>) s.extra.getOrDefault("cost_ledger", List.of());
-        java.math.BigDecimal compactionCost = java.math.BigDecimal.ZERO;
-        java.math.BigDecimal turnCost = java.math.BigDecimal.ZERO;
+        BigDecimal compactionCost = BigDecimal.ZERO;
+        BigDecimal turnCost = BigDecimal.ZERO;
         synchronized (ledger) {
             for (Map<String, Object> e : ledger) {
-                java.math.BigDecimal v = com.codeagent.util.Money.of(
-                        e.get("cost"), java.math.BigDecimal.ZERO);
+                BigDecimal v = Money.of(
+                        e.get("cost"), BigDecimal.ZERO);
                 if ("compaction".equals(e.get("kind"))) {
                     compactionCost = compactionCost.add(v);
                 } else {
@@ -548,7 +555,7 @@ public class BuiltinCommands {
         m.put("cost_basis", pricing.describe(lookupModel(s)));
         m.put("subagent_tokens", s.extra.getOrDefault("subagent_tokens", "无子会话"));
         Map<String, Object> gate = new LinkedHashMap<>();
-        boolean hardPositive = com.codeagent.util.Money.positive(s.hardCost);
+        boolean hardPositive = Money.positive(s.hardCost);
         gate.put("hard", s.hardCost);
         gate.put("remind_yuan", s.costRemindedYuan);
         gate.put("effective", l.price() != null && hardPositive);
@@ -559,7 +566,7 @@ public class BuiltinCommands {
         m.put("active_time", guard.timeReport(s));
         m.put("elapsed_time_ms", s.elapsedMillis());
         m.put("disk", guard.diskReport(s));
-        com.codeagent.subagent.WorktreeManager wm = worktrees.getIfAvailable();
+        WorktreeManager wm = worktrees.getIfAvailable();
         if (wm != null) {
             m.put("worktrees", wm.report(s));
         }
@@ -577,18 +584,18 @@ public class BuiltinCommands {
         if (l.price() == null || !l.price().cacheConfigured()) {
             sb.append("缓存节省估算：未配缓存价，无法估算\n");
         } else {
-            java.math.BigDecimal saved = com.codeagent.util.Money.perMillion(
+            BigDecimal saved = Money.perMillion(
                     l.price().input().subtract(l.price().inputCacheHit()), s.cacheHitTokens);
-            java.math.BigDecimal savedRounded = com.codeagent.util.Money.round(saved, 6);
+            BigDecimal savedRounded = Money.round(saved, 6);
             String priceCur = l.currency() == null ? "" : l.currency();
             if ("USD".equalsIgnoreCase(priceCur)) {
-                java.math.BigDecimal fx = pricing.fxUsdCny();
-                if (com.codeagent.util.Money.positive(fx)) {
-                    java.math.BigDecimal cny = com.codeagent.util.Money.round(
-                            com.codeagent.util.Money.multiply(saved, fx), 6);
+                BigDecimal fx = pricing.fxUsdCny();
+                if (Money.positive(fx)) {
+                    BigDecimal cny = Money.round(
+                            Money.multiply(saved, fx), 6);
                     sb.append("缓存节省估算：≈").append(cny).append(" CNY（按命中 ").append(s.cacheHitTokens)
                             .append(" tokens × (input − input_cache_hit) 单价估算，原币 ").append(savedRounded)
-                            .append(" USD × fx ").append(com.codeagent.util.Money.plain(fx)).append("）\n");
+                            .append(" USD × fx ").append(Money.plain(fx)).append("）\n");
                 } else {
                     sb.append("缓存节省估算：").append(savedRounded)
                             .append(" USD（未配 fx_usd_cny，无法折算 ≈CNY；按命中 tokens × (input − input_cache_hit) 单价估算）\n");
@@ -605,19 +612,19 @@ public class BuiltinCommands {
         String cur = (String) m.get("currency");
         String displayCur = (String) m.get("display_currency");
         Object displayTotal = m.get("display_cost_total");
-        java.math.BigDecimal displayAmount = com.codeagent.util.Money.of(displayTotal);
+        BigDecimal displayAmount = Money.of(displayTotal);
         if (Boolean.TRUE.equals(m.get("display_converted")) && displayAmount != null) {
-            sb.append("金额：≈").append(com.codeagent.util.Money.plain(displayAmount)).append(' ').append(displayCur)
-                    .append("（含子会话归集 ").append(com.codeagent.util.Money.plain(s.childCost)).append("；")
+            sb.append("金额：≈").append(Money.plain(displayAmount)).append(' ').append(displayCur)
+                    .append("（含子会话归集 ").append(Money.plain(s.childCost)).append("；")
                     .append(m.get("display_basis")).append("）");
         } else if (displayTotal == null && "MIXED".equals(cur)) {
             sb.append("金额：混合币种，无法折算为单一金额（")
                     .append(m.get("display_basis")).append("；原始累加 ")
-                    .append(com.codeagent.util.Money.plain(s.totalCost())).append("）");
-        } else if (l.price() != null || com.codeagent.util.Money.positive(s.totalCost())) {
-            sb.append("金额：").append(com.codeagent.util.Money.plain(s.totalCost()))
+                    .append(Money.plain(s.totalCost())).append("）");
+        } else if (l.price() != null || Money.positive(s.totalCost())) {
+            sb.append("金额：").append(Money.plain(s.totalCost()))
                     .append(cur == null ? "" : " " + cur)
-                    .append("（含子会话归集 ").append(com.codeagent.util.Money.plain(s.childCost)).append("）");
+                    .append("（含子会话归集 ").append(Money.plain(s.childCost)).append("）");
         } else {
             sb.append("金额：未配置单价，无法折算（不是 0）");
         }

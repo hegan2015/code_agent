@@ -1,9 +1,11 @@
 package com.codeagent.tool.builtin;
 
+import com.codeagent.index.TestMap;
 import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.util.ArrayList;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -66,7 +68,7 @@ public class TaskUpdateTool implements Tool {
         if (!(raw instanceof List<?> list)) {
             return ToolResult.fail("缺少参数 operations（array）。每项需 op 与对应字段。");
         }
-        List<Map<String, Object>> ops = new java.util.ArrayList<>();
+        List<Map<String, Object>> ops = new ArrayList<>();
         for (Object o : list) {
             if (!(o instanceof Map<?, ?> m)) {
                 return ToolResult.fail("operations 每项必须是对象，含 op 与对应字段。");
@@ -114,7 +116,7 @@ public class TaskUpdateTool implements Tool {
         if (!missing) {
             return "";
         }
-        java.util.List<String> files = new java.util.ArrayList<>();
+        List<String> files = new ArrayList<>();
         if (ctx.session.turnFiles != null) {
             for (Map<String, Object> f : ctx.session.turnFiles) {
                 if (f.get("path") instanceof String p && !p.isBlank()) {
@@ -125,7 +127,7 @@ public class TaskUpdateTool implements Tool {
         if (files.isEmpty()) {
             files.addAll(ctx.session.focusFiles);
         }
-        String command = com.codeagent.index.TestMap.verifyCommand(ctx.session.workspace, files);
+        String command = TestMap.verifyCommand(ctx.session.workspace, files);
         if (command == null || command.isBlank()) {
             return "";
         }

@@ -1,6 +1,8 @@
 package com.codeagent.store;
 
 import com.codeagent.config.AppProps;
+import java.math.BigDecimal;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -78,13 +80,13 @@ class SessionStoreTest {
         assertEquals("tail", r.history().get(2).content);
         assertEquals(10, r.promptTokens());
         assertEquals(3, r.completionTokens());
-        assertEquals(0, new java.math.BigDecimal("1.5").compareTo(r.cost()));
+        assertEquals(0, new BigDecimal("1.5").compareTo(r.cost()));
         assertEquals(1200, r.activeMs());
         assertEquals(2, r.rounds());
         assertEquals("CNY", r.costCurrency());
         assertEquals("ASK", r.mode());
         assertEquals("m", r.model());
-        assertEquals(java.util.List.of("demo"), r.loadedSkills());
+        assertEquals(List.of("demo"), r.loadedSkills());
         assertTrue(r.warnings().stream().anyMatch(w -> w.contains("seq 不连续：期望 9 实际 10")));
         assertTrue(r.warnings().stream().anyMatch(w -> w.contains("末尾半截行已丢弃")));
         assertTrue(r.warnings().stream().anyMatch(w -> w.contains("r2")));

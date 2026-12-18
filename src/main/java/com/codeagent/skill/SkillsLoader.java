@@ -2,6 +2,12 @@ package com.codeagent.skill;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
+import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.StandardCopyOption;
+import java.util.Comparator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -22,7 +28,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class SkillsLoader {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SkillsLoader.class);
+    private static final Logger log = LoggerFactory.getLogger(SkillsLoader.class);
 
     private record Cached(long mdMtime, long mdSize, long refsMtime, SkillMeta meta) {
     }
@@ -89,10 +95,10 @@ public class SkillsLoader {
             Path tmp = Files.createTempFile(dir, ".SKILL-", ".tmp");
             Files.writeString(tmp, text);
             try {
-                Files.move(tmp, md, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
-                Files.move(tmp, md, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                Files.move(tmp, md, StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, md, StandardCopyOption.REPLACE_EXISTING);
             }
             dirCache.remove(dir.toString());
             SkillMeta meta = parse(dir, "user", text);
@@ -100,7 +106,7 @@ public class SkillsLoader {
                 throw new IllegalStateException("技能写入后解析失败");
             }
             return meta;
-        } catch (java.io.IOException e) {
+        } catch (IOException e) {
             throw new IllegalStateException("写入技能失败：" + e.getMessage(), e);
         }
     }
@@ -120,10 +126,10 @@ public class SkillsLoader {
             return false;
         }
         try (var st = Files.walk(dir)) {
-            for (Path p : st.sorted(java.util.Comparator.reverseOrder()).toList()) {
+            for (Path p : st.sorted(Comparator.reverseOrder()).toList()) {
                 Files.deleteIfExists(p);
             }
-        } catch (java.io.IOException e) {
+        } catch (IOException e) {
             throw new IllegalStateException("删除技能失败：" + e.getMessage(), e);
         }
         dirCache.remove(dir.toString());
@@ -150,7 +156,7 @@ public class SkillsLoader {
         }
     }
 
-    private SkillMeta cachedParse(Path dir, Path md, String scope) throws java.io.IOException {
+    private SkillMeta cachedParse(Path dir, Path md, String scope) throws IOException {
         long mdMtime = Files.getLastModifiedTime(md).toMillis();
         long mdSize = Files.size(md);
         Path refs = dir.resolve("references");

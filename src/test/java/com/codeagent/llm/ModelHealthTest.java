@@ -1,5 +1,7 @@
 package com.codeagent.llm;
 
+import java.time.Duration;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -161,8 +163,8 @@ class ModelHealthTest {
         ModelHealth h = new ModelHealth();
         h.reject("m", 60, "短暂冷却");
         assertFalse(h.healthy("m"));
-        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2))
-                .pollInterval(java.time.Duration.ofMillis(20))
+        Awaitility.await().atMost(Duration.ofSeconds(2))
+                .pollInterval(Duration.ofMillis(20))
                 .until(() -> h.healthy("m"));
         assertTrue(h.healthy("m"), "冷却过期自动恢复");
         assertEquals(0L, remaining(h, "m"));

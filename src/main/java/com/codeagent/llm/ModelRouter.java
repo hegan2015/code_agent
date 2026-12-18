@@ -2,6 +2,10 @@ package com.codeagent.llm;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.context.CostAccountant;
+import com.codeagent.context.PricingTable;
+import com.codeagent.util.Money;
+import java.math.BigDecimal;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -26,8 +30,8 @@ public class ModelRouter {
     private static final long ASSUMED_INPUT_TOKENS = 8_000L;
     private static final long ASSUMED_OUTPUT_TOKENS = 1_000L;
     /** 默认假设的输入缓存命中率：未配置缓存价时退化回未命中价，与旧口径结果一致。 */
-    private static final java.math.BigDecimal DEFAULT_CACHE_HIT_RATE = new java.math.BigDecimal("0.9");
-    private static final java.math.BigDecimal PROFILE_PRICE_BAND = new java.math.BigDecimal("1.15");
+    private static final BigDecimal DEFAULT_CACHE_HIT_RATE = new BigDecimal("0.9");
+    private static final BigDecimal PROFILE_PRICE_BAND = new BigDecimal("1.15");
     /** 窗口余量：压缩、尾注入还会再加一段，不留余量就会在下一轮撑爆。 */
     private static final double WINDOW_MARGIN = 1.2d;
 
@@ -35,7 +39,7 @@ public class ModelRouter {
     private final CostAccountant cost;
     private final ModelHealth health;
     private final ModelProfile profile;
-    private volatile com.codeagent.context.PricingTable pricing;
+    private volatile PricingTable pricing;
 
     public ModelRouter(ModelCatalog catalog, CostAccountant cost,
                        ModelHealth health, ModelProfile profile) {
@@ -46,8 +50,8 @@ public class ModelRouter {
     }
 
     /** Spring 注入单价表用于按缓存命中价估算名义成本；单测直接 new 时退回目录价。 */
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setPricing(com.codeagent.context.PricingTable pricing) {
+    @Autowired(required = false)
+    public void setPricing(PricingTable pricing) {
         this.pricing = pricing;
     }
 
@@ -62,9 +66,9 @@ public class ModelRouter {
     }
 
     /** 候选：窗口达标、已配 Key、有单价。成本字段用于排序。 */
-    public record Candidate(String name, int contextWindow, java.math.BigDecimal nominalPerCall,
-                            java.math.BigDecimal measuredPerCall) {
-        public java.math.BigDecimal estPerCall() {
+    public record Candidate(String name, int contextWindow, BigDecimal nominalPerCall,
+                            BigDecimal measuredPerCall) {
+        public BigDecimal estPerCall() {
             return measuredPerCall != null ? measuredPerCall : nominalPerCall;
         }
     }
@@ -112,8 +116,8 @@ public class ModelRouter {
         return c.contextWindow() > 0 ? "，窗口 " + c.contextWindow() : "";
     }
 
-    private static String round(java.math.BigDecimal v) {
-        return com.codeagent.util.Money.plain(com.codeagent.util.Money.round(v, 4));
+    private static String round(BigDecimal v) {
+        return Money.plain(Money.round(v, 4));
     }
 
     /** 按当前占用 token 过滤候选并按成本升序（实测优先）；excluded 为本轮流式失败的模型。 */
@@ -136,7 +140,7 @@ public class ModelRouter {
             if (onlyHealthy && !health.healthy(name)) {
                 continue;
             }
-            java.math.BigDecimal inputPrice = com.codeagent.util.Money.of(m.get("input_price"));
+            BigDecimal inputPrice = Money.of(m.get("input_price"));
             if (!Boolean.TRUE.equals(m.get("key_configured")) || inputPrice == null) {
                 continue;
             }
@@ -144,12 +148,12 @@ public class ModelRouter {
             if (window > 0 && window < minWindow) {
                 continue;
             }
-            java.math.BigDecimal outPrice = com.codeagent.util.Money.of(
-                    m.get("output_price"), java.math.BigDecimal.ZERO);
-            java.math.BigDecimal hitPrice = inputPrice;
-            com.codeagent.context.PricingTable pt = pricing;
+            BigDecimal outPrice = Money.of(
+                    m.get("output_price"), BigDecimal.ZERO);
+            BigDecimal hitPrice = inputPrice;
+            PricingTable pt = pricing;
             if (pt != null) {
-                com.codeagent.context.PricingTable.Lookup lk = pt.lookup(name);
+                PricingTable.Lookup lk = pt.lookup(name);
                 if (lk != null && lk.price() != null) {
                     inputPrice = lk.price().input();
                     hitPrice = lk.price().inputCacheHit();
@@ -158,14 +162,14 @@ public class ModelRouter {
             }
             /* 名义成本按「输入×期望命中率 + 未命中输入 + 输出」估算；未配缓存价时
                hitPrice==inputPrice，退化回 (input+output 按 8k/1k token 折算) 的旧口径。 */
-            java.math.BigDecimal missRate = java.math.BigDecimal.ONE.subtract(DEFAULT_CACHE_HIT_RATE);
-            java.math.BigDecimal blendedInput = hitPrice.multiply(DEFAULT_CACHE_HIT_RATE)
+            BigDecimal missRate = BigDecimal.ONE.subtract(DEFAULT_CACHE_HIT_RATE);
+            BigDecimal blendedInput = hitPrice.multiply(DEFAULT_CACHE_HIT_RATE)
                     .add(inputPrice.multiply(missRate));
-            java.math.BigDecimal nominal = com.codeagent.util.Money.tokenCost(
+            BigDecimal nominal = Money.tokenCost(
                     blendedInput, blendedInput, outPrice, ASSUMED_INPUT_TOKENS, 0L, ASSUMED_OUTPUT_TOKENS);
-            java.math.BigDecimal measured = cost.measuredCostPerCall(s, name);
+            BigDecimal measured = cost.measuredCostPerCall(s, name);
             if (measured == null) {
-                com.codeagent.llm.ModelLedger ml = cost.modelLedger();
+                ModelLedger ml = cost.modelLedger();
                 if (ml != null) {
                     measured = ml.avgCostPerCall(name, "turn");
                 }
@@ -206,7 +210,7 @@ public class ModelRouter {
             return null;
         }
         Candidate cheapest = pool.get(0);
-        java.math.BigDecimal band = com.codeagent.util.Money.multiply(
+        BigDecimal band = Money.multiply(
                 cheapest.estPerCall(), PROFILE_PRICE_BAND);
         double cheapestRate = profile.rate("edit", cheapest.name());
         Candidate best = null;

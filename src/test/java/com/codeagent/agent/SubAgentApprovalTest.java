@@ -4,12 +4,15 @@ import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
 import com.codeagent.context.CostAccountant;
 import com.codeagent.context.PricingTable;
+import com.codeagent.context.ResourceGuard;
 import com.codeagent.hook.HookBus;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.permission.PermissionChain;
 import com.codeagent.permission.SessionApprovalHost;
 import com.codeagent.store.SessionStore;
+import com.codeagent.subagent.WorktreeManager;
 import com.codeagent.tool.ToolRegistry;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
@@ -48,7 +51,7 @@ class SubAgentApprovalTest {
         SessionStore store = new SessionStore(props);
         AgentLoop loop = mock(AgentLoop.class);
         SessionManager sessions = new SessionManager(props, provider(loop), store, bus, hooks, settings, models,
-                new com.codeagent.subagent.WorktreeManager(props, new com.codeagent.context.ResourceGuard(props)));
+                new WorktreeManager(props, new ResourceGuard(props)));
         AgentSession owner = sessions.create(temp.toString(), "ASK", "local-stub");
         AgentSession child = new AgentSession("task_test", temp, "local-stub");
         child.ownerSession = owner;
@@ -104,7 +107,7 @@ class SubAgentApprovalTest {
         AgentSession owner = sessions.create(temp.toString(), "ASK", "local-stub");
         AgentSession.ApprovalRequest req = pending(owner, owner, "Bash", Map.of("command", "echo ok"));
 
-        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+        Assertions.assertThrows(IllegalArgumentException.class,
                 () -> sessions.resolveApproval(owner.id, req.requestId, "allow", "session_dir", null));
     }
 
@@ -117,7 +120,7 @@ class SubAgentApprovalTest {
         return new SessionManager(props, provider(mock(AgentLoop.class)), new SessionStore(props),
                 new SessionEventBus(), new HookBus(List.of(), new SettingsStore(props)),
                 new SettingsStore(props), mock(ModelCatalog.class),
-                new com.codeagent.subagent.WorktreeManager(props, new com.codeagent.context.ResourceGuard(props)));
+                new WorktreeManager(props, new ResourceGuard(props)));
     }
 
     private static AgentSession.ApprovalRequest pending(AgentSession owner, AgentSession requester,

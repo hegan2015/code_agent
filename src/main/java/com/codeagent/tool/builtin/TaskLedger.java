@@ -3,6 +3,7 @@ package com.codeagent.tool.builtin;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.util.Json;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -12,10 +13,15 @@ import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * 会话任务台账：跨轮稳定、只增改/标记放弃，不存在整体覆盖删除的入口。
@@ -24,7 +30,7 @@ import java.util.UUID;
  */
 public final class TaskLedger {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(TaskLedger.class);
+    private static final Logger log = LoggerFactory.getLogger(TaskLedger.class);
 
     public static final int MAX_TASKS = 200;
     public static final int MAX_TEXT = 500;
@@ -366,7 +372,7 @@ public final class TaskLedger {
         if (tasks.size() > MAX_TASKS) {
             throw new LedgerException("任务数超过上限 " + MAX_TASKS + "。");
         }
-        java.util.Set<String> ids = new java.util.HashSet<>();
+        Set<String> ids = new HashSet<>();
         for (Map<String, Object> t : tasks) {
             ids.add(String.valueOf(t.get("id")));
         }
@@ -543,7 +549,7 @@ public final class TaskLedger {
                 + "），从空台账继续；原文件保留在同目录 .corrupt-*");
     }
 
-    private static void write(Path f, int rev, List<Map<String, Object>> tasks) throws java.io.IOException {
+    private static void write(Path f, int rev, List<Map<String, Object>> tasks) throws IOException {
         invalidateRead(f);
         Files.createDirectories(f.getParent());
         Map<String, Object> root = new LinkedHashMap<>();
@@ -674,12 +680,12 @@ public final class TaskLedger {
         }
     }
 
-    public static void clear(Path workspace, String sessionId) throws java.io.IOException {
+    public static void clear(Path workspace, String sessionId) throws IOException {
         Files.deleteIfExists(file(workspace, sessionId));
     }
 
     /** 依赖给定任务（after 命中）且未放弃的任务，格式化后供宿主提示局部重规划。 */
-    public static List<String> dependents(List<Map<String, Object>> tasks, java.util.Set<String> droppedIds) {
+    public static List<String> dependents(List<Map<String, Object>> tasks, Set<String> droppedIds) {
         List<String> out = new ArrayList<>();
         if (droppedIds == null || droppedIds.isEmpty()) {
             return out;
@@ -699,7 +705,7 @@ public final class TaskLedger {
     }
 
     private static void validateAfter(List<Map<String, Object>> tasks, List<String> after, String selfId) {
-        java.util.Set<String> ids = new java.util.HashSet<>();
+        Set<String> ids = new HashSet<>();
         for (Map<String, Object> t : tasks) {
             ids.add(String.valueOf(t.get("id")));
         }
@@ -727,7 +733,7 @@ public final class TaskLedger {
     }
 
     private static String normalize(String content) {
-        return content.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+        return content.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
     }
 
     private static String text(Object o) {

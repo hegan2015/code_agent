@@ -2,10 +2,14 @@ package com.codeagent.agent;
 
 import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
+import com.codeagent.context.ResourceGuard;
 import com.codeagent.hook.HookBus;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.store.SessionStore;
 import com.codeagent.subagent.WorktreeManager;
+import java.time.Duration;
+import org.awaitility.Awaitility;
+import org.awaitility.core.ConditionTimeoutException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
@@ -105,18 +109,18 @@ class ReceiptDeliveryTest {
             props.setWorkspace(temp.toString());
             manager = new SessionManager(props, provider(loop), new SessionStore(props), bus,
                     new HookBus(List.of(), new SettingsStore(props)), new SettingsStore(props), mock(ModelCatalog.class),
-                    new WorktreeManager(props, new com.codeagent.context.ResourceGuard(props)));
+                    new WorktreeManager(props, new ResourceGuard(props)));
             session = manager.create(temp.toString(), "ASK", "local-stub");
             bus.subscribe(session.id, (event, payload) -> events.add(new Event(event, new LinkedHashMap<>(payload))));
         }
 
         boolean waitIdle() {
             try {
-                org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
-                        .pollInterval(java.time.Duration.ofMillis(20))
+                Awaitility.await().atMost(Duration.ofSeconds(5))
+                        .pollInterval(Duration.ofMillis(20))
                         .until(() -> !session.loopActive());
                 return true;
-            } catch (org.awaitility.core.ConditionTimeoutException e) {
+            } catch (ConditionTimeoutException e) {
                 return false;
             }
         }

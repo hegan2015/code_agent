@@ -1,6 +1,9 @@
 package com.codeagent.agent;
 
 import com.codeagent.permission.PermissionMode;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -66,8 +69,8 @@ class WorkspaceWriteGateTest {
             }
         });
 
-        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3))
-                .pollInterval(java.time.Duration.ofMillis(20))
+        Awaitility.await().atMost(Duration.ofSeconds(3))
+                .pollInterval(Duration.ofMillis(20))
                 .until(() -> !events.isEmpty());
         assertFalse(events.isEmpty(), "第二个会话拿不到写锁时必须发出等待事件");
         assertEquals("waiting", events.get(0).get("state"));
@@ -98,7 +101,7 @@ class WorkspaceWriteGateTest {
                 gate.release(b);
             }
         });
-        assertTrue(bIn.await(2, java.util.concurrent.TimeUnit.SECONDS), "不同工作区不应互相排队");
+        assertTrue(bIn.await(2, TimeUnit.SECONDS), "不同工作区不应互相排队");
         gate.release(a);
         tb.join(1000);
     }

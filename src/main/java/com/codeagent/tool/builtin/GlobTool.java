@@ -4,6 +4,9 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.io.IOException;
+import java.nio.file.FileSystems;
+import java.nio.file.PathMatcher;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.FileVisitResult;
@@ -53,9 +56,9 @@ public class GlobTool implements Tool {
         if (!Files.isDirectory(base)) {
             return ToolResult.fail("搜索根不是目录：" + root + "。请用相对工作区的目录路径。");
         }
-        java.nio.file.PathMatcher matcher;
+        PathMatcher matcher;
         try {
-            matcher = java.nio.file.FileSystems.getDefault().getPathMatcher("glob:" + pattern);
+            matcher = FileSystems.getDefault().getPathMatcher("glob:" + pattern);
         } catch (RuntimeException e) {
             return ToolResult.fail("glob 语法非法：" + pattern + "，原因 " + e.getMessage());
         }
@@ -80,7 +83,7 @@ public class GlobTool implements Tool {
                 }
 
                 @Override
-                public FileVisitResult visitFileFailed(Path file, java.io.IOException exc) {
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
                     return FileVisitResult.CONTINUE;
                 }
             });

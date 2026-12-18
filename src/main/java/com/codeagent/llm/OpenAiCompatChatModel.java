@@ -2,6 +2,7 @@ package com.codeagent.llm;
 
 import com.codeagent.error.ErrorCode;
 import com.codeagent.util.Json;
+import java.util.concurrent.ThreadLocalRandom;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -624,7 +625,7 @@ public class OpenAiCompatChatModel implements ChatModel {
     /** 指数退避 + 抖动，单次上限 8 秒。 */
     private static long backoffMs(int attempt) {
         long base = Math.min(8000L, 500L << Math.max(0, attempt - 1));
-        return base + java.util.concurrent.ThreadLocalRandom.current().nextLong(250);
+        return base + ThreadLocalRandom.current().nextLong(250);
     }
 
     /** 服务端 Retry-After（秒）优先于本地退避；解析失败返回 0。 */

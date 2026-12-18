@@ -2,6 +2,9 @@ package com.codeagent.lsp;
 
 import com.codeagent.config.SettingsStore;
 import jakarta.annotation.PreDestroy;
+import java.io.File;
+import java.io.IOException;
+import java.util.function.Predicate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -133,7 +136,7 @@ public class LspManager {
     }
 
     /** 可注入的发现逻辑：给定「命令是否可用」判定，返回命中的内置语言服务（便于测试）。 */
-    static List<Server> detectServers(java.util.function.Predicate<String> onPath) {
+    static List<Server> detectServers(Predicate<String> onPath) {
         List<Server> out = new ArrayList<>();
         for (Server s : DEFAULTS) {
             if (!s.command().isEmpty() && onPath.test(s.command().get(0))) {
@@ -151,7 +154,7 @@ public class LspManager {
         if (path == null || path.isBlank()) {
             return false;
         }
-        for (String dir : path.split(java.io.File.pathSeparator)) {
+        for (String dir : path.split(File.pathSeparator)) {
             if (dir.isBlank()) {
                 continue;
             }
@@ -167,7 +170,7 @@ public class LspManager {
     public LspClient clientFor(Path workspace, Path file) throws Exception {
         List<Server> all = servers(workspace);
         if (all.isEmpty()) {
-            throw new java.io.IOException("未配置 LSP 服务，且 PATH 未发现可自动使用的语言服务"
+            throw new IOException("未配置 LSP 服务，且 PATH 未发现可自动使用的语言服务"
                     + "（jdtls/clangd/rust-analyzer/gopls/pyright-langserver/sourcekit-lsp/typescript-language-server）。"
                     + "在 settings.json 增加 \"lsp\": {\"servers\": [{\"name\": \"jdtls\", \"command\": [\"jdtls\"], "
                     + "\"extensions\": [\"java\"]}]}，或把上述服务加入 PATH 后重试。");
@@ -180,7 +183,7 @@ public class LspManager {
             }
         }
         if (picked == null) {
-            throw new java.io.IOException("没有匹配该文件扩展名的 LSP 服务（已配置："
+            throw new IOException("没有匹配该文件扩展名的 LSP 服务（已配置："
                     + all.stream().map(Server::name).toList() + "）。可在 lsp.servers 里补 extensions。");
         }
         Path root = workspace.toAbsolutePath().normalize();
@@ -204,7 +207,7 @@ public class LspManager {
                 client.start(INIT_TIMEOUT_MS);
             } catch (Exception e) {
                 client.close();
-                throw new java.io.IOException("LSP 服务 " + picked.name() + " 启动失败：" + e.getMessage());
+                throw new IOException("LSP 服务 " + picked.name() + " 启动失败：" + e.getMessage());
             }
             clients.put(key, client);
             return client;

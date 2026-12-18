@@ -1,5 +1,6 @@
 package com.codeagent.mcp;
 
+import com.codeagent.agent.SystemPrompts;
 import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
@@ -81,7 +82,7 @@ public class McpToolProvider implements ToolProvider {
         @Override
         public ToolResult execute(ToolContext ctx, Map<String, Object> args) {
             String text = manager.call(qualified, args);
-            return ToolResult.ok(com.codeagent.agent.SystemPrompts.untrusted("MCP " + qualified, text));
+            return ToolResult.ok(SystemPrompts.untrusted("MCP " + qualified, text));
         }
     }
 
@@ -202,7 +203,7 @@ public class McpToolProvider implements ToolProvider {
             Map<String, Object> callArgs = args.get("arguments") instanceof Map<?, ?> m
                     ? (Map<String, Object>) m : Map.of();
             String text = manager.call(qn, callArgs);
-            return ToolResult.ok(com.codeagent.agent.SystemPrompts.untrusted("MCP " + qn, text));
+            return ToolResult.ok(SystemPrompts.untrusted("MCP " + qn, text));
         }
     }
 }

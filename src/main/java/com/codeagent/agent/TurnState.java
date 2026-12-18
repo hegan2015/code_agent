@@ -5,6 +5,7 @@ import com.codeagent.permission.PermissionMode;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.builtin.TaskLedger;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -90,7 +91,7 @@ final class TurnState {
     /** 冻结时的轮类型：意图变化才允许换表。 */
     TurnPlan.Kind frozenKind;
     /** 单轮软预算基线与会话内状态：软预算只提示（turnStopTools=true 时才摘工具）。 */
-    java.math.BigDecimal turnStartCost = java.math.BigDecimal.ZERO;
+    BigDecimal turnStartCost = BigDecimal.ZERO;
     boolean turnSoftHalfWarned = false;
     boolean turnSoftFullWarned = false;
     boolean turnSoftConverged = false;

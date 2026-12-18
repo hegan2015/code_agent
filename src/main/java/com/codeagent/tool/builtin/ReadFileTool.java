@@ -5,6 +5,8 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.nio.ByteBuffer;
+import java.util.HexFormat;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.CharacterCodingException;
@@ -75,7 +77,7 @@ public class ReadFileTool implements Tool {
                 text = StandardCharsets.UTF_8.newDecoder()
                         .onMalformedInput(CodingErrorAction.REPORT)
                         .onUnmappableCharacter(CodingErrorAction.REPORT)
-                        .decode(java.nio.ByteBuffer.wrap(bytes)).toString();
+                        .decode(ByteBuffer.wrap(bytes)).toString();
             } catch (CharacterCodingException e) {
                 return ToolResult.fail("UTF-8 解码失败：" + path + "。该文件可能是 GBK 等其他编码，请用 Bash iconv 转码后再读。");
             }
@@ -146,7 +148,7 @@ public class ReadFileTool implements Tool {
 
     static String sha256(byte[] bytes) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");
-        return java.util.HexFormat.of().formatHex(md.digest(bytes));
+        return HexFormat.of().formatHex(md.digest(bytes));
     }
 
     private String siblings(Path file) {

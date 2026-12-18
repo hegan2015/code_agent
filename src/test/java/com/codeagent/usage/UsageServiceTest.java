@@ -1,6 +1,7 @@
 package com.codeagent.usage;
 
 import com.codeagent.config.AppProps;
+import com.codeagent.context.PricingTable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -41,7 +42,7 @@ class UsageServiceTest {
                 {"event":"result","ts":"2026-12-01T10:01:00Z","rounds":5,"prompt_tokens":2000,"completion_tokens":200,"cache_hit_tokens":1600,"cache_miss_tokens":400,"cost_total":1.0}
                 {"event":"tool_call","ts":"2026-12-01T10:01:01Z","name":"Bash","args":"{}"}
                 """);
-        return new UsageService(props(), new com.codeagent.context.PricingTable(props()));
+        return new UsageService(props(), new PricingTable(props()));
     }
 
     @Test
@@ -75,7 +76,7 @@ class UsageServiceTest {
         Files.writeString(dir.resolve("s_mixed.jsonl"), """
                 {"event":"result","ts":"2026-12-02T11:00:00Z","rounds":2,"prompt_tokens":10,"completion_tokens":1,"cost_total":3.0,"currency":"MIXED"}
                 """);
-        Map<String, Object> out = new UsageService(props(), new com.codeagent.context.PricingTable(props()))
+        Map<String, Object> out = new UsageService(props(), new PricingTable(props()))
                 .summary(30);
         Map<String, Object> totals = (Map<String, Object>) out.get("totals");
         assertEquals(2.0 * 7.2, ((Number) totals.get("cost")).doubleValue(), 1e-6, "USD 必须按 fx 折算后计入");
@@ -102,7 +103,7 @@ class UsageServiceTest {
                 {"event":"tool_call","ts":"2026-12-03T10:00:00Z","name":"ReadFile","args":{"path":"src/B.java"}}
                 {"event":"tool_call","ts":"2026-12-03T10:00:01Z","name":"ReadFile","args":{"path":"src/B.java"}}
                 """);
-        Map<String, Object> out = new UsageService(props(), new com.codeagent.context.PricingTable(props()))
+        Map<String, Object> out = new UsageService(props(), new PricingTable(props()))
                 .summary(30);
         List<Map<String, Object>> reads = (List<Map<String, Object>>) out.get("top_read_files");
         assertEquals("src/B.java", reads.get(0).get("path"));
@@ -134,7 +135,7 @@ class UsageServiceTest {
                 {"event":"subagent_done","ts":"2026-12-04T10:00:10Z","task_id":"t2","summary":{"status":"ok","cost":1.0,"currency":"USD"}}
                 {"event":"subagent_done","ts":"2026-12-04T10:00:11Z","task_id":"t3","summary":{"status":"ok"}}
                 """);
-        Map<String, Object> out = new UsageService(props, new com.codeagent.context.PricingTable(props)).summary(30);
+        Map<String, Object> out = new UsageService(props, new PricingTable(props)).summary(30);
 
         // 既有汇总口径不变：cost_total 取会话最后一次累计最大值，token 逐轮求和
         Map<String, Object> totals = (Map<String, Object>) out.get("totals");
@@ -232,7 +233,7 @@ class UsageServiceTest {
                 {"event":"subagent_done","ts":"2026-12-05T10:00:02Z","task_id":"t1","summary":{"status":"ok"}}
                 {"event":"compressed","ts":"2026-12-05T10:00:03Z"}
                 """);
-        Map<String, Object> out = new UsageService(props(), new com.codeagent.context.PricingTable(props())).summary(30);
+        Map<String, Object> out = new UsageService(props(), new PricingTable(props())).summary(30);
 
         Map<String, Object> totals = (Map<String, Object>) out.get("totals");
         assertEquals(1L, ((Number) totals.get("sessions")).longValue());

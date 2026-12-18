@@ -6,7 +6,9 @@ import com.codeagent.skill.SkillsLoader;
 import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
+import com.codeagent.tool.ToolRegistry;
 import com.codeagent.tool.ToolResult;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -19,10 +21,10 @@ import java.util.Map;
 public class LoadSkillTool implements Tool {
 
     private final SkillsLoader loader;
-    private final org.springframework.beans.factory.ObjectProvider<com.codeagent.tool.ToolRegistry> registry;
+    private final ObjectProvider<ToolRegistry> registry;
 
     public LoadSkillTool(SkillsLoader loader,
-                         org.springframework.beans.factory.ObjectProvider<com.codeagent.tool.ToolRegistry> registry) {
+                         ObjectProvider<ToolRegistry> registry) {
         this.loader = loader;
         this.registry = registry;
     }
@@ -96,11 +98,11 @@ public class LoadSkillTool implements Tool {
         if (toolName.startsWith("skill__" + skill + "__")) {
             return true;
         }
-        com.codeagent.tool.ToolRegistry r = registry.getIfAvailable();
+        ToolRegistry r = registry.getIfAvailable();
         if (r == null) {
             return false;
         }
-        for (com.codeagent.tool.Tool t : r.visible(ctx)) {
+        for (Tool t : r.visible(ctx)) {
             if (t.name().equals(toolName)) {
                 return true;
             }

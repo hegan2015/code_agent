@@ -2,8 +2,11 @@ package com.codeagent.mcp;
 
 import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
+import com.codeagent.util.Json;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Path;
@@ -17,7 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class McpManager {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(McpManager.class);
+    private static final Logger log = LoggerFactory.getLogger(McpManager.class);
 
     private static final int LAZY_THRESHOLD = 20;
 
@@ -277,7 +280,7 @@ public class McpManager {
             }
         }
         if (sb.length() == 0) {
-            sb.append(com.codeagent.util.Json.write(result));
+            sb.append(Json.write(result));
         }
         return sb.toString();
     }

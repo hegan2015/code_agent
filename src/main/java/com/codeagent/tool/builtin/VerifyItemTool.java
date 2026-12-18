@@ -6,6 +6,7 @@ import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolExecutor;
 import com.codeagent.tool.ToolResult;
+import java.util.Locale;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
@@ -65,7 +66,7 @@ public class VerifyItemTool implements Tool {
         if (itemId.isBlank() || command.isBlank()) {
             return ToolResult.fail("缺少参数：item_id 与 command 都必须非空。");
         }
-        String lowered = command.toLowerCase(java.util.Locale.ROOT);
+        String lowered = command.toLowerCase(Locale.ROOT);
         if (lowered.contains(".tmp/") || lowered.contains("/scratch") || lowered.contains("scratch/")) {
             return ToolResult.fail("验收命令只依赖自研临时脚本/产物（" + command + "）。"
                     + "请改用外部独立 oracle：真实运行链路（启动服务/CLI/官方测试）、官方测试套件，"

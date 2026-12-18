@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -126,7 +127,7 @@ public final class LocalTfidfEmbedder implements Embedder {
     }
 
     private static void expandGlossary(String text, List<String> out) {
-        String lower = text.toLowerCase(java.util.Locale.ROOT);
+        String lower = text.toLowerCase(Locale.ROOT);
         for (String[] pair : GLOSSARY) {
             if (text.contains(pair[0])) {
                 out.add(pair[1]);

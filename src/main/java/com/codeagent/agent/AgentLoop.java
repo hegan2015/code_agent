@@ -19,9 +19,11 @@ import com.codeagent.llm.ChatResponse;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.llm.ModelException;
 import com.codeagent.llm.ModelHealth;
+import com.codeagent.llm.ModelProfile;
 import com.codeagent.llm.ModelRouter;
 import com.codeagent.llm.ToolCall;
 import com.codeagent.memory.MemoryService;
+import com.codeagent.observability.MetricsRegistry;
 import com.codeagent.permission.PermissionMode;
 import com.codeagent.question.QuestionHost;
 import com.codeagent.skill.SkillsLoader;
@@ -36,9 +38,15 @@ import com.codeagent.tool.builtin.Requirements;
 import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.tool.builtin.TodoListTool;
 import com.codeagent.util.Json;
+import com.codeagent.util.Money;
+import com.codeagent.util.Threads;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -108,21 +116,21 @@ public class AgentLoop {
     private final ModelSelector modelSelector;
     private final AutoVerifier autoVerifier;
     private final CitationVerifier citationVerifier;
-    private final com.codeagent.llm.ModelProfile modelProfile;
+    private final ModelProfile modelProfile;
     /** 可选：跨会话失败模式记忆；单测/旧构造未注入时只保留一次性的根因归类提示。 */
     private volatile FailureMemory failureMemory;
     /** 可选：写前检查点服务，用于失败时给出可回退的检查点轮次。 */
     private volatile CheckpointService checkpoints;
-    private final ExecutorService pool = com.codeagent.util.Threads.virtual("agent-loop");
+    private final ExecutorService pool = Threads.virtual("agent-loop");
     private final TurnBudgetGuard budget;
     private final EvidencePrefetcher evidence;
     private final SpecCardFlow specCards;
     private final ConvergenceGuard convergence;
     private final TurnFinalizer finalizer;
-    private volatile com.codeagent.observability.MetricsRegistry metrics;
+    private volatile MetricsRegistry metrics;
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
-    public void setMetrics(com.codeagent.observability.MetricsRegistry metrics) {
+    @Autowired(required = false)
+    public void setMetrics(MetricsRegistry metrics) {
         this.metrics = metrics;
     }
 
@@ -165,12 +173,12 @@ public class AgentLoop {
                 distill, () -> checkpoints);
     }
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @Autowired(required = false)
     public void setFailureMemory(FailureMemory failureMemory) {
         this.failureMemory = failureMemory;
     }
 
-    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    @Autowired(required = false)
     public void setCheckpoints(CheckpointService checkpoints) {
         this.checkpoints = checkpoints;
     }
@@ -643,7 +651,7 @@ public class AgentLoop {
         List<ChatMessage> wire = buildWire(t, rc);
         ChatResponse resp;
         long modelStart = System.nanoTime();
-        java.util.concurrent.atomic.AtomicLong firstTokenAt = new java.util.concurrent.atomic.AtomicLong();
+        AtomicLong firstTokenAt = new AtomicLong();
         ChatModel.DeltaSink innerSink = new AgentEventListenerSink(t.out, messageId);
         ChatModel.DeltaSink timedSink = new ChatModel.DeltaSink() {
             @Override
@@ -720,7 +728,7 @@ public class AgentLoop {
     }
 
     private void recordModelMetrics(String model, long startNanos, long firstTokenNanos, boolean ok) {
-        com.codeagent.observability.MetricsRegistry m = metrics;
+        MetricsRegistry m = metrics;
         if (m == null) {
             return;
         }
@@ -1263,12 +1271,12 @@ public class AgentLoop {
         if (s.cancelled.get()) {
             return StopReason.cancelled;
         }
-        java.math.BigDecimal hard = com.codeagent.util.Money.positive(s.hardCost)
-                ? s.hardCost : com.codeagent.util.Money.safe(props.getSessionHardCost());
-        java.math.BigDecimal spent = cost.gateAmount(s);
+        BigDecimal hard = Money.positive(s.hardCost)
+                ? s.hardCost : Money.safe(props.getSessionHardCost());
+        BigDecimal spent = cost.gateAmount(s);
         /* 能折算为 CNY 时口径即阈值口径；否则回退原始金额并如实标注币种，不硬贴「CNY」。 */
         Map<String, Object> cm = cost.summary(s);
-        String spentText = com.codeagent.util.Money.plain(spent);
+        String spentText = Money.plain(spent);
         String spentLabel = "CNY".equals(cm.get("display_currency"))
                 ? "≈" + spentText + " CNY"
                 : spentText + (cm.get("currency") == null ? "" : " " + cm.get("currency"));
@@ -1282,9 +1290,9 @@ public class AgentLoop {
             notice.put("message", "累计已花 " + spentLabel + " · 整元提醒（不中断任务）");
             out.onEvent("cost_notice", notice);
         }
-        if (com.codeagent.util.Money.positive(hard) && spent.compareTo(hard) >= 0 && !s.toolsWithdrawn) {
+        if (Money.positive(hard) && spent.compareTo(hard) >= 0 && !s.toolsWithdrawn) {
             error(out, ErrorCode.E_COST_BUDGET_EXCEEDED,
-                    "累计金额 " + spentLabel + " 触硬闸 " + com.codeagent.util.Money.plain(hard)
+                    "累计金额 " + spentLabel + " 触硬闸 " + Money.plain(hard)
                             + "，已摘工具强制收敛。可调闸或新开会话。");
             s.toolsWithdrawn = true;
             s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
@@ -1880,11 +1888,11 @@ public class AgentLoop {
     }
 
     /** 整元提醒节点：跨过新的整数元返回该整数，否则 -1。 */
-    static int remindYuan(java.math.BigDecimal spent, int lastReminded) {
+    static int remindYuan(BigDecimal spent, int lastReminded) {
         if (spent == null || spent.signum() <= 0) {
             return -1;
         }
-        int yuan = spent.setScale(0, java.math.RoundingMode.FLOOR).intValue();
+        int yuan = spent.setScale(0, RoundingMode.FLOOR).intValue();
         return yuan >= 1 && yuan > lastReminded ? yuan : -1;
     }
 

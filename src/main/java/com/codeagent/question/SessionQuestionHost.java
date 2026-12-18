@@ -4,6 +4,7 @@ import com.codeagent.agent.AgentSession;
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.agent.SessionState;
 import com.codeagent.config.AppProps;
+import java.util.ArrayList;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
@@ -100,7 +101,7 @@ public class SessionQuestionHost implements QuestionHost {
 
     /** 超时默认：每题取首选项（协议约定首选项=推荐项），形状与客户端作答一致。 */
     private static List<Map<String, Object>> firstOptions(List<Map<String, Object>> questions) {
-        List<Map<String, Object>> answers = new java.util.ArrayList<>();
+        List<Map<String, Object>> answers = new ArrayList<>();
         for (Map<String, Object> q : questions) {
             List<String> selected = List.of();
             if (q.get("options") instanceof List<?> options && !options.isEmpty()
@@ -108,7 +109,7 @@ public class SessionQuestionHost implements QuestionHost {
                     && first.get("label") instanceof String label) {
                 selected = List.of(label);
             }
-            Map<String, Object> a = new java.util.LinkedHashMap<>();
+            Map<String, Object> a = new LinkedHashMap<>();
             a.put("selected", selected);
             a.put("other", "");
             a.put("auto_default", true);

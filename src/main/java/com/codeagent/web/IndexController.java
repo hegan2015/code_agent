@@ -4,6 +4,9 @@ import com.codeagent.agent.SessionManager;
 import com.codeagent.config.AppProps;
 import com.codeagent.index.VectorIndex;
 import com.codeagent.lsp.LspManager;
+import java.time.Instant;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -25,7 +28,7 @@ import java.util.Set;
 @RequestMapping("/api")
 public class IndexController {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(IndexController.class);
+    private static final Logger log = LoggerFactory.getLogger(IndexController.class);
 
     private final SessionManager sessions;
     private final AppProps props;
@@ -58,7 +61,7 @@ public class IndexController {
         m.put("embedder", st.embedder());
         m.put("files", st.files());
         m.put("chunks", st.chunks());
-        m.put("built_at", st.builtAt() == 0 ? null : java.time.Instant.ofEpochMilli(st.builtAt()).toString());
+        m.put("built_at", st.builtAt() == 0 ? null : Instant.ofEpochMilli(st.builtAt()).toString());
         m.put("dir", vectorIndex.dir(ws).toString());
         m.put("note", st.note());
         return m;
@@ -80,7 +83,7 @@ public class IndexController {
                 long mtime = Files.getLastModifiedTime(file).toMillis();
                 long ageHours = Math.max(0, (System.currentTimeMillis() - mtime) / 3_600_000L);
                 m.put("bytes", Files.size(file));
-                m.put("modified_at", java.time.Instant.ofEpochMilli(mtime).toString());
+                m.put("modified_at", Instant.ofEpochMilli(mtime).toString());
                 m.put("age_hours", ageHours);
                 m.put("hint", ageHours > 24 * 7
                         ? "百科已超过 7 天，结构变化后建议重新调用 CodebaseWiki 刷新"

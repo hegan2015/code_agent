@@ -12,6 +12,15 @@ import com.codeagent.permission.PermissionMode;
 import com.codeagent.store.SessionStore;
 import com.codeagent.subagent.WorktreeManager;
 import com.codeagent.tool.ToolContext;
+import com.codeagent.tool.builtin.TaskLedger;
+import com.codeagent.util.Json;
+import com.codeagent.util.Threads;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.file.StandardCopyOption;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -35,7 +44,7 @@ import java.util.regex.Pattern;
 @Component
 public class SessionManager {
 
-    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SessionManager.class);
+    private static final Logger log = LoggerFactory.getLogger(SessionManager.class);
 
     private static final Pattern AT_REF = Pattern.compile("(?<![\\w/])@([\\w./\\-]+)");
     private static final int ATTACH_INLINE_LIMIT = 4000;
@@ -44,7 +53,7 @@ public class SessionManager {
     private static final int MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 
     private final AppProps props;
-    private final org.springframework.beans.factory.ObjectProvider<AgentLoop> loop;
+    private final ObjectProvider<AgentLoop> loop;
     private final SessionStore store;
     private final SessionEventBus bus;
     private final HookBus hooks;
@@ -52,10 +61,10 @@ public class SessionManager {
     private final ModelCatalog models;
     private final WorktreeManager worktrees;
     private final Map<String, AgentSession> sessions = new ConcurrentHashMap<>();
-    private final ExecutorService pool = com.codeagent.util.Threads.virtual("session-run");
+    private final ExecutorService pool = Threads.virtual("session-run");
 
     public SessionManager(AppProps props,
-                          org.springframework.beans.factory.ObjectProvider<AgentLoop> loop,
+                          ObjectProvider<AgentLoop> loop,
                           SessionStore store, SessionEventBus bus, HookBus hooks, SettingsStore settings,
                           ModelCatalog models, WorktreeManager worktrees) {
         this.props = props;
@@ -659,7 +668,7 @@ public class SessionManager {
             bus.emit(id, "worktree", w);
         }
         sessions.remove(id);
-        com.codeagent.tool.builtin.TaskLedger.release(s.workspace, id);
+        TaskLedger.release(s.workspace, id);
         try {
             store.archive(id);
             return true;
@@ -759,7 +768,7 @@ public class SessionManager {
             perm.put("allow", allow);
             root.put("permissions", perm);
             Files.createDirectories(f.getParent());
-            Files.writeString(f, com.codeagent.util.Json.write(root));
+            Files.writeString(f, Json.write(root));
         } catch (Exception e) {
             throw new IllegalStateException("永久允许写入项目配置失败：" + e.getMessage(), e);
         }
@@ -783,8 +792,8 @@ public class SessionManager {
         target.cacheMissTokens = r.cacheMiss();
         target.cost = r.cost();
         target.costCurrency = r.costCurrency();
-        target.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : java.math.BigDecimal.ZERO;
-        target.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : java.math.BigDecimal.ZERO;
+        target.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : BigDecimal.ZERO;
+        target.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : BigDecimal.ZERO;
         target.activeMs = r.activeMs();
         target.rounds.set(r.rounds());
         target.turnStartRound = r.rounds();
@@ -853,8 +862,8 @@ public class SessionManager {
         }
         try {
             Files.createDirectories(dst.getParent());
-            Files.copy(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (java.io.IOException e) {
+            Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
             throw new IllegalStateException(src.getFileName() + " 复制失败：" + e.getMessage(), e);
         }
     }
@@ -893,8 +902,8 @@ public class SessionManager {
         s.cacheMissTokens = r.cacheMiss();
         s.cost = r.cost();
         s.costCurrency = r.costCurrency();
-        s.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : java.math.BigDecimal.ZERO;
-        s.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : java.math.BigDecimal.ZERO;
+        s.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : BigDecimal.ZERO;
+        s.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : BigDecimal.ZERO;
         s.activeMs = r.activeMs();
         s.rounds.set(r.rounds());
         // 后端重启丢了内存态：从轨迹尾部还原最后一轮（含未收口的在跑轮）的起点、轮数与变更文件，

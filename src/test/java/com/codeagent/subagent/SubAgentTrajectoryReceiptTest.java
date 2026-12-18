@@ -13,6 +13,7 @@ import com.codeagent.hook.HookBus;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolRegistry;
+import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
@@ -126,7 +127,7 @@ class SubAgentTrajectoryReceiptTest {
         AgentSession parent = new AgentSession("p_sub", ws, "local-stub");
         when(sessions.context(parent)).thenReturn(new ToolContext(parent, ws, List.of()));
         AgentLoop loop = mock(AgentLoop.class);
-        java.math.BigDecimal[] captured = new java.math.BigDecimal[1];
+        BigDecimal[] captured = new BigDecimal[1];
         when(loop.run(any(), anyString())).thenAnswer(call -> {
             AgentSession c = call.getArgument(0);
             if (c.depth > 0) {
@@ -136,17 +137,17 @@ class SubAgentTrajectoryReceiptTest {
         });
         SubAgentRunner runner = runner(sessions, loop);
 
-        parent.hardCost = java.math.BigDecimal.ZERO;
+        parent.hardCost = BigDecimal.ZERO;
         runner.dispatch(parent, "d", "prompt", "general-purpose", "default", false, null);
-        assertEquals(0, new java.math.BigDecimal("2.0").compareTo(captured[0]), "父无闸（0）时子会话须有独立默认上限");
+        assertEquals(0, new BigDecimal("2.0").compareTo(captured[0]), "父无闸（0）时子会话须有独立默认上限");
 
-        parent.hardCost = java.math.BigDecimal.ONE.negate();
+        parent.hardCost = BigDecimal.ONE.negate();
         runner.dispatch(parent, "d", "prompt", "general-purpose", "default", false, null);
-        assertEquals(0, new java.math.BigDecimal("2.0").compareTo(captured[0]), "父无闸（-1）同样兜底");
+        assertEquals(0, new BigDecimal("2.0").compareTo(captured[0]), "父无闸（-1）同样兜底");
 
-        parent.hardCost = java.math.BigDecimal.valueOf(8);
+        parent.hardCost = BigDecimal.valueOf(8);
         runner.dispatch(parent, "d", "prompt", "general-purpose", "default", false, null);
-        assertEquals(0, java.math.BigDecimal.valueOf(8).compareTo(captured[0]), "父有闸时随父");
+        assertEquals(0, BigDecimal.valueOf(8).compareTo(captured[0]), "父有闸时随父");
     }
 
     @SuppressWarnings("unchecked")

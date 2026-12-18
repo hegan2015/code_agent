@@ -4,6 +4,7 @@ import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolProvider;
 import com.codeagent.util.Json;
+import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -19,7 +20,7 @@ public class SkillToolProvider implements ToolProvider {
     private final SkillsLoader loader;
 
     /** tools/*.json 解析结果按文件缓存：visible()/find() 会在每个工具调用的每个参数上被调用。 */
-    private static final Map<String, CachedDef> DEFS = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, CachedDef> DEFS = new ConcurrentHashMap<>();
 
     private record CachedDef(long mtime, long size, Map<String, Object> def) {
     }

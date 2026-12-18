@@ -2,6 +2,7 @@ package com.codeagent.context;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
+import java.io.IOException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -65,7 +66,7 @@ public class ResourceGuard {
                 }
 
                 @Override
-                public FileVisitResult visitFileFailed(Path file, java.io.IOException e) {
+                public FileVisitResult visitFileFailed(Path file, IOException e) {
                     return FileVisitResult.CONTINUE;
                 }
             });

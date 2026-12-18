@@ -3,6 +3,9 @@ package com.codeagent.browser;
 import com.codeagent.config.AppProps;
 import com.codeagent.util.Json;
 import jakarta.annotation.PreDestroy;
+import java.time.Duration;
+import java.util.Base64;
+import java.util.concurrent.TimeoutException;
 import org.springframework.stereotype.Component;
 
 import java.io.BufferedReader;
@@ -130,7 +133,7 @@ public class BrowserService {
             if (!(shot.get("result") instanceof Map<?, ?> r) || !(r.get("data") instanceof String b64)) {
                 throw new IllegalStateException("截图失败：CDP 未返回 data");
             }
-            return java.util.Base64.getDecoder().decode(b64);
+            return Base64.getDecoder().decode(b64);
         } finally {
             actionLock.unlock();
         }
@@ -215,9 +218,9 @@ public class BrowserService {
                 if (pageWs == null) {
                     throw new IllegalStateException("Chrome 未暴露可调试页面");
                 }
-                HttpClient http = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(10)).build();
+                HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
                 ws = http.newWebSocketBuilder()
-                        .connectTimeout(java.time.Duration.ofSeconds(10))
+                        .connectTimeout(Duration.ofSeconds(10))
                         .buildAsync(URI.create(pageWs), new Listener())
                         .get(15, TimeUnit.SECONDS);
                 call("Page.enable", null, timeoutMs);
@@ -255,12 +258,12 @@ public class BrowserService {
 
     @SuppressWarnings("unchecked")
     private String findPageWebSocket(int p, long timeoutMs) throws Exception {
-        HttpClient http = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
+        HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {
             try {
                 HttpRequest req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + p + "/json/list"))
-                        .timeout(java.time.Duration.ofSeconds(3)).GET().build();
+                        .timeout(Duration.ofSeconds(3)).GET().build();
                 HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
                 Object parsed = Json.read(res.body());
                 if (parsed instanceof List<?> list) {
@@ -326,7 +329,7 @@ public class BrowserService {
                 throw new IllegalStateException(method + " 失败：" + err.get("message"));
             }
             return res;
-        } catch (java.util.concurrent.TimeoutException e) {
+        } catch (TimeoutException e) {
             throw new IllegalStateException("CDP 调用超时（" + timeoutMs + "ms）：" + method);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

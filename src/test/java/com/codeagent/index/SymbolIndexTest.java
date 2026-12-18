@@ -3,6 +3,9 @@ package com.codeagent.index;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
 import com.codeagent.tool.builtin.SymbolSearchTool;
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -379,9 +382,9 @@ class SymbolIndexTest {
         write("src/demo/A.java", "class A {\n    void first() {}\n}\n");
         assertTrue(index.find(temp, "first", 5).stream().anyMatch(s -> s.name().equals("first")));
         write("src/demo/B.java", "class B {\n    void secondMarker() {}\n}\n");
-        java.util.concurrent.atomic.AtomicBoolean found = new java.util.concurrent.atomic.AtomicBoolean();
-        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(8))
-                .pollInterval(java.time.Duration.ofMillis(100))
+        AtomicBoolean found = new AtomicBoolean();
+        Awaitility.await().atMost(Duration.ofSeconds(8))
+                .pollInterval(Duration.ofMillis(100))
                 .until(() -> {
                     found.set(index.find(temp, "secondMarker", 5).stream()
                             .anyMatch(s -> s.name().equals("secondMarker")));

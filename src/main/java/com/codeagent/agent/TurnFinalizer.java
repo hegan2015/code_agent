@@ -10,6 +10,8 @@ import com.codeagent.memory.MemoryService;
 import com.codeagent.tool.builtin.Evidence;
 import com.codeagent.tool.builtin.TaskLedger;
 import com.codeagent.tool.builtin.TodoListTool;
+import com.codeagent.util.Money;
+import java.math.BigDecimal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -102,9 +104,9 @@ final class TurnFinalizer {
         if (s.costCurrency != null) {
             rp.put("currency", s.costCurrency);
         }
-        java.math.BigDecimal turnCost = cost.gateAmount(s).subtract(t.turnStartCost);
-        rp.put("turn_cost", com.codeagent.util.Money.round(
-                turnCost.signum() < 0 ? com.codeagent.util.Money.ZERO : turnCost, 6));
+        BigDecimal turnCost = cost.gateAmount(s).subtract(t.turnStartCost);
+        rp.put("turn_cost", Money.round(
+                turnCost.signum() < 0 ? Money.ZERO : turnCost, 6));
         rp.put("turn_tokens", Math.max(0, (s.promptTokens - t.startPrompt) + (s.completionTokens - t.startCompletion)));
         if (t.turnSoftHalfWarned || t.turnSoftFullWarned) {
             Map<String, Object> soft = new LinkedHashMap<>();

@@ -3,18 +3,23 @@ package com.codeagent.agent;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.permission.PermissionMode;
 
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /** 会话态。每会话一份，无全局锁（解 G2）。 */
 public class AgentSession {
@@ -133,8 +138,8 @@ public class AgentSession {
     /** 提问卡限流与打扰度统计：每轮/每会话张数、累计阻塞时长。 */
     public final AtomicInteger turnAskCards = new AtomicInteger(0);
     public final AtomicInteger sessionAskCards = new AtomicInteger(0);
-    public final java.util.concurrent.atomic.AtomicLong askWaitMs =
-            new java.util.concurrent.atomic.AtomicLong(0);
+    public final AtomicLong askWaitMs =
+            new AtomicLong(0);
     /** 用户原话中的硬约束，跨轮重注入系统提示。 */
     public final List<String> pinnedConstraints = Collections.synchronizedList(new ArrayList<>());
     /** 会话焦点：最近读写的文件，供「它/这个文件」指代消解；最多 5 条，最近的在末尾。 */
@@ -145,15 +150,15 @@ public class AgentSession {
     public volatile long cacheHitTokens = 0;
     public volatile long cacheMissTokens = 0;
     public volatile long compactionCalls = 0;
-    public volatile java.math.BigDecimal cost = java.math.BigDecimal.ZERO;
-    public volatile java.math.BigDecimal childCost = java.math.BigDecimal.ZERO;
+    public volatile BigDecimal cost = BigDecimal.ZERO;
+    public volatile BigDecimal childCost = BigDecimal.ZERO;
     /** 累计金额的计价币种；跨币种计费时记 MIXED。历史轨迹未记币种的按单价表 legacy 口径兜底。 */
     public volatile String costCurrency = null;
     /** auto 路由下本轮实际使用的模型，供计价摘要与展示引用；固定模型时与 modelName 相同。 */
     public volatile String lastModelUsed = null;
     /** 分币种自付金额，供 MIXED 会话折算展示；恢复历史会话时按轨迹币种回填。 */
-    public volatile java.math.BigDecimal costUsd = java.math.BigDecimal.ZERO;
-    public volatile java.math.BigDecimal costCny = java.math.BigDecimal.ZERO;
+    public volatile BigDecimal costUsd = BigDecimal.ZERO;
+    public volatile BigDecimal costCny = BigDecimal.ZERO;
     public volatile boolean usageMeasured = false;
 
     public volatile long activeMs = 0;
@@ -173,7 +178,7 @@ public class AgentSession {
     public volatile String memberName;
     public final List<String> owns = Collections.synchronizedList(new ArrayList<>());
 
-    public volatile java.math.BigDecimal hardCost = java.math.BigDecimal.ONE.negate();
+    public volatile BigDecimal hardCost = BigDecimal.ONE.negate();
     public volatile long activeSoftMs = -1;
     public volatile long activeHardMs = -1;
     /** 最近一次整元提醒的整数金额（元），避免同一整数重复提醒。 */
@@ -217,7 +222,7 @@ public class AgentSession {
 
     public List<Map<String, Object>> subagentTaskSnapshots() {
         return subagentTasks.values().stream()
-                .sorted(java.util.Comparator.comparingLong(SubAgentTask::createdAt))
+                .sorted(Comparator.comparingLong(SubAgentTask::createdAt))
                 .map(SubAgentTask::snapshot).toList();
     }
 
@@ -259,7 +264,7 @@ public class AgentSession {
         return System.currentTimeMillis() - createdAt;
     }
 
-    public java.math.BigDecimal totalCost() {
+    public BigDecimal totalCost() {
         return cost.add(childCost);
     }
 
@@ -283,7 +288,7 @@ public class AgentSession {
                 lines, rounds.get(), full, System.currentTimeMillis()));
         if (readLedger.size() > READ_LEDGER_CAP) {
             readLedger.entrySet().stream()
-                    .min(java.util.Comparator.comparingLong(e -> e.getValue().at()))
+                    .min(Comparator.comparingLong(e -> e.getValue().at()))
                     .ifPresent(e -> readLedger.remove(e.getKey(), e.getValue()));
         }
     }
@@ -331,12 +336,12 @@ public class AgentSession {
 
         public static UserInput queued(String text, boolean highPriority, List<String> images,
                                        List<Map<String, Object>> imageMetas) {
-            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text,
+            return new UserInput("q_" + UUID.randomUUID().toString().substring(0, 8), text,
                     highPriority, images, imageMetas, false);
         }
 
         public static UserInput receipt(String text) {
-            return new UserInput("q_" + java.util.UUID.randomUUID().toString().substring(0, 8), text,
+            return new UserInput("q_" + UUID.randomUUID().toString().substring(0, 8), text,
                     true, List.of(), List.of(), true);
         }
 
@@ -402,8 +407,8 @@ public class AgentSession {
         public volatile String decision;
         public volatile String by;
         public volatile String userReason;
-        public final java.util.concurrent.CompletableFuture<Boolean> future =
-                new java.util.concurrent.CompletableFuture<>();
+        public final CompletableFuture<Boolean> future =
+                new CompletableFuture<>();
     }
 
     /** 结构化提问：阻塞在 Agent 工具里，客户端作答后 future 带回逐题答案。 */
@@ -418,8 +423,8 @@ public class AgentSession {
         public volatile String by;
         public volatile List<Map<String, Object>> answers = List.of();
         public volatile String note;
-        public final java.util.concurrent.CompletableFuture<List<Map<String, Object>>> future =
-                new java.util.concurrent.CompletableFuture<>();
+        public final CompletableFuture<List<Map<String, Object>>> future =
+                new CompletableFuture<>();
     }
 
     public static final class SubAgentTask {

@@ -4,6 +4,7 @@ import com.codeagent.util.Json;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -1165,10 +1166,10 @@ public final class TimelineProjector {
         String[] xs = a.isEmpty() ? new String[0] : a.replace("\r\n", "\n").split("\n", -1);
         String[] ys = b.isEmpty() ? new String[0] : b.replace("\r\n", "\n").split("\n", -1);
         if (xs.length > 0 && xs[xs.length - 1].isEmpty()) {
-            xs = java.util.Arrays.copyOf(xs, xs.length - 1);
+            xs = Arrays.copyOf(xs, xs.length - 1);
         }
         if (ys.length > 0 && ys[ys.length - 1].isEmpty()) {
-            ys = java.util.Arrays.copyOf(ys, ys.length - 1);
+            ys = Arrays.copyOf(ys, ys.length - 1);
         }
         int m = Math.min(xs.length, ys.length);
         int p = 0;

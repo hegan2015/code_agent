@@ -1,5 +1,6 @@
 package com.codeagent.tool.builtin;
 
+import com.codeagent.distill.DistillStore;
 import com.codeagent.index.Fusion;
 import com.codeagent.index.IndexFiles;
 import com.codeagent.index.LocalReranker;
@@ -10,6 +11,9 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.util.HashMap;
+import java.util.Set;
+import java.util.function.ToDoubleFunction;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -41,10 +45,10 @@ public class SemanticSearchTool implements Tool {
 
     private final VectorIndex index;
     private final SymbolIndex symbols;
-    private final com.codeagent.distill.DistillStore distill;
+    private final DistillStore distill;
 
     public SemanticSearchTool(VectorIndex index, SymbolIndex symbols,
-                              com.codeagent.distill.DistillStore distill) {
+                              DistillStore distill) {
         this.index = index;
         this.symbols = symbols;
         this.distill = distill;
@@ -242,7 +246,7 @@ public class SemanticSearchTool implements Tool {
     }
 
     private static List<String> keysByScore(Map<String, Merged> in,
-                                            java.util.function.ToDoubleFunction<Merged> f) {
+                                            ToDoubleFunction<Merged> f) {
         return in.values().stream()
                 .filter(m -> f.applyAsDouble(m) > 0)
                 .sorted((a, b) -> Double.compare(f.applyAsDouble(b), f.applyAsDouble(a)))
@@ -255,8 +259,8 @@ public class SemanticSearchTool implements Tool {
     }
 
     /** 候选 chunk 的完整文本（按 path#line 对齐），供 rerank 做查询词覆盖/短语命中；没有则退回 snippet。 */
-    private Map<String, String> chunkTexts(Path ws, java.util.Set<String> keys) {
-        Map<String, String> out = new java.util.HashMap<>();
+    private Map<String, String> chunkTexts(Path ws, Set<String> keys) {
+        Map<String, String> out = new HashMap<>();
         for (VectorIndex.Chunk c : index.chunks(ws)) {
             String key = Merged.key(c.path(), c.line());
             if (keys.contains(key)) {
@@ -269,7 +273,7 @@ public class SemanticSearchTool implements Tool {
     /** 本地特征 rerank：在 RRF 融合名次上叠加查询词覆盖、路径命中、短语、信道一致与符号命中。 */
     private static Map<String, Double> rerank(String query, Map<String, Merged> merged,
                                               Map<String, Double> fused, Map<String, String> texts) {
-        Map<String, Double> out = new java.util.HashMap<>();
+        Map<String, Double> out = new HashMap<>();
         for (Merged m : merged.values()) {
             String text = texts.getOrDefault(m.key(), m.snippet());
             out.put(m.key(), LocalReranker.score(query, new LocalReranker.Doc(

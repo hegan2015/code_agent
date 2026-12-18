@@ -2,6 +2,8 @@ package com.codeagent.command;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.config.AppProps;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -124,7 +126,7 @@ public class CommandRegistry {
         String[] positional = args == null || args.isBlank() ? new String[0] : args.trim().split("\\s+");
         String out = c.body().replace("$ARGUMENTS", args == null ? "" : args.trim());
         List<String> missing = new ArrayList<>();
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\$(\\d+)").matcher(c.body());
+        Matcher m = Pattern.compile("\\$(\\d+)").matcher(c.body());
         while (m.find()) {
             int idx = Integer.parseInt(m.group(1));
             String token = "$" + idx;

@@ -6,6 +6,7 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import java.util.List;
 import org.springframework.stereotype.Component;
 
 import java.util.Map;
@@ -28,7 +29,7 @@ public class ReloadSkillsTool implements Tool {
     @Override
     public Map<String, Object> spec() {
         return Schemas.spec(name(), "重新扫描用户级与项目级技能目录，返回最新清单与校验结果。",
-                Schemas.props(), java.util.List.of());
+                Schemas.props(), List.of());
     }
 
     @Override

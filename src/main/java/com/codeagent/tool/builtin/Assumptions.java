@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -124,6 +125,6 @@ public final class Assumptions {
     }
 
     private static String normalize(String s) {
-        return trim(s).replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+        return trim(s).replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
     }
 }

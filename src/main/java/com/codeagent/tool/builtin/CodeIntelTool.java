@@ -6,6 +6,8 @@ import com.codeagent.tool.Schemas;
 import com.codeagent.tool.Tool;
 import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
+import com.codeagent.util.Json;
+import java.net.URI;
 import org.springframework.stereotype.Component;
 
 import java.nio.file.Files;
@@ -164,7 +166,7 @@ public class CodeIntelTool implements Tool {
         Map<String, Object> resp = client.request("textDocument/rename",
                 Map.of("textDocument", td, "position", pos, "newName", name), REQ_TIMEOUT_MS);
         if (resp.get("error") != null) {
-            return ToolResult.fail("服务端拒绝重命名：" + com.codeagent.util.Json.write(resp.get("error")));
+            return ToolResult.fail("服务端拒绝重命名：" + Json.write(resp.get("error")));
         }
         Map<String, List<Map<String, Object>>> changes = collectEdits(resp.get("result"));
         if (changes.isEmpty()) {
@@ -179,7 +181,7 @@ public class CodeIntelTool implements Tool {
                 sb.append("  … 其余文件省略\n");
                 break;
             }
-            Path f = Path.of(java.net.URI.create(e.getKey()));
+            Path f = Path.of(URI.create(e.getKey()));
             sb.append("  · ").append(rel(ws, f)).append("：").append(e.getValue().size()).append(" 处");
             List<String> lines = new ArrayList<>();
             for (Map<String, Object> edit : e.getValue().stream().limit(3).toList()) {
@@ -257,7 +259,7 @@ public class CodeIntelTool implements Tool {
         if (!(uri instanceof String u)) {
             return "?";
         }
-        Path f = Path.of(java.net.URI.create(u));
+        Path f = Path.of(URI.create(u));
         int line = 0;
         if (loc.get("range") instanceof Map<?, ?> r && r.get("start") instanceof Map<?, ?> st
                 && st.get("line") instanceof Number n) {

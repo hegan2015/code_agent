@@ -4,14 +4,19 @@ import com.codeagent.agent.AgentLoop;
 import com.codeagent.agent.AgentSession;
 import com.codeagent.agent.SessionEventBus;
 import com.codeagent.agent.SessionManager;
+import com.codeagent.checkpoint.CheckpointService;
 import com.codeagent.command.CommandRegistry;
 import com.codeagent.config.AppProps;
 import com.codeagent.config.SettingsStore;
+import com.codeagent.context.CostAccountant;
+import com.codeagent.context.PricingTable;
+import com.codeagent.git.GitService;
 import com.codeagent.index.FileIndex;
 import com.codeagent.llm.ModelCatalog;
 import com.codeagent.mcp.McpManager;
 import com.codeagent.skill.SkillsLoader;
 import com.codeagent.store.SessionStore;
+import com.codeagent.subagent.WorktreeManager;
 import com.codeagent.team.TeamRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -87,9 +92,9 @@ class SubAgentApiTest {
             when(sessions.get(parent.id)).thenReturn(parent);
             controller = new SessionController(sessions, mock(AgentLoop.class), mock(SseHub.class), mock(SessionEventBus.class),
                     mock(CommandRegistry.class), store, props,
-                    mock(com.codeagent.checkpoint.CheckpointService.class), mock(com.codeagent.git.GitService.class),
-                    mock(com.codeagent.subagent.WorktreeManager.class),
-                    new com.codeagent.context.CostAccountant(new com.codeagent.context.PricingTable(props)));
+                    mock(CheckpointService.class), mock(GitService.class),
+                    mock(WorktreeManager.class),
+                    new CostAccountant(new PricingTable(props)));
         }
     }
 }
