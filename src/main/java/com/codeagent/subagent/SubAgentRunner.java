@@ -33,7 +33,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 
 /**
@@ -62,7 +61,7 @@ public class SubAgentRunner {
     private volatile ModelRouter router;
     private final Semaphore slots;
     private final java.util.concurrent.atomic.AtomicInteger inflight = new java.util.concurrent.atomic.AtomicInteger();
-    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService pool = com.codeagent.util.Threads.virtual("subagent-run");
     private final Map<String, Map<String, Object>> summaries = new ConcurrentHashMap<>();
     /** 子代理进度节流：token/thinking/budget 这类高频事件按任务合并，关键状态事件仍即时。 */
     private static final long PROGRESS_MIN_MS = Math.max(0, envLong("CA_SUBAGENT_PROGRESS_MS", 200));
@@ -72,7 +71,9 @@ public class SubAgentRunner {
      * 父会话未配金额闸（<=0）时子会话的独立默认上限（元）：子代理不能裸奔烧钱。
      * 先用常量兜底，后续可配置化到 AppProps（配置文件不在本批改动范围）。
      */
-    private static final double DEFAULT_CHILD_HARD_COST = 2.0;
+    private static final java.math.BigDecimal DEFAULT_CHILD_HARD_COST = new java.math.BigDecimal("2.0");
+    private static final java.math.BigDecimal MIN_REMAINING_BUDGET = new java.math.BigDecimal("0.05");
+    private static final java.math.BigDecimal RESERVATION_EPSILON = new java.math.BigDecimal("0.0001");
     private final Map<String, Long> lastProgressAt = new ConcurrentHashMap<>();
 
     private static long envLong(String key, long fallback) {
@@ -96,8 +97,9 @@ public class SubAgentRunner {
     }
 
     public SubAgentRunner(AppProps props, ObjectProvider<AgentLoop> loop, SessionManager sessions,
-                          SessionEventBus bus, CostAccountant cost, ModelCatalog models, ObjectProvider<ToolRegistry> registry,
-                          AgentTypeLoader types, WorktreeManager worktrees, HookBus hooks) {
+                          SessionEventBus bus, CostAccountant cost, ModelCatalog models,
+                          ObjectProvider<ToolRegistry> registry, AgentTypeLoader types,
+                          WorktreeManager worktrees, HookBus hooks) {
         this.props = props;
         this.loop = loop;
         this.sessions = sessions;
@@ -155,17 +157,19 @@ public class SubAgentRunner {
             }
         }
         // 派发前检查父会话剩余金额预算并按子任务预留，避免并发子代理在父闸反应过来前烧穿
-        double reservedBudget = 0d;
-        if (parent.hardCost > 0) {
-            double spent = cost.gateAmount(parent);
-            double reserved = reservedCost(parent);
-            double remaining = parent.hardCost - spent - reserved;
-            if (remaining <= 0.05d) {
+        java.math.BigDecimal reservedBudget = java.math.BigDecimal.ZERO;
+        if (com.codeagent.util.Money.positive(parent.hardCost)) {
+            java.math.BigDecimal spent = cost.gateAmount(parent);
+            java.math.BigDecimal reserved = reservedCost(parent);
+            java.math.BigDecimal remaining = parent.hardCost.subtract(spent).subtract(reserved);
+            if (remaining.compareTo(MIN_REMAINING_BUDGET) <= 0) {
                 return new Dispatch(null, String.format(
-                        "父会话金额预算不足（闸 %.2f，已用 %.2f，子任务已预留 %.2f），不再派发子任务；请父层收敛或自行完成",
-                        parent.hardCost, spent, reserved), null);
+                        "父会话金额预算不足（闸 %s，已用 %s，子任务已预留 %s），不再派发子任务；请父层收敛或自行完成",
+                        com.codeagent.util.Money.plain(parent.hardCost),
+                        com.codeagent.util.Money.plain(spent),
+                        com.codeagent.util.Money.plain(reserved)), null);
             }
-            reservedBudget = Math.min(DEFAULT_CHILD_HARD_COST, remaining);
+            reservedBudget = DEFAULT_CHILD_HARD_COST.min(remaining);
         }
         WorktreeManager.Worktree wt = null;
         if ("worktree".equals(isolation)) {
@@ -211,8 +215,9 @@ public class SubAgentRunner {
         child.askRules.addAll(parent.askRules);
         child.additionalDirectories.addAll(parent.additionalDirectories);
         // 父有闸随父；父无闸（默认 0/-1）时子会话用独立默认上限，不继承「无闸」
-        child.hardCost = parent.hardCost > 0 ? parent.hardCost : DEFAULT_CHILD_HARD_COST;
-        if (reservedBudget > 0) {
+        child.hardCost = com.codeagent.util.Money.positive(parent.hardCost)
+                ? parent.hardCost : DEFAULT_CHILD_HARD_COST;
+        if (com.codeagent.util.Money.positive(reservedBudget)) {
             reserveCost(parent, reservedBudget);
             child.extra.put("reserved_cost", reservedBudget);
         }
@@ -229,7 +234,8 @@ public class SubAgentRunner {
         AgentEventListener bridge = (event, payload) -> forwardChildEvent(owner, task, event, payload);
         bus.subscribe(child.id, bridge);
         bus.emit(owner.id, "subagent_start", task.snapshot());
-        log.info("subagent start task={} parent={} owner={} type={} model={} isolation={} background={} depth={} desc={}",
+        log.info("subagent start task={} parent={} owner={} type={} model={} isolation={} "
+                + "background={} depth={} desc={}",
                 taskId, parent.id, owner.id, kind, childModel, wt == null ? "default" : "worktree",
                 background, child.depth, brief(description));
 
@@ -407,7 +413,8 @@ public class SubAgentRunner {
                 task.activity = "回执核对未通过，第 " + retries + " 次自动修复";
                 emitProgress(owner, task, "receipt_retry");
                 try {
-                    AgentLoop.Turn repaired = loop.getObject().run(child, SystemPrompts.receiptRepair(receiptIssues(summary)));
+                    AgentLoop.Turn repaired = loop.getObject().run(child,
+                            SystemPrompts.receiptRepair(receiptIssues(summary)));
                     if (repaired == null) {
                         break;
                     }
@@ -440,7 +447,8 @@ public class SubAgentRunner {
         done.put("changed_files", summary.getOrDefault("changed_files", List.of()));
         bus.emit(owner.id, "subagent_done", done);
         hooks.fire(HookEvent.SUBAGENT_STOP, child, summary);
-        log.info("subagent done task={} type={} status={} rounds={} prompt_tokens={} completion_tokens={} cost={} changed_files={} error={}",
+        log.info("subagent done task={} type={} status={} rounds={} prompt_tokens={} "
+                + "completion_tokens={} cost={} changed_files={} error={}",
                 task.taskId, task.type, terminal, child.rounds.get(), child.promptTokens,
                 child.completionTokens, child.totalCost(),
                 summary.get("changed_files") instanceof List<?> f ? f.size() : 0,
@@ -664,7 +672,8 @@ public class SubAgentRunner {
         return s.modelName;
     }
 
-    private int intValue(Object value, int fallback) {        return value instanceof Number n ? n.intValue() : fallback;
+    private int intValue(Object value, int fallback) {
+        return value instanceof Number n ? n.intValue() : fallback;
     }
 
     private long longValue(Object value, long fallback) {
@@ -809,23 +818,23 @@ public class SubAgentRunner {
         return effectiveModel(parent);
     }
 
-    private static double reservedCost(AgentSession parent) {
-        Object v = parent.extra.get("subagent_reserved_cost");
-        return v instanceof Number n ? n.doubleValue() : 0d;
+    private static java.math.BigDecimal reservedCost(AgentSession parent) {
+        java.math.BigDecimal v = com.codeagent.util.Money.of(parent.extra.get("subagent_reserved_cost"));
+        return v == null ? java.math.BigDecimal.ZERO : v;
     }
 
-    private static void reserveCost(AgentSession parent, double amount) {
+    private static void reserveCost(AgentSession parent, java.math.BigDecimal amount) {
         synchronized (parent.extra) {
-            parent.extra.put("subagent_reserved_cost", reservedCost(parent) + amount);
+            parent.extra.put("subagent_reserved_cost", reservedCost(parent).add(amount));
         }
     }
 
     private static void releaseReservation(AgentSession parent, AgentSession child) {
-        Object v = child.extra.remove("reserved_cost");
-        if (v instanceof Number n && n.doubleValue() > 0) {
+        java.math.BigDecimal amount = com.codeagent.util.Money.of(child.extra.remove("reserved_cost"));
+        if (amount != null && com.codeagent.util.Money.positive(amount)) {
             synchronized (parent.extra) {
-                double left = reservedCost(parent) - n.doubleValue();
-                if (left <= 0.0001d) {
+                java.math.BigDecimal left = reservedCost(parent).subtract(amount);
+                if (left.compareTo(RESERVATION_EPSILON) <= 0) {
                     parent.extra.remove("subagent_reserved_cost");
                 } else {
                     parent.extra.put("subagent_reserved_cost", left);

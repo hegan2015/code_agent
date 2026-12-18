@@ -156,7 +156,8 @@ public class AskUserQuestionTool implements Tool {
         }
         question = clamp(question.trim(), 300);
         String header = m.get("header") instanceof String h && !h.isBlank() ? clamp(h.trim(), 24) : "";
-        boolean multi = Boolean.TRUE.equals(m.get("multi_select")) || "true".equalsIgnoreCase(String.valueOf(m.get("multi_select")));
+        boolean multi = Boolean.TRUE.equals(m.get("multi_select"))
+                || "true".equalsIgnoreCase(String.valueOf(m.get("multi_select")));
         Object op = m.get("options");
         if (!(op instanceof List<?> options) || options.size() < MIN_OPTIONS) {
             return prefix + " 至少需要 " + MIN_OPTIONS + " 个 options。";

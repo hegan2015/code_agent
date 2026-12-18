@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
@@ -46,7 +47,8 @@ class ModelRouterTest {
     }
 
     private static ModelRouter.Candidate cand(String name, double est, Integer measured) {
-        return new ModelRouter.Candidate(name, 128000, est, measured == null ? null : measured.doubleValue());
+        return new ModelRouter.Candidate(name, 128000, BigDecimal.valueOf(est),
+                measured == null ? null : BigDecimal.valueOf(measured));
     }
 
     @Test
@@ -147,8 +149,8 @@ class ModelRouterTest {
                 .containsExactly("cheap", "mid");
         assertThat(router.candidates(s, 1000, Set.of("cheap"))).extracting(ModelRouter.Candidate::name)
                 .containsExactly("mid", "tiny");
-        assertThat(router.candidates(s, 1000, Set.of()).get(0).nominalPerCall())
-                .isEqualTo((8000 * 1 + 1000 * 2) / 1_000_000d);
+        assertThat(router.candidates(s, 1000, Set.of()).get(0).nominalPerCall().compareTo(
+                new BigDecimal("0.01"))).isZero();
     }
 
     @Test
@@ -190,13 +192,13 @@ class ModelRouterTest {
         cost.record(s, "cheap", new Usage(1000, 100, 0, 1000, true), "turn");
         cost.record(s, "mid", new Usage(9000, 900, 0, 9000, true), "turn");
 
-        double perCall = cost.record(s, "cheap", new Usage(1000, 100, 0, 1000, true), "turn").delta();
-        assertThat(cost.measuredCostPerCall(s, "cheap")).isCloseTo(perCall, org.assertj.core.data.Offset.offset(1e-9));
+        BigDecimal perCall = cost.record(s, "cheap", new Usage(1000, 100, 0, 1000, true), "turn").delta();
+        assertThat(cost.measuredCostPerCall(s, "cheap").compareTo(perCall)).isZero();
         assertThat(cost.measuredCostPerCall(s, "unknown")).isNull();
 
         /* 压缩调用不反映主循环成本，不参与均次 */
         cost.record(s, "cheap", new Usage(90000, 500, 0, 90000, true), "compact");
-        assertThat(cost.measuredCostPerCall(s, "cheap")).isCloseTo(perCall, org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(cost.measuredCostPerCall(s, "cheap").compareTo(perCall)).isZero();
     }
 
     @Test

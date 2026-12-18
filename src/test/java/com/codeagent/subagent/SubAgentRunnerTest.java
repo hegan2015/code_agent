@@ -67,7 +67,9 @@ class SubAgentRunnerTest {
         String[] childModel = new String[1];
         when(f.loop.run(any(), anyString())).thenAnswer(call -> {
             AgentSession s = call.getArgument(0);
-            if (s.depth > 0) childModel[0] = s.modelName;
+            if (s.depth > 0) {
+                childModel[0] = s.modelName;
+            }
             return new AgentLoop.Turn(StopReason.completed, "ok", 0);
         });
 
@@ -175,7 +177,7 @@ class SubAgentRunnerTest {
             return new AgentLoop.Turn(StopReason.completed,
                     "{\"conclusion\":\"已确认\",\"changed_files\":[],\"citations\":[{\"file\":\"a.txt\",\"line\":1}]}", 1);
         });
-        f.parent.hardCost = 8;
+        f.parent.hardCost = java.math.BigDecimal.valueOf(8);
 
         SubAgentRunner.Dispatch d = f.runner.dispatch(f.parent, "inspect", "prompt",
                 "general-purpose", "default", false, null);
@@ -194,9 +196,9 @@ class SubAgentRunnerTest {
     @Test
     void dispatchRejectedWhenParentBudgetExhausted() {
         Fixture f = new Fixture();
-        f.parent.hardCost = 1.0;
-        f.parent.cost = 2.0;
-        f.parent.costCny = 2.0;
+        f.parent.hardCost = java.math.BigDecimal.ONE;
+        f.parent.cost = java.math.BigDecimal.valueOf(2);
+        f.parent.costCny = java.math.BigDecimal.valueOf(2);
         f.parent.costCurrency = "CNY";
 
         SubAgentRunner.Dispatch d = f.runner.dispatch(f.parent, "inspect", "prompt",

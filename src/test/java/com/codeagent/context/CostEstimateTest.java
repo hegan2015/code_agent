@@ -5,6 +5,7 @@ import com.codeagent.config.AppProps;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
@@ -40,7 +41,7 @@ class CostEstimateTest {
         assertEquals(0.8, e.hitRate(), 1e-9);
         assertEquals(600, e.assumedOutputTokens(), "无历史样本默认 600");
         // hit 8000 * 1 + miss 2000 * 10 + 600 * 30 = 46000 / 1e6
-        assertEquals(0.046, e.amount(), 1e-9);
+        assertEquals(0, new BigDecimal("0.046").compareTo(e.amount()));
     }
 
     @Test
@@ -57,7 +58,7 @@ class CostEstimateTest {
 
         CostAccountant.Estimate e = c.estimateNextRound(s, "m", 0);
         assertEquals(2000, e.assumedOutputTokens(), "应采用近轮实测输出");
-        assertEquals(0.06, e.amount(), 1e-9, "2000*30/1e6");
+        assertEquals(0, new BigDecimal("0.06").compareTo(e.amount()), "2000*30/1e6");
     }
 
     @Test
@@ -66,7 +67,7 @@ class CostEstimateTest {
         AgentSession s = new AgentSession("s", temp, "m");
         CostAccountant.Estimate e = c.estimateNextRound(s, "unknown", 1000);
         assertFalse(e.priced());
-        assertEquals(0d, e.amount(), 1e-12);
+        assertEquals(0, BigDecimal.ZERO.compareTo(e.amount()));
         assertTrue(e.warning() != null && !e.warning().isBlank());
     }
 }

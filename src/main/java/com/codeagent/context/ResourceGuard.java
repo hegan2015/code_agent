@@ -97,7 +97,8 @@ public class ResourceGuard {
         m.put("session_dir", sessions.toString());
         m.put("session_files", countFiles(sessions));
         m.put("session_file_max_bytes", props.getSessionFileMaxBytes());
-        m.put("session_retention", props.getSessionRetentionDays() + " 天 或 最近 " + props.getSessionRetentionCount() + " 个");
+        m.put("session_retention", props.getSessionRetentionDays() + " 天 或 最近 "
+                + props.getSessionRetentionCount() + " 个");
         m.put("exports_dir", exports.toString());
         m.put("export_files", countFiles(exports));
         m.put("export_retention", props.getExportRetentionDays() + " 天 或 最近 " + props.getExportRetentionCount() + " 个");

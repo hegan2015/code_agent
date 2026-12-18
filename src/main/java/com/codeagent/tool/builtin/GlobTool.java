@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+/** Glob 工具：按文件模式在工作区内查找匹配文件。 */
 @Component
 public class GlobTool implements Tool {
 

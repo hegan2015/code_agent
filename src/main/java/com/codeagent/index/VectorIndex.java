@@ -146,7 +146,8 @@ public class VectorIndex {
                     return toStatus(workspace, ws.snap);
                 }
             } catch (Exception e) {
-                log.debug("index embedder resolve fail in throttle fast-path workspace={} msg={}", workspace, e.getMessage());
+                log.debug("index embedder resolve fail in throttle fast-path workspace={} msg={}",
+                        workspace, e.getMessage());
             }
         }
         Path dir = dir(workspace);
@@ -269,7 +270,8 @@ public class VectorIndex {
             ws.watchGen = gen;
             Status st = toStatus(workspace, snap);
             if (rebuild || !fresh.isEmpty()) {
-                log.info("index refresh workspace={} embedder={} files={} chunks={} rebuilt_chunks={} rebuild_all={} note={}",
+                log.info("index refresh workspace={} embedder={} files={} chunks={} "
+                        + "rebuilt_chunks={} rebuild_all={} note={}",
                         workspace, st.embedder(), st.files(), st.chunks(), fresh.size(), rebuild,
                         st.note().isBlank() ? "-" : st.note());
             } else {

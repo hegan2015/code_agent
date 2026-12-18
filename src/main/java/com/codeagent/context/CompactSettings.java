@@ -4,6 +4,7 @@ import com.codeagent.config.SettingsStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.Map;
 
@@ -48,12 +49,13 @@ public record CompactSettings(boolean enabled, double evictRatio, double summary
      * 命中率低（<0.2）时更早分级驱逐腾预算，窗口压力逼近摘要阈值时同步提前摘要；
      * 样本不足（累计 prompt 未达门槛）或 adaptive=false 时原样返回。
      */
-    public CompactSettings adapt(long cacheHitTokens, long promptTokens, double ratio, double sessionCost) {
+    public CompactSettings adapt(long cacheHitTokens, long promptTokens, double ratio, BigDecimal sessionCost) {
         if (!adaptive || promptTokens < MIN_SAMPLE_TOKENS) {
             return this;
         }
         double hitRate = clamp(cacheHitTokens / (double) promptTokens, 0, 1);
-        double sensitivity = clamp(sessionCost, 0, 1);
+        double cost = sessionCost == null ? 0d : sessionCost.doubleValue();
+        double sensitivity = clamp(cost, 0, 1);
         double evict = evictRatio;
         double summary = summaryRatio;
         if (hitRate >= 0.5) {

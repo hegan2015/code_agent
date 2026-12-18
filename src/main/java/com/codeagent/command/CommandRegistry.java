@@ -139,7 +139,8 @@ public class CommandRegistry {
             warnings.add("参数 " + missing + " 未提供，占位符按原文保留（不静默丢参）");
         }
         if (!c.allowedTools().isEmpty()) {
-            List<Object> narrow = (List<Object>) s.extra.computeIfAbsent("tool_narrowing", k -> new ArrayList<Object>());
+            List<Object> narrow = (List<Object>) s.extra.computeIfAbsent(
+                    "tool_narrowing", k -> new ArrayList<Object>());
             narrow.add(new ArrayList<>(c.allowedTools()));
             warnings.add("命令 allowed-tools 已收窄本会话工具为 " + c.allowedTools() + "（只收窄不供给）");
         }

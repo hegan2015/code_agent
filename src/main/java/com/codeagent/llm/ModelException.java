@@ -2,6 +2,7 @@ package com.codeagent.llm;
 
 import com.codeagent.error.ErrorCode;
 
+/** 携带统一错误码的模型调用异常。 */
 public class ModelException extends Exception {
     private final ErrorCode code;
 

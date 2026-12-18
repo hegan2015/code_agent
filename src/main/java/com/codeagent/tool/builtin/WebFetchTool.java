@@ -27,7 +27,8 @@ public class WebFetchTool implements Tool {
             Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
     private static final Pattern COMMENT = Pattern.compile("<!--.*?(?:-->|$)", Pattern.DOTALL);
     private static final Pattern BLOCK_BREAK = Pattern.compile(
-            "</?(?:p|div|br|li|ul|ol|h[1-6]|tr|table|section|article|header|footer|nav|aside|blockquote|pre|hr)\\b[^>]*>",
+            "</?(?:p|div|br|li|ul|ol|h[1-6]|tr|table|section|article|header|footer|nav|aside"
+                    + "|blockquote|pre|hr)\\b[^>]*>",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern NUM_ENTITY = Pattern.compile("&#(x?)([0-9a-fA-F]{1,7});");
 
@@ -91,7 +92,8 @@ public class WebFetchTool implements Tool {
             HttpRequest req = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(15))
                     .header("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
-                    .header("Accept", "text/html,application/xhtml+xml,application/json,text/plain,application/xml;q=0.9,*/*;q=0.5")
+                    .header("Accept", "text/html,application/xhtml+xml,application/json,text/plain,"
+                            + "application/xml;q=0.9,*/*;q=0.5")
                     .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
                     .GET().build();
             resp = http.send(req, HttpResponse.BodyHandlers.ofString());

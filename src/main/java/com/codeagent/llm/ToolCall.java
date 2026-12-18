@@ -3,6 +3,7 @@ package com.codeagent.llm;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+/** 模型发出的工具调用：调用 ID、工具名与参数，并负责 Map 互转。 */
 public class ToolCall {
     public String id;
     public String name;

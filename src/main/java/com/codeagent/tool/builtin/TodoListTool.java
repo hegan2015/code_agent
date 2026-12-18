@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+/** TodoList 工具：维护当前工作区的待办事项清单。 */
 @Component
 public class TodoListTool implements Tool {
 

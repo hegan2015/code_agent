@@ -75,7 +75,8 @@ final class AutoVerifier {
             if (!"WriteFile".equals(c.name) && !"EditFile".equals(c.name)) {
                 continue;
             }
-            if (!(c.arguments.get("path") instanceof String p) || p.isBlank() || done.putIfAbsent(p, Boolean.TRUE) != null) {
+            if (!(c.arguments.get("path") instanceof String p) || p.isBlank()
+                    || done.putIfAbsent(p, Boolean.TRUE) != null) {
                 continue;
             }
             if (TestMap.testsFor(s.workspace, p).isEmpty()) {

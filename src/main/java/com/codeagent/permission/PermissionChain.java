@@ -148,7 +148,8 @@ public class PermissionChain {
         return saw;
     }
 
-    public PermissionDecision evaluate(Tool tool, Map<String, Object> args, ToolContext ctx) {        AgentSession s = ctx.session;
+    public PermissionDecision evaluate(Tool tool, Map<String, Object> args, ToolContext ctx) {
+        AgentSession s = ctx.session;
 
         // 10 ModeRule
         if (!s.mode.writesAllowed() && !tool.readOnly()) {

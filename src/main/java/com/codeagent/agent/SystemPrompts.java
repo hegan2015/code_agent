@@ -344,11 +344,13 @@ public final class SystemPrompts {
         return """
                 [宿主指令] 你上一条收尾回复不是合法的结构化 JSON 回执（或超过 %d 字符上限）。
                 不要继续做任务、不要调用工具，只按下面 schema 重新输出一个 JSON 对象（不要 markdown 围栏或额外解释）：
-                {"conclusion":"结论正文","changed_files":[{"path":"相对路径","change":"added|modified|deleted","lines":"+N/-M"}],
+                {"conclusion":"结论正文","changed_files":[{"path":"相对路径",\
+                "change":"added|modified|deleted","lines":"+N/-M"}],
                  "citations":[{"file":"相对路径","line":123,"reason":"这条结论依据什么"}],
                  "touch_points":[{"path":"相对路径","symbol":"类/方法名","change":"拟改动内容"}],
                  "evidence":["file:line"],"open_questions":["需要父层拍板的事项"]}
-                changed_files 只写真实动过的文件；citations 必须真实存在；没有的数组给 []；conclusion 与全文合计不超过 %d 字符。""".formatted(limit, limit);
+                changed_files 只写真实动过的文件；citations 必须真实存在；没有的数组给 []；conclusion 与全文合计不超过 %d 字符。"""
+                .formatted(limit, limit);
     }
 
     public static String verifyTriageHint(String command, com.codeagent.build.FailureTriage.Result triage) {
@@ -593,7 +595,8 @@ public final class SystemPrompts {
     public static String summaryInstruction(int limit) {
         return """
                 [宿主指令] 任务结束，只输出一个 JSON 对象，不要别的话，字段：
-                {"conclusion":"结论正文","changed_files":[{"path":"相对路径","change":"added|modified|deleted","lines":"+N/-M"}],
+                {"conclusion":"结论正文","changed_files":[{"path":"相对路径",\
+                "change":"added|modified|deleted","lines":"+N/-M"}],
                  "citations":[{"file":"相对路径","line":123,"reason":"这条结论依据什么"}],
                  "touch_points":[{"path":"相对路径","symbol":"类/方法名","change":"拟改动内容"}],
                  "evidence":["file:line"],"open_questions":["需要父层拍板的事项"]}

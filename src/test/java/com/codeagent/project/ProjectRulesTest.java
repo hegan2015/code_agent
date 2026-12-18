@@ -40,7 +40,6 @@ class ProjectRulesTest {
         Path file = temp.resolve("AGENTS.md");
         Files.writeString(file, "规则 A");
         assertTrue(ProjectRules.render(temp).contains("规则 A"));
-        Thread.sleep(5);
         Files.writeString(file, "规则 B 更长一些");
         assertTrue(ProjectRules.render(temp).contains("规则 B"));
     }

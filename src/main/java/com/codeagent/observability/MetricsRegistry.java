@@ -115,6 +115,13 @@ public class MetricsRegistry {
         counters.computeIfAbsent(key(name, tags), k -> new DoubleAdder()).add(delta);
     }
 
+    /** 金额类计数器统一用十进制转 double 入账，避免调用方浮点累加误差进入指标。 */
+    public void add(String name, java.math.BigDecimal delta, String... tags) {
+        if (delta != null) {
+            add(name, delta.doubleValue(), tags);
+        }
+    }
+
     public void gauge(String name, double value, String... tags) {
         gauges.computeIfAbsent(key(name, tags), k -> new AtomicReference<>(0.0)).set(value);
     }

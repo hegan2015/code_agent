@@ -483,7 +483,9 @@ public final class BashTokenizer {
                 j++;
             }
             // $? $* $1 这类取不到值，一律按动态处理
-            cur.append(name.length() == 0 ? String.valueOf(DYN) : env.getOrDefault(name.toString(), String.valueOf(DYN)));
+            String value = name.length() == 0 ? String.valueOf(DYN)
+                    : env.getOrDefault(name.toString(), String.valueOf(DYN));
+            cur.append(value);
             return j;
         }
 

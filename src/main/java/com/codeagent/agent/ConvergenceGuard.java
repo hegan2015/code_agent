@@ -122,7 +122,8 @@ final class ConvergenceGuard {
                 verifyFailedNow = true;
                 String outSig = BuildOutputParser.signature(c.name, r.text);
                 String cmd = c.arguments != null && c.arguments.get("command") instanceof String cs ? cs : c.name;
-                verifyFailSig = cmd.strip() + "|" + (outSig == null ? String.valueOf(r.text == null ? "" : r.text.hashCode()) : outSig);
+                verifyFailSig = cmd.strip() + "|" + (outSig == null
+                        ? String.valueOf(r.text == null ? "" : r.text.hashCode()) : outSig);
                 verifyFailCmd = cmd;
                 verifyFailSummary = BuildOutputParser.summary(r.text);
                 verifyTriage = FailureTriage.classify(cmd, r.text);
@@ -283,7 +284,8 @@ final class ConvergenceGuard {
             return true;
         }
         if (t.workTurn() && !s.toolsWithdrawn && t.dirtySinceVerify) {
-            String command = TestMap.verifyCommand(s.workspace, AgentLoop.changedPaths(List.copyOf(t.turnFiles.values())));
+            String command = TestMap.verifyCommand(s.workspace,
+                    AgentLoop.changedPaths(List.copyOf(t.turnFiles.values())));
             boolean auto = AutoVerifier.autoVerifyEnabled() && s.mode == PermissionMode.AUTO
                     && command != null && !command.isBlank();
             String sig = command + "|" + AutoVerifier.verifySignature(s.workspace, List.copyOf(t.turnFiles.values()));

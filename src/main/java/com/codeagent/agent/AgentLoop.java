@@ -58,7 +58,6 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -114,7 +113,7 @@ public class AgentLoop {
     private volatile FailureMemory failureMemory;
     /** 可选：写前检查点服务，用于失败时给出可回退的检查点轮次。 */
     private volatile CheckpointService checkpoints;
-    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService pool = com.codeagent.util.Threads.virtual("agent-loop");
     private final TurnBudgetGuard budget;
     private final EvidencePrefetcher evidence;
     private final SpecCardFlow specCards;
@@ -215,7 +214,8 @@ public class AgentLoop {
         if (!s.unknownToolCalls.isEmpty()) {
             m.put("unknown_tool_calls", new ArrayList<>(s.unknownToolCalls));
         }
-        m.put("breakdown", TurnBudgetGuard.breakdownMap(context.budget(s, system, schemas, skillMeta, mem, windowModel(s))));
+        m.put("breakdown", TurnBudgetGuard.breakdownMap(
+                context.budget(s, system, schemas, skillMeta, mem, windowModel(s))));
         m.put("cost", cost.summary(s));
         m.put("active_ms", s.activeMillis());
         m.put("elapsed_ms", s.elapsedMillis());
@@ -524,8 +524,8 @@ public class AgentLoop {
         distillIncremental(t);
         int ledgerBefore = costLedgerSize(s);
         /* 阈值分母用会话模型的窗口；aux 只是摘要候选，窗口可能更小（auto 路由），不能当目标窗口 */
-        ContextManager.CompressResult cr =
-                context.compressIfNeeded(s, t.ctx, aux, model, context.windowFor(model), system, schemas, skillMeta, mem);
+        ContextManager.CompressResult cr = context.compressIfNeeded(
+                s, t.ctx, aux, model, context.windowFor(model), system, schemas, skillMeta, mem);
         emitCompactionUsage(t, ledgerBefore);
         announceCompaction(t, system, schemas, skillMeta, mem, cr, model);
         if (cr.rejected()) {
@@ -1263,13 +1263,15 @@ public class AgentLoop {
         if (s.cancelled.get()) {
             return StopReason.cancelled;
         }
-        double hard = s.hardCost > 0 ? s.hardCost : props.getSessionHardCost();
-        double spent = cost.gateAmount(s);
+        java.math.BigDecimal hard = com.codeagent.util.Money.positive(s.hardCost)
+                ? s.hardCost : com.codeagent.util.Money.safe(props.getSessionHardCost());
+        java.math.BigDecimal spent = cost.gateAmount(s);
         /* 能折算为 CNY 时口径即阈值口径；否则回退原始金额并如实标注币种，不硬贴「CNY」。 */
         Map<String, Object> cm = cost.summary(s);
+        String spentText = com.codeagent.util.Money.plain(spent);
         String spentLabel = "CNY".equals(cm.get("display_currency"))
-                ? "≈" + spent + " CNY"
-                : spent + (cm.get("currency") == null ? "" : " " + cm.get("currency"));
+                ? "≈" + spentText + " CNY"
+                : spentText + (cm.get("currency") == null ? "" : " " + cm.get("currency"));
         /* 金额不硬停：每跨过一个整元节点提醒一次，任务继续。 */
         int yuan = remindYuan(spent, s.costRemindedYuan);
         if (yuan > 0) {
@@ -1280,9 +1282,10 @@ public class AgentLoop {
             notice.put("message", "累计已花 " + spentLabel + " · 整元提醒（不中断任务）");
             out.onEvent("cost_notice", notice);
         }
-        if (hard > 0 && spent >= hard && !s.toolsWithdrawn) {
+        if (com.codeagent.util.Money.positive(hard) && spent.compareTo(hard) >= 0 && !s.toolsWithdrawn) {
             error(out, ErrorCode.E_COST_BUDGET_EXCEEDED,
-                    "累计金额 " + spentLabel + " 触硬闸 " + hard + "，已摘工具强制收敛。可调闸或新开会话。");
+                    "累计金额 " + spentLabel + " 触硬闸 " + com.codeagent.util.Money.plain(hard)
+                            + "，已摘工具强制收敛。可调闸或新开会话。");
             s.toolsWithdrawn = true;
             s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
             return StopReason.cost_exceeded;
@@ -1351,9 +1354,11 @@ public class AgentLoop {
     // ==================== 提示注入判定 ====================
 
     /** 多步任务却还没建台账：第二轮起注入一次计划提示（只一次，不进历史）。 */
+    private static final int PLAN_NUDGE_ROUND = 2;
+
     private boolean shouldNudgePlan(TurnState t, ToolContext ctx, String userText, int turnRounds) {
         AgentSession s = t.s;
-        if (turnRounds != 2 || s.toolsWithdrawn || !s.mode.writesAllowed()
+        if (turnRounds != PLAN_NUDGE_ROUND || s.toolsWithdrawn || !s.mode.writesAllowed()
                 || answerKind(s) || s.extra.containsKey("plan_nudged")) {
             return false;
         }
@@ -1875,8 +1880,11 @@ public class AgentLoop {
     }
 
     /** 整元提醒节点：跨过新的整数元返回该整数，否则 -1。 */
-    static int remindYuan(double spent, int lastReminded) {
-        int yuan = (int) Math.floor(spent);
+    static int remindYuan(java.math.BigDecimal spent, int lastReminded) {
+        if (spent == null || spent.signum() <= 0) {
+            return -1;
+        }
+        int yuan = spent.setScale(0, java.math.RoundingMode.FLOOR).intValue();
         return yuan >= 1 && yuan > lastReminded ? yuan : -1;
     }
 
@@ -1915,7 +1923,8 @@ public class AgentLoop {
     /** 供 /export md 与调试用的紧凑渲染。 */
     public static String renderMessage(ChatMessage m) {
         if (m.hasToolCalls()) {
-            return "[" + m.role + "] " + (m.content == null ? "" : m.content) + " tool_calls=" + Json.write(m.toolCalls);
+            return "[" + m.role + "] " + (m.content == null ? "" : m.content)
+                    + " tool_calls=" + Json.write(m.toolCalls);
         }
         return "[" + m.role + "] " + (m.content == null ? "" : m.content);
     }

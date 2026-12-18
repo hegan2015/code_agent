@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+/** WriteFile 工具：原子写入或覆盖工作区文件，并校验占位内容与写入截断。 */
 @Component
 public class WriteFileTool implements Tool {
 
@@ -70,7 +71,9 @@ public class WriteFileTool implements Tool {
             boolean existed = Files.exists(file);
             if (existed) {
                 beforeTruncated = Files.size(file) > ToolResult.MAX_CHANGE_CHARS;
-                if (!beforeTruncated) before = Files.readString(file);
+                if (!beforeTruncated) {
+                    before = Files.readString(file);
+                }
             }
             Path tmp = Files.createTempFile(file.getParent(), ".ca-", ".tmp");
             Files.writeString(tmp, content);

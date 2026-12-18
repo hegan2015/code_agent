@@ -66,10 +66,9 @@ class WorkspaceWriteGateTest {
             }
         });
 
-        long deadline = System.currentTimeMillis() + 3000;
-        while (events.isEmpty() && System.currentTimeMillis() < deadline) {
-            Thread.sleep(20);
-        }
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3))
+                .pollInterval(java.time.Duration.ofMillis(20))
+                .until(() -> !events.isEmpty());
         assertFalse(events.isEmpty(), "第二个会话拿不到写锁时必须发出等待事件");
         assertEquals("waiting", events.get(0).get("state"));
         assertEquals(a.id, events.get(0).get("holder_session"), "等待事件要指明持锁会话");

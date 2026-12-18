@@ -127,7 +127,8 @@ public class RenameSymbolTool implements Tool {
     private List<Hit> scan(Path ws, Path scopePath, Pattern word) {
         List<Hit> out = new ArrayList<>();
         for (Path f : IndexFiles.collect(ws)) {
-            if (scopePath != null && !f.toAbsolutePath().normalize().startsWith(scopePath.toAbsolutePath().normalize())) {
+            if (scopePath != null
+                    && !f.toAbsolutePath().normalize().startsWith(scopePath.toAbsolutePath().normalize())) {
                 continue;
             }
             if (sensitive(f)) {

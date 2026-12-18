@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.util.Map;
 
+/** 统一 JSON 序列化/反序列化入口，封装 Jackson ObjectMapper 与失败语义。 */
 public final class Json {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();

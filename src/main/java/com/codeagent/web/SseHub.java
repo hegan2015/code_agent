@@ -31,7 +31,6 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -52,6 +51,8 @@ public class SseHub {
 
     private static final int BUFFER = 2000;
     private static final int CLIENT_QUEUE = 2048;
+    private static final long DEFAULT_DELTA_BATCH_MS = 24L;
+    private static final long DEFAULT_PING_SEC = 10L;
     /** 心跳帧：event 为 null，pump 发 SSE 注释行；用于探测死连接并唤醒阻塞在 take() 的投递线程 */
     private static final Frame PING = new Frame(-1, null, "");
 
@@ -65,17 +66,13 @@ public class SseHub {
     private final Map<String, TimelineProjector> projectors = new ConcurrentHashMap<>();
     private final long deltaMs;
     private final ScheduledExecutorService ticker;
-    private final ExecutorService senders = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService senders = com.codeagent.util.Threads.virtual("sse-send");
 
     public SseHub(SessionEventBus bus, SessionStore store) {
         this.bus = bus;
         this.store = store;
-        this.deltaMs = envLong("CA_SSE_BATCH_MS", 24);
-        this.ticker = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "sse-delta");
-            t.setDaemon(true);
-            return t;
-        });
+        this.deltaMs = envLong("CA_SSE_BATCH_MS", DEFAULT_DELTA_BATCH_MS);
+        this.ticker = com.codeagent.util.Threads.scheduled("sse-delta", 1);
         if (deltaMs > 0) {
             ticker.scheduleWithFixedDelay(() -> {
                 for (String sid : deltas.keySet()) {
@@ -83,7 +80,7 @@ public class SseHub {
                 }
             }, deltaMs, deltaMs, TimeUnit.MILLISECONDS);
         }
-        long pingSec = envLong("CA_SSE_PING_SEC", 10);
+        long pingSec = envLong("CA_SSE_PING_SEC", DEFAULT_PING_SEC);
         if (pingSec > 0) {
             ticker.scheduleWithFixedDelay(() -> {
                 for (List<Client> list : clients.values()) {

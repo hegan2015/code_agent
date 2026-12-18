@@ -5,6 +5,7 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
+/** CodeAgent 服务启动入口：提前解析 home 与日志级别参数，再交给 Spring Boot 启动。 */
 @SpringBootApplication
 @EnableConfigurationProperties(AppProps.class)
 public class CodeAgentApplication {

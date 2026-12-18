@@ -28,7 +28,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -53,10 +52,12 @@ public class SessionManager {
     private final ModelCatalog models;
     private final WorktreeManager worktrees;
     private final Map<String, AgentSession> sessions = new ConcurrentHashMap<>();
-    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService pool = com.codeagent.util.Threads.virtual("session-run");
 
-    public SessionManager(AppProps props, org.springframework.beans.factory.ObjectProvider<AgentLoop> loop, SessionStore store, SessionEventBus bus,
-                          HookBus hooks, SettingsStore settings, ModelCatalog models, WorktreeManager worktrees) {
+    public SessionManager(AppProps props,
+                          org.springframework.beans.factory.ObjectProvider<AgentLoop> loop,
+                          SessionStore store, SessionEventBus bus, HookBus hooks, SettingsStore settings,
+                          ModelCatalog models, WorktreeManager worktrees) {
         this.props = props;
         this.loop = loop;
         this.store = store;
@@ -782,8 +783,8 @@ public class SessionManager {
         target.cacheMissTokens = r.cacheMiss();
         target.cost = r.cost();
         target.costCurrency = r.costCurrency();
-        target.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : 0;
-        target.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : 0;
+        target.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : java.math.BigDecimal.ZERO;
+        target.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : java.math.BigDecimal.ZERO;
         target.activeMs = r.activeMs();
         target.rounds.set(r.rounds());
         target.turnStartRound = r.rounds();
@@ -874,7 +875,8 @@ public class SessionManager {
             throw new IllegalStateException(ErrorCode.E_WORKSPACE_MISSING + ": 原工作区已不存在 " + ws
                     + "，拒绝加载。请先恢复目录或新建会话。");
         }
-        AgentSession s = new AgentSession(id, ws, r.model() == null || r.model().isBlank() ? props.getModel() : r.model());
+        AgentSession s = new AgentSession(id, ws,
+                r.model() == null || r.model().isBlank() ? props.getModel() : r.model());
         s.mode = PermissionMode.parse(r.mode());
         s.hardCost = props.getSessionHardCost();
         s.activeSoftMs = props.getActiveSoftMs();
@@ -891,8 +893,8 @@ public class SessionManager {
         s.cacheMissTokens = r.cacheMiss();
         s.cost = r.cost();
         s.costCurrency = r.costCurrency();
-        s.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : 0;
-        s.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : 0;
+        s.costUsd = "USD".equals(r.costCurrency()) ? r.cost() : java.math.BigDecimal.ZERO;
+        s.costCny = "CNY".equals(r.costCurrency()) ? r.cost() : java.math.BigDecimal.ZERO;
         s.activeMs = r.activeMs();
         s.rounds.set(r.rounds());
         // 后端重启丢了内存态：从轨迹尾部还原最后一轮（含未收口的在跑轮）的起点、轮数与变更文件，

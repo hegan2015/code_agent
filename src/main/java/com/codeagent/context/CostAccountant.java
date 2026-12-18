@@ -2,8 +2,11 @@ package com.codeagent.context;
 
 import com.codeagent.agent.AgentSession;
 import com.codeagent.llm.Usage;
+import com.codeagent.util.Money;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -14,6 +17,8 @@ import java.util.Map;
  */
 @Component
 public class CostAccountant {
+
+    private static final BigDecimal LEGACY_MIX_TOLERANCE = new BigDecimal("0.000001");
 
     private final PricingTable pricing;
     private volatile com.codeagent.llm.ModelLedger modelLedger;
@@ -39,7 +44,7 @@ public class CostAccountant {
         return modelLedger;
     }
 
-    public record Recorded(double delta, String currency, String warning, boolean priced) {
+    public record Recorded(BigDecimal delta, String currency, String warning, boolean priced) {
     }
 
     public Recorded record(AgentSession s, String model, Usage usage, String kind) {
@@ -61,20 +66,18 @@ public class CostAccountant {
         }
         PricingTable.Lookup l = pricing.lookup(model);
         if (l.price() == null) {
-            return new Recorded(0, l.currency(), l.warning(), false);
+            return new Recorded(Money.ZERO, l.currency(), l.warning(), false);
         }
-        double delta = (miss * l.price().input() + hit * l.price().inputCacheHit()
-                + usage.completionTokens * l.price().output()) / 1_000_000d;
+        BigDecimal delta = estimateCost(l.price(), hit, miss, usage.completionTokens);
+        BigDecimal cny = toCny(delta, l.currency());
         if (m != null) {
-            double cny = "USD".equals(l.currency()) && pricing.fxUsdCny() > 0
-                    ? delta * pricing.fxUsdCny() : delta;
             m.add("llm.cost", cny, "model", model, "kind", kind, "currency", "CNY");
         }
-        s.cost += delta;
+        s.cost = s.cost.add(delta);
         if ("USD".equals(l.currency())) {
-            s.costUsd += delta;
+            s.costUsd = s.costUsd.add(delta);
         } else if ("CNY".equals(l.currency())) {
-            s.costCny += delta;
+            s.costCny = s.costCny.add(delta);
         }
         if (s.costCurrency == null) {
             s.costCurrency = l.currency();
@@ -99,11 +102,18 @@ public class CostAccountant {
         }
         com.codeagent.llm.ModelLedger ml = modelLedger;
         if (ml != null) {
-            double cny = "USD".equals(l.currency()) && pricing.fxUsdCny() > 0
-                    ? delta * pricing.fxUsdCny() : delta;
             ml.record(model, kind, cny, usage.promptTokens, usage.completionTokens, hit, miss);
         }
         return new Recorded(delta, l.currency(), l.warning(), true);
+    }
+
+    /** 将 delta 从原币种折算为 CNY；非 USD 或未配置汇率时原值返回。 */
+    private BigDecimal toCny(BigDecimal delta, String currency) {
+        BigDecimal fx = pricing.fxUsdCny();
+        if ("USD".equals(currency) && Money.positive(fx)) {
+            return Money.multiply(delta, fx);
+        }
+        return delta;
     }
 
     /** 子会话金额归集父。token 不归集——窗口是瞬时占用，钱是累计支出。 */
@@ -111,13 +121,13 @@ public class CostAccountant {
         if (parent == null) {
             return;
         }
-        double c = child.totalCost();
-        parent.childCost += c;
-        if (c > 0) {
+        BigDecimal c = child.totalCost();
+        parent.childCost = parent.childCost.add(c);
+        if (Money.positive(c)) {
             if ("USD".equals(child.costCurrency)) {
-                parent.costUsd += c;
+                parent.costUsd = parent.costUsd.add(c);
             } else if ("CNY".equals(child.costCurrency)) {
-                parent.costCny += c;
+                parent.costCny = parent.costCny.add(c);
             }
             if (parent.costCurrency == null) {
                 parent.costCurrency = child.costCurrency;
@@ -128,31 +138,33 @@ public class CostAccountant {
     }
 
     /** 金额闸比较口径：能折算为 CNY 时用折算值，避免历史 USD 金额与 CNY 阈值直接比较。 */
-    public double gateAmount(AgentSession s) {
+    public BigDecimal gateAmount(AgentSession s) {
         Map<String, Object> m = summary(s);
         Object cur = m.get("display_currency");
         Object total = m.get("display_cost_total");
-        if ("CNY".equals(cur) && total instanceof Number n) {
-            return n.doubleValue();
+        BigDecimal display = Money.of(total);
+        if ("CNY".equals(cur) && display != null) {
+            return display;
         }
         return s.totalCost();
     }
 
     /** 某模型在本会话的实测均次成本（只统计主循环调用）；取最近 3 次样本，不足则返回 null。
      *  用近样本而非全量均值：上下文越滚越大，早期便宜调用的均价会低估后续成本。 */
-    public Double measuredCostPerCall(AgentSession s, String model) {
+    public BigDecimal measuredCostPerCall(AgentSession s, String model) {
         Object raw = s.extra.get("cost_ledger");
         if (!(raw instanceof List<?> ledger) || ledger.isEmpty()) {
             return null;
         }
-        List<Double> recent = new ArrayList<>();
+        List<BigDecimal> recent = new ArrayList<>();
         synchronized (ledger) {
             for (Object o : ledger) {
                 if (!(o instanceof Map<?, ?> e) || !"turn".equals(e.get("kind")) || !model.equals(e.get("model"))) {
                     continue;
                 }
-                if (e.get("cost") instanceof Number c) {
-                    recent.add(c.doubleValue());
+                BigDecimal c = Money.of(e.get("cost"));
+                if (c != null) {
+                    recent.add(c);
                     if (recent.size() > 3) {
                         recent.remove(0);
                     }
@@ -162,8 +174,11 @@ public class CostAccountant {
         if (recent.size() < 3) {
             return null;
         }
-        double sum = recent.stream().mapToDouble(Double::doubleValue).sum();
-        return Math.round(sum / recent.size() * 1_000_000d) / 1_000_000d;
+        BigDecimal sum = BigDecimal.ZERO;
+        for (BigDecimal v : recent) {
+            sum = sum.add(v);
+        }
+        return sum.divide(BigDecimal.valueOf(recent.size()), 6, RoundingMode.HALF_UP);
     }
 
     /** 缓存命中率 = cache_hit_tokens / prompt_tokens，保留四位小数；prompt 为 0 时记 0。 */
@@ -172,32 +187,33 @@ public class CostAccountant {
     }
 
     /** 单轮预估：按当前占用、会话历史缓存命中率与近几轮输出均值估算，仅用于事前提示，不参与计费。 */
-    public record Estimate(boolean priced, String currency, double amount, double hitRate,
+    public record Estimate(boolean priced, String currency, BigDecimal amount, double hitRate,
                            int assumedOutputTokens, String warning) {
     }
 
     public Estimate estimateNextRound(AgentSession s, String model, int occupancyTokens) {
         PricingTable.Lookup l = pricing.lookup(model);
         if (l.price() == null) {
-            return new Estimate(false, l.currency(), 0, 0, 0, l.warning());
+            return new Estimate(false, l.currency(), Money.ZERO, 0, 0, l.warning());
         }
         double hitRate = s.promptTokens > 0
                 ? Math.min(1d, (double) s.cacheHitTokens / s.promptTokens) : 0.8d;
         int hit = (int) Math.round(occupancyTokens * hitRate);
         int miss = Math.max(0, occupancyTokens - hit);
         int out = avgCompletionTokens(s);
-        double amount = estimateCost(l.price(), hit, miss, out);
+        BigDecimal amount = estimateCost(l.price(), hit, miss, out);
         String currency = l.currency();
-        double display = amount;
-        if ("USD".equals(currency) && pricing.fxUsdCny() > 0) {
+        BigDecimal display = amount;
+        BigDecimal fx = pricing.fxUsdCny();
+        if ("USD".equals(currency) && Money.positive(fx)) {
             currency = "CNY≈";
-            display = amount * pricing.fxUsdCny();
+            display = Money.multiply(amount, fx);
         }
         return new Estimate(true, currency, display, Math.round(hitRate * 10000d) / 10000d, out, l.warning());
     }
 
-    static double estimateCost(PricingTable.Price p, int hit, int miss, int out) {
-        return (miss * p.input() + hit * p.inputCacheHit() + out * p.output()) / 1_000_000d;
+    static BigDecimal estimateCost(PricingTable.Price p, int hit, int miss, int out) {
+        return Money.tokenCost(p.input(), p.inputCacheHit(), p.output(), hit, miss, out);
     }
 
     /** 近 5 轮主循环输出的均值：首轮无样本按 600 估。 */
@@ -229,7 +245,8 @@ public class CostAccountant {
                 : pricing.lookup(lookupModel);
         /* 历史金额按入账时的币种标注；旧轨迹没记币种的按单价表 legacy 口径，绝不按现值重标。 */
         String currency = s.costCurrency;
-        if (currency == null && s.totalCost() > 0) {
+        BigDecimal total = s.totalCost();
+        if (currency == null && Money.positive(total)) {
             currency = pricing.legacyCurrency();
         }
         if (currency == null) {
@@ -247,30 +264,32 @@ public class CostAccountant {
         m.put("cache_hit_rate", cacheHitRate(s.cacheHitTokens, s.promptTokens));
         m.put("compaction_calls", s.compactionCalls);
         m.put("usage_basis", s.usageMeasured ? "API 实测 usage" : "本地确定性计数（非 API 实测）");
-        m.put("cost_total", s.totalCost());
+        m.put("cost_total", total);
         m.put("cost_self", s.cost);
         m.put("cost_children", s.childCost);
         m.put("currency", currency);
         /* 展示口径：历史 USD 金额按 fx_usd_cny 折算为 ≈CNY；底层金额与轨迹不回写。 */
-        double fx = pricing.fxUsdCny();
+        BigDecimal fx = pricing.fxUsdCny();
         String displayCurrency = currency;
-        double displayTotal = s.totalCost();
+        BigDecimal displayTotal = total;
         boolean converted = false;
         String displayBasis = null;
-        if ("USD".equals(currency) && fx > 0) {
+        if ("USD".equals(currency) && Money.positive(fx)) {
             displayCurrency = "CNY";
-            displayTotal = s.totalCost() * fx;
+            displayTotal = Money.multiply(total, fx);
             converted = true;
-            displayBasis = "按 1 USD≈" + fx + " CNY 折算展示；原金额 " + s.totalCost() + " USD";
+            displayBasis = "按 1 USD≈" + Money.plain(fx) + " CNY 折算展示；原金额 "
+                    + Money.plain(total) + " USD";
         } else if ("MIXED".equals(currency)) {
-            boolean known = Math.abs(s.costUsd + s.costCny - s.totalCost()) < 1e-6
-                    && (s.costUsd > 0 || s.costCny > 0);
-            if (known && fx > 0) {
+            boolean known = s.costUsd.add(s.costCny).subtract(total).abs()
+                    .compareTo(LEGACY_MIX_TOLERANCE) < 0
+                    && (Money.positive(s.costUsd) || Money.positive(s.costCny));
+            if (known && Money.positive(fx)) {
                 displayCurrency = "CNY";
-                displayTotal = s.costCny + s.costUsd * fx;
+                displayTotal = s.costCny.add(Money.multiply(s.costUsd, fx));
                 converted = true;
-                displayBasis = "混合币种折算：CNY " + s.costCny
-                        + " + USD " + s.costUsd + "×" + fx;
+                displayBasis = "混合币种折算：CNY " + Money.plain(s.costCny)
+                        + " + USD " + Money.plain(s.costUsd) + "×" + Money.plain(fx);
             } else {
                 displayCurrency = null;
                 displayBasis = "混合币种历史金额缺少分币种明细，无法折算为单一金额";
@@ -281,7 +300,7 @@ public class CostAccountant {
         m.put("display_converted", converted);
         m.put("display_basis", displayBasis);
         boolean priced = l.price() != null
-                || (autoPending && displayCurrency != null && s.totalCost() > 0);
+                || (autoPending && displayCurrency != null && Money.positive(total));
         m.put("priced", priced);
         m.put("cost_gate_effective", priced);
         m.put("warning", l.warning());

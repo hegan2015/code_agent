@@ -102,7 +102,9 @@ final class TurnFinalizer {
         if (s.costCurrency != null) {
             rp.put("currency", s.costCurrency);
         }
-        rp.put("turn_cost", Math.round(Math.max(0, cost.gateAmount(s) - t.turnStartCost) * 1_000_000d) / 1_000_000d);
+        java.math.BigDecimal turnCost = cost.gateAmount(s).subtract(t.turnStartCost);
+        rp.put("turn_cost", com.codeagent.util.Money.round(
+                turnCost.signum() < 0 ? com.codeagent.util.Money.ZERO : turnCost, 6));
         rp.put("turn_tokens", Math.max(0, (s.promptTokens - t.startPrompt) + (s.completionTokens - t.startCompletion)));
         if (t.turnSoftHalfWarned || t.turnSoftFullWarned) {
             Map<String, Object> soft = new LinkedHashMap<>();

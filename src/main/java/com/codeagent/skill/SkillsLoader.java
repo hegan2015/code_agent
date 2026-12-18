@@ -221,7 +221,9 @@ public class SkillsLoader {
         if (all.isEmpty()) {
             return "";
         }
-        StringBuilder sb = new StringBuilder("[可用技能] 动手前先核对下列 description；任务命中任一技能时，第一步必须调用 LoadSkill 读取该技能正文后再执行，不要跳过技能凭记忆作答。一次只加载相关的那一个，禁止全量加载。\n");
+        StringBuilder sb = new StringBuilder("[可用技能] 动手前先核对下列 description；任务命中任一技能时，"
+                + "第一步必须调用 LoadSkill 读取该技能正文后再执行，不要跳过技能凭记忆作答。"
+                + "一次只加载相关的那一个，禁止全量加载。\n");
         if (all.size() > 30) {
             sb.append("技能数 ").append(all.size()).append(" 超 30，L1 改为目录：用 SearchSkills 检索后再 LoadSkill。\n");
             int i = 0;

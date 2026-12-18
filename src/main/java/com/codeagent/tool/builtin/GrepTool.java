@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
+/** Grep 工具：在文件或目录中按正则检索内容并输出匹配结果。 */
 @Component
 public class GrepTool implements Tool {
 
@@ -36,7 +37,8 @@ public class GrepTool implements Tool {
                         "pattern", Schemas.prop("string", "正则"),
                         "path", Schemas.prop("string", "搜索根，默认工作区"),
                         "glob", Schemas.prop("string", "文件过滤，如 *.java"),
-                        "output_mode", Schemas.prop("string", "content / files_with_matches / count，默认 files_with_matches"),
+                        "output_mode", Schemas.prop("string",
+                                "content / files_with_matches / count，默认 files_with_matches"),
                         "-i", Schemas.prop("boolean", "忽略大小写"),
                         "-n", Schemas.prop("boolean", "显示行号"),
                         "-C", Schemas.prop("integer", "上下文行数"),

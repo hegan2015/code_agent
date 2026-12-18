@@ -88,7 +88,8 @@ public class CodeIntelTool implements Tool {
                 case "references" -> references(client, td, pos, ws);
                 case "diagnostics" -> diagnostics(client, file, ws);
                 case "rename_preview" -> renamePreview(client, td, pos, args.get("new_name"), ws);
-                default -> ToolResult.fail("未知 action：" + action + "，可选 definition | references | diagnostics | rename_preview");
+                default -> ToolResult.fail("未知 action：" + action
+                        + "，可选 definition | references | diagnostics | rename_preview");
             };
         } catch (Exception e) {
             return ToolResult.fail("CodeIntel 失败：" + e.getMessage());

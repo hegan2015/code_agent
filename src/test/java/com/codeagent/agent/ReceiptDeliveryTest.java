@@ -110,14 +110,15 @@ class ReceiptDeliveryTest {
             bus.subscribe(session.id, (event, payload) -> events.add(new Event(event, new LinkedHashMap<>(payload))));
         }
 
-        boolean waitIdle() throws InterruptedException {
-            for (int i = 0; i < 100; i++) {
-                if (!session.loopActive()) {
-                    return true;
-                }
-                Thread.sleep(20);
+        boolean waitIdle() {
+            try {
+                org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5))
+                        .pollInterval(java.time.Duration.ofMillis(20))
+                        .until(() -> !session.loopActive());
+                return true;
+            } catch (org.awaitility.core.ConditionTimeoutException e) {
+                return false;
             }
-            return !session.loopActive();
         }
     }
 

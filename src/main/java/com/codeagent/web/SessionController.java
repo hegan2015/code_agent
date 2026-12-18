@@ -228,7 +228,8 @@ public class SessionController {
 
     /** 从当前会话（含已归档）派生独立 Side task：沿用原工作区/模式/模型，meta 记 side_of 关联。 */
     @PostMapping("/sessions/{id}/side-task")
-    public Map<String, Object> sideTask(@PathVariable String id, @RequestBody(required = false) Map<String, Object> body) {
+    public Map<String, Object> sideTask(@PathVariable String id,
+                                        @RequestBody(required = false) Map<String, Object> body) {
         Map<String, Object> b = body == null ? Map.of() : body;
         String workspace;
         String mode;
@@ -300,7 +301,9 @@ public class SessionController {
         // 断线重连时浏览器自动带 Last-Event-ID 头（环形数字），客户端同时用 query 传 f<轨迹序号>。
         // f 序号跨后端重启稳定，优先用它，否则重启后会被数字 id 拖进整段回放（可见闪屏）
         String resume = lastEventId;
-        if (query != null && query.startsWith("f")) resume = query;
+        if (query != null && query.startsWith("f")) {
+            resume = query;
+        }
         return hub.open(id, resume, pendingApprovals, pendingQuestions);
     }
 
@@ -565,7 +568,11 @@ public class SessionController {
             }
         }
         if (body.containsKey("hard_cost")) {
-            s.hardCost = Double.parseDouble(String.valueOf(body.get("hard_cost")));
+            java.math.BigDecimal parsed = com.codeagent.util.Money.of(body.get("hard_cost"));
+            if (parsed == null) {
+                throw new IllegalArgumentException("hard_cost 须为数值");
+            }
+            s.hardCost = parsed;
         }
         replaceRules(s.allowRules, body.get("allow_rules"));
         replaceRules(s.askRules, body.get("ask_rules"));
@@ -786,7 +793,8 @@ public class SessionController {
 
     /** 计划确认：PLAN → ASK 由用户显式点击触发，然后立即提交执行指令。 */
     @PostMapping("/sessions/{id}/plan/approve")
-    public Map<String, Object> planApprove(@PathVariable String id, @RequestBody(required = false) Map<String, Object> body) {
+    public Map<String, Object> planApprove(@PathVariable String id,
+                                           @RequestBody(required = false) Map<String, Object> body) {
         AgentSession s = sessions.get(id);
         if (s.mode != PermissionMode.PLAN) {
             throw new IllegalStateException("当前不是 PLAN 模式（" + s.mode + "），无需确认计划");

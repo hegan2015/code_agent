@@ -90,7 +90,7 @@ final class TurnState {
     /** 冻结时的轮类型：意图变化才允许换表。 */
     TurnPlan.Kind frozenKind;
     /** 单轮软预算基线与会话内状态：软预算只提示（turnStopTools=true 时才摘工具）。 */
-    double turnStartCost = 0;
+    java.math.BigDecimal turnStartCost = java.math.BigDecimal.ZERO;
     boolean turnSoftHalfWarned = false;
     boolean turnSoftFullWarned = false;
     boolean turnSoftConverged = false;

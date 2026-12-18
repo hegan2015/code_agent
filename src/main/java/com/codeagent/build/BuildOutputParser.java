@@ -20,7 +20,8 @@ public final class BuildOutputParser {
     }
 
     private static final Pattern JAVAC = Pattern.compile(
-            "^(?:\\[ERROR\\]\\s*)?([\\w./\\\\-]+\\.(?:java|kt|kts|scala|groovy)):(\\d+)(?::\\d+)?:\\s*(error|warning):\\s*(.+)$",
+            "^(?:\\[ERROR\\]\\s*)?([\\w./\\\\-]+\\.(?:java|kt|kts|scala|groovy)):"
+                    + "(\\d+)(?::\\d+)?:\\s*(error|warning):\\s*(.+)$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern MAVEN = Pattern.compile(
             "^\\[ERROR\\]\\s+([\\w./\\\\-]+\\.\\w+):\\[(\\d+)(?:,\\d+)?\\]\\s+(.+)$");
@@ -32,7 +33,8 @@ public final class BuildOutputParser {
     private static final Pattern GO = Pattern.compile(
             "^([\\w./\\\\-]+\\.go):(\\d+)(?::\\d+)?:\\s*(.+)$");
     private static final Pattern GENERIC = Pattern.compile(
-            "^([\\w./\\\\-]+\\.(?:js|jsx|ts|tsx|java|py|go|rs|rb|php|cs|c|cc|cpp|h|hpp|vue|svelte)):(\\d+)(?::\\d+)?:?\\s*(?:error:?\\s*)?(.+)$",
+            "^([\\w./\\\\-]+\\.(?:js|jsx|ts|tsx|java|py|go|rs|rb|php|cs|c|cc|cpp|h|hpp|vue|svelte)):"
+                    + "(\\d+)(?::\\d+)?:?\\s*(?:error:?\\s*)?(.+)$",
             Pattern.CASE_INSENSITIVE);
 
     private BuildOutputParser() {

@@ -37,6 +37,9 @@ public class BrowserService {
 
     private static final Pattern DEVTOOLS = Pattern.compile("DevTools listening on ws://127\\.0\\.0\\.1:(\\d+)/");
     private static final long IDLE_CLOSE_MS = 10 * 60_000L;
+    private static final int VIEWPORT_WIDTH = 1280;
+    private static final int VIEWPORT_HEIGHT = 900;
+    private static final long PAGE_DISCOVERY_TIMEOUT_MS = 10_000L;
 
     private final AppProps props;
     private final ReentrantLock actionLock = new ReentrantLock();
@@ -119,7 +122,8 @@ public class BrowserService {
                     height = Math.min(12_000, Math.max(300, n.doubleValue()));
                 }
                 call("Emulation.setDeviceMetricsOverride", Map.of(
-                        "width", 1280, "height", Math.round(height), "deviceScaleFactor", 1, "mobile", false), timeoutMs);
+                        "width", VIEWPORT_WIDTH, "height", Math.round(height),
+                        "deviceScaleFactor", 1, "mobile", false), timeoutMs);
             }
             Map<String, Object> shot = call("Page.captureScreenshot", Map.of(
                     "format", "png", "fromSurface", true, "captureBeyondViewport", fullPage), timeoutMs);
@@ -197,7 +201,7 @@ public class BrowserService {
                         "--disable-gpu",
                         "--disable-dev-shm-usage",
                         "--hide-scrollbars",
-                        "--window-size=1280,900",
+                        "--window-size=" + VIEWPORT_WIDTH + "," + VIEWPORT_HEIGHT,
                         "about:blank");
                 pb.redirectErrorStream(true);
                 chrome = pb.start();
@@ -207,7 +211,7 @@ public class BrowserService {
                     throw new IllegalStateException("无法解析 DevTools 端口：" + wsUrl);
                 }
                 port = Integer.parseInt(m.group(1));
-                String pageWs = findPageWebSocket(port, 10_000);
+                String pageWs = findPageWebSocket(port, PAGE_DISCOVERY_TIMEOUT_MS);
                 if (pageWs == null) {
                     throw new IllegalStateException("Chrome 未暴露可调试页面");
                 }
@@ -219,7 +223,8 @@ public class BrowserService {
                 call("Page.enable", null, timeoutMs);
                 call("Runtime.enable", null, timeoutMs);
                 call("Emulation.setDeviceMetricsOverride", Map.of(
-                        "width", 1280, "height", 900, "deviceScaleFactor", 1, "mobile", false), timeoutMs);
+                        "width", VIEWPORT_WIDTH, "height", VIEWPORT_HEIGHT,
+                        "deviceScaleFactor", 1, "mobile", false), timeoutMs);
                 lastUsed = System.currentTimeMillis();
             } catch (Exception e) {
                 close();
@@ -231,7 +236,8 @@ public class BrowserService {
     private String readDevToolsUrl(Process p, long timeoutMs) throws Exception {
         CompletableFuture<String> found = new CompletableFuture<>();
         Thread t = new Thread(() -> {
-            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = r.readLine()) != null) {
                     if (line.contains("DevTools listening on")) {

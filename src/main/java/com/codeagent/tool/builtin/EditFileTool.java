@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
+/** EditFile 工具：按精确原文替换文件内容，要求先读取且保持唯一匹配。 */
 @Component
 public class EditFileTool implements Tool {
 

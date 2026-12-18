@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Stream;
 
+/** ReadFile 工具：读取工作区文本文件并支持行范围、编码校验与内容摘要。 */
 @Component
 public class ReadFileTool implements Tool {
 

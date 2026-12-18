@@ -274,7 +274,7 @@ public class ScratchRunTool implements Tool {
     }
 
     private static Thread drain(InputStream in, StringBuilder sink) {
-        Thread t = new Thread(() -> {
+        Thread t = Thread.ofPlatform().daemon().name("scratch-drain").unstarted(() -> {
             try (InputStream s = in) {
                 byte[] buf = new byte[8192];
                 int n;
@@ -287,7 +287,6 @@ public class ScratchRunTool implements Tool {
                 // 进程被终止时流会关闭，已读部分仍作为排障证据
             }
         });
-        t.setDaemon(true);
         t.start();
         return t;
     }

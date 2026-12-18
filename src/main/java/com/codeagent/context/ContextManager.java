@@ -251,7 +251,8 @@ public class ContextManager {
             if (planner.rejectRatio(afterEvict.ratio())) {
                 return new CompressResult(true, evicted, "evict", before, afterEvict.total(), null, warnings);
             }
-            return new CompressResult(false, evicted, evicted ? "evict" : null, before, afterEvict.total(), null, warnings);
+            return new CompressResult(false, evicted, evicted ? "evict" : null, before,
+                    afterEvict.total(), null, warnings);
         }
 
         int cut = rewriter.cutIndex(s);
@@ -276,7 +277,8 @@ public class ContextManager {
         String render = HistoryRewriter.renderSummaryInput(s, old, renderFrom, renderCap, anchors);
         String prompt = CompactionPlanner.buildPrompt(mergedPrevious, focus);
         // 摘要模型调用不持任何历史锁：历史快照已在上面取出，模型耗时数十秒也不能阻塞其他读写
-        SummaryInvoker.Outcome outcome = summaries.invoke(s, planner.usableSummarizers(candidates, null, render.length()),
+        SummaryInvoker.Outcome outcome = summaries.invoke(s,
+                planner.usableSummarizers(candidates, null, render.length()),
                 prompt, render, planner.summaryOutputTokens());
         if (!outcome.succeeded()) {
             Exception lastErr = outcome.error();

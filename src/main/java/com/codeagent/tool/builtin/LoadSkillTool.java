@@ -74,7 +74,8 @@ public class LoadSkillTool implements Tool {
                     absent.add(t);
                 }
             }
-            List<Object> narrow = (List<Object>) s.extra.computeIfAbsent("tool_narrowing", k -> new ArrayList<Object>());
+            List<Object> narrow = (List<Object>) s.extra.computeIfAbsent(
+                    "tool_narrowing", k -> new ArrayList<Object>());
             narrow.add(new ArrayList<>(present));
             out.append("allowed-tools 收窄本次可用工具为：").append(present).append('\n');
             if (!absent.isEmpty()) {

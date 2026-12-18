@@ -145,15 +145,15 @@ public class AgentSession {
     public volatile long cacheHitTokens = 0;
     public volatile long cacheMissTokens = 0;
     public volatile long compactionCalls = 0;
-    public volatile double cost = 0;
-    public volatile double childCost = 0;
+    public volatile java.math.BigDecimal cost = java.math.BigDecimal.ZERO;
+    public volatile java.math.BigDecimal childCost = java.math.BigDecimal.ZERO;
     /** 累计金额的计价币种；跨币种计费时记 MIXED。历史轨迹未记币种的按单价表 legacy 口径兜底。 */
     public volatile String costCurrency = null;
     /** auto 路由下本轮实际使用的模型，供计价摘要与展示引用；固定模型时与 modelName 相同。 */
     public volatile String lastModelUsed = null;
     /** 分币种自付金额，供 MIXED 会话折算展示；恢复历史会话时按轨迹币种回填。 */
-    public volatile double costUsd = 0;
-    public volatile double costCny = 0;
+    public volatile java.math.BigDecimal costUsd = java.math.BigDecimal.ZERO;
+    public volatile java.math.BigDecimal costCny = java.math.BigDecimal.ZERO;
     public volatile boolean usageMeasured = false;
 
     public volatile long activeMs = 0;
@@ -173,7 +173,7 @@ public class AgentSession {
     public volatile String memberName;
     public final List<String> owns = Collections.synchronizedList(new ArrayList<>());
 
-    public volatile double hardCost = -1;
+    public volatile java.math.BigDecimal hardCost = java.math.BigDecimal.ONE.negate();
     public volatile long activeSoftMs = -1;
     public volatile long activeHardMs = -1;
     /** 最近一次整元提醒的整数金额（元），避免同一整数重复提醒。 */
@@ -259,8 +259,8 @@ public class AgentSession {
         return System.currentTimeMillis() - createdAt;
     }
 
-    public double totalCost() {
-        return cost + childCost;
+    public java.math.BigDecimal totalCost() {
+        return cost.add(childCost);
     }
 
     public Object fileLock(String path) {
@@ -402,7 +402,8 @@ public class AgentSession {
         public volatile String decision;
         public volatile String by;
         public volatile String userReason;
-        public final java.util.concurrent.CompletableFuture<Boolean> future = new java.util.concurrent.CompletableFuture<>();
+        public final java.util.concurrent.CompletableFuture<Boolean> future =
+                new java.util.concurrent.CompletableFuture<>();
     }
 
     /** 结构化提问：阻塞在 Agent 工具里，客户端作答后 future 带回逐题答案。 */
@@ -417,7 +418,8 @@ public class AgentSession {
         public volatile String by;
         public volatile List<Map<String, Object>> answers = List.of();
         public volatile String note;
-        public final java.util.concurrent.CompletableFuture<List<Map<String, Object>>> future = new java.util.concurrent.CompletableFuture<>();
+        public final java.util.concurrent.CompletableFuture<List<Map<String, Object>>> future =
+                new java.util.concurrent.CompletableFuture<>();
     }
 
     public static final class SubAgentTask {

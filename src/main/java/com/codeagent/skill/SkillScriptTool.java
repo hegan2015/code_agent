@@ -5,6 +5,8 @@ import com.codeagent.tool.ToolContext;
 import com.codeagent.tool.ToolResult;
 import com.codeagent.util.Json;
 
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -17,6 +19,10 @@ import java.util.concurrent.TimeUnit;
  * 仍经唯一 ToolExecutor，无旁路。
  */
 public class SkillScriptTool implements Tool {
+
+    private static final long DEFAULT_TIMEOUT_MS = 30_000L;
+    private static final int OUTPUT_CAP = 30_000;
+    private static final long DRAIN_JOIN_MS = 1_000L;
 
     private final String qualifiedName;
     private final Map<String, Object> definition;
@@ -58,7 +64,7 @@ public class SkillScriptTool implements Tool {
         if (ex instanceof Map<?, ?> m && m.get("timeout_ms") instanceof Number n) {
             return n.longValue();
         }
-        return 30_000;
+        return DEFAULT_TIMEOUT_MS;
     }
 
     @Override
@@ -100,14 +106,22 @@ public class SkillScriptTool implements Tool {
             pb.environment().keySet().retainAll(List.of("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"));
             pb.environment().put("PATH", System.getenv("PATH"));
             Process p = pb.start();
+            CappedSink outSink = new CappedSink();
+            CappedSink errSink = new CappedSink();
+            Thread outDrain = drain(p.getInputStream(), outSink, "skill-script-out");
+            Thread errDrain = drain(p.getErrorStream(), errSink, "skill-script-err");
             boolean ok = p.waitFor(timeoutMs(), TimeUnit.MILLISECONDS);
             if (!ok) {
                 p.descendants().forEach(ProcessHandle::destroyForcibly);
                 p.destroyForcibly();
+                joinQuietly(outDrain);
+                joinQuietly(errDrain);
                 return ToolResult.fail("技能脚本超时（" + timeoutMs() + "ms）已终止：" + rel);
             }
-            String out = cap(new String(p.getInputStream().readAllBytes()));
-            String err = cap(new String(p.getErrorStream().readAllBytes()));
+            joinQuietly(outDrain);
+            joinQuietly(errDrain);
+            String out = outSink.text();
+            String err = errSink.text();
             String body = "exit_code=" + p.exitValue() + "\n" + out + (err.isBlank() ? "" : "\n--- stderr ---\n" + err);
             return p.exitValue() == 0 ? ToolResult.ok(body) : ToolResult.fail(body);
         } catch (Exception e) {
@@ -115,7 +129,47 @@ public class SkillScriptTool implements Tool {
         }
     }
 
-    private String cap(String s) {
-        return s.length() <= 30_000 ? s : s.substring(0, 30_000) + "\n[已截断，原长度 " + s.length() + "]";
+    private static Thread drain(InputStream in, CappedSink sink, String name) {
+        Thread t = Thread.ofPlatform().daemon().name(name).unstarted(() -> {
+            try (InputStream s = in) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = s.read(buf)) > 0) {
+                    sink.append(buf, n);
+                }
+            } catch (Exception ignored) {
+                // 进程被销毁或流关闭时停止读取，已收集的部分仍作为排障证据
+            }
+        });
+        t.start();
+        return t;
+    }
+
+    private static void joinQuietly(Thread t) {
+        try {
+            t.join(DRAIN_JOIN_MS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+
+    /** 有界输出收集：只保留上限内的字节，避免脚本大量输出撑爆内存。 */
+    private static final class CappedSink {
+        private final StringBuilder head = new StringBuilder();
+        private long total;
+
+        synchronized void append(byte[] buf, int len) {
+            total += len;
+            if (head.length() < OUTPUT_CAP) {
+                int take = Math.min(len, OUTPUT_CAP - head.length());
+                head.append(new String(buf, 0, take, StandardCharsets.UTF_8));
+            }
+        }
+
+        synchronized String text() {
+            String kept = head.toString();
+            return total <= OUTPUT_CAP ? kept : kept + "\n[已截断，原长度 " + total + "]";
+        }
     }
 }

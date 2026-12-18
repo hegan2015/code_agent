@@ -39,7 +39,8 @@ public class TurnPlanTool implements Tool {
                         + "QUESTION 用能直接定性的现有证据回答并标注证据档即可收口；"
                         + "只有结论取决于运行时值/分支，或用户要求 VERIFY 时，evidence_plan 才安排运行时测量。",
                 Schemas.props(
-                        "kind", Schemas.prop("string", "LOCATE | QUESTION | VERIFY | ANALYZE | EDIT | COMMIT | REPORT | OTHER"),
+                        "kind", Schemas.prop("string",
+                                "LOCATE | QUESTION | VERIFY | ANALYZE | EDIT | COMMIT | REPORT | OTHER"),
                         "goal", Schemas.prop("string", "用户真正要判定的问题（一句话）"),
                         "evidence_plan", evidence,
                         "write_needed", Schemas.prop("boolean", "本轮是否需要改文件；只读回答填 false")),

@@ -29,6 +29,7 @@ class ToolExecutorIdempotencyTest {
     Path tmp;
 
     private final AtomicInteger runs = new AtomicInteger();
+    private final java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
 
     private Tool tool(long timeoutMs) {
         return new Tool() {
@@ -58,7 +59,7 @@ class ToolExecutorIdempotencyTest {
                 int n = runs.incrementAndGet();
                 if (timeoutMs > 0) {
                     try {
-                        Thread.sleep(500);
+                        release.await(500, java.util.concurrent.TimeUnit.MILLISECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -142,6 +143,7 @@ class ToolExecutorIdempotencyTest {
         AgentSession s = new AgentSession("s_idem3", tmp, "local-stub");
         ToolContext ctx = new ToolContext(s, tmp, List.of());
         ToolResult r = ex.execute(s, ctx, call("slow_1"), 1, null);
+        release.countDown();
         assertFalse(r.ok);
         assertTrue(r.text.contains("结果未知"), r.text);
         assertTrue(s.unknownToolCalls.contains("slow_1"));

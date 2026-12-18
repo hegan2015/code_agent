@@ -673,7 +673,8 @@ public final class TimelineProjector {
             case "failure_hint" -> {
                 Map<String, Object> b = noticeBlock("warning", event, p, ts, seq, "warn");
                 b.put("title", "同一错误连续出现");
-                b.put("message", str(p.get("tool")) + (num(p.get("round")) > 0 ? " · 第 " + num(p.get("round")) + " 轮" : ""));
+                String roundSuffix = num(p.get("round")) > 0 ? " · 第 " + num(p.get("round")) + " 轮" : "";
+                b.put("message", str(p.get("tool")) + roundSuffix);
                 b.put("important", true);
                 put(b, upserts);
             }

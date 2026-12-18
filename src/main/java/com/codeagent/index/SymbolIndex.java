@@ -35,12 +35,14 @@ public class SymbolIndex {
             "if", "for", "while", "switch", "catch", "return", "new", "synchronized",
             "do", "else", "try", "throw", "assert", "yield", "case", "super", "this");
 
-    private static final Pattern JAVA_TYPE = Pattern.compile("(?<!@)\\b(class|interface|enum|record)\\s+([A-Za-z_$][\\w$]*)");
+    private static final Pattern JAVA_TYPE = Pattern.compile(
+            "(?<!@)\\b(class|interface|enum|record)\\s+([A-Za-z_$][\\w$]*)");
     private static final Pattern JAVA_METHOD = Pattern.compile(
             "^\\s*(?:(?:public|protected|private|static|final|abstract|synchronized|native|default|strictfp)\\s+)*"
                     + "(?:<[^(){};]*?>\\s*)?"
                     + "([A-Za-z_$][\\w$.]*(?:\\s*<[^(){};]*>)?(?:\\s*\\[\\])*)\\s+([A-Za-z_$][\\w$]*)\\s*\\(");
-    private static final Pattern JAVA_CTOR = Pattern.compile("^\\s*(?:public|protected|private)\\s+([A-Z][\\w$]*)\\s*\\(");
+    private static final Pattern JAVA_CTOR = Pattern.compile(
+            "^\\s*(?:public|protected|private)\\s+([A-Z][\\w$]*)\\s*\\(");
 
     private static final Pattern JS_TYPE = Pattern.compile("\\b(class|interface|enum)\\s+([A-Za-z_$][\\w$]*)");
     private static final Pattern TS_TYPE = Pattern.compile("\\btype\\s+([A-Za-z_$][\\w$]*)\\s*=");
@@ -50,18 +52,26 @@ public class SymbolIndex {
                     + "(?:function\\b|\\([^)]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)");
 
     private static final Pattern PY_TYPE = Pattern.compile("^\\s*class\\s+([A-Za-z_]\\w*)\\s*[:(]", Pattern.MULTILINE);
-    private static final Pattern PY_DEF = Pattern.compile("^\\s*(?:async\\s+)?def\\s+([A-Za-z_]\\w*)\\s*\\(", Pattern.MULTILINE);
+    private static final Pattern PY_DEF = Pattern.compile(
+            "^\\s*(?:async\\s+)?def\\s+([A-Za-z_]\\w*)\\s*\\(", Pattern.MULTILINE);
 
-    private static final Pattern GO_FUNC = Pattern.compile("^\\s*func\\s+(?:\\([^)]*\\)\\s*)?([A-Za-z_]\\w*)\\s*\\(", Pattern.MULTILINE);
-    private static final Pattern GO_TYPE = Pattern.compile("^\\s*type\\s+([A-Za-z_]\\w*)\\s+(struct|interface)\\b", Pattern.MULTILINE);
+    private static final Pattern GO_FUNC = Pattern.compile(
+            "^\\s*func\\s+(?:\\([^)]*\\)\\s*)?([A-Za-z_]\\w*)\\s*\\(", Pattern.MULTILINE);
+    private static final Pattern GO_TYPE = Pattern.compile(
+            "^\\s*type\\s+([A-Za-z_]\\w*)\\s+(struct|interface)\\b", Pattern.MULTILINE);
 
-    private static final Pattern RS_FN = Pattern.compile("^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:unsafe\\s+)?fn\\s+([A-Za-z_]\\w*)", Pattern.MULTILINE);
-    private static final Pattern RS_TYPE = Pattern.compile("^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(struct|enum|trait)\\s+([A-Za-z_]\\w*)", Pattern.MULTILINE);
+    private static final Pattern RS_FN = Pattern.compile(
+            "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:unsafe\\s+)?fn\\s+([A-Za-z_]\\w*)",
+            Pattern.MULTILINE);
+    private static final Pattern RS_TYPE = Pattern.compile(
+            "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(struct|enum|trait)\\s+([A-Za-z_]\\w*)",
+            Pattern.MULTILINE);
 
     private static final Pattern KT_FUN = Pattern.compile("\\bfun\\s+(?:<[^>]*>\\s*)?([A-Za-z_]\\w*)\\s*\\(");
     private static final Pattern KT_TYPE = Pattern.compile("\\b(class|interface|object)\\s+([A-Za-z_]\\w*)");
 
-    private static final Pattern C_TYPE = Pattern.compile("^\\s*(?:class|struct|enum)\\s+([A-Za-z_]\\w*)", Pattern.MULTILINE);
+    private static final Pattern C_TYPE = Pattern.compile(
+            "^\\s*(?:class|struct|enum)\\s+([A-Za-z_]\\w*)", Pattern.MULTILINE);
     /** C/C++ 函数/方法定义：返回类型可选、支持 Foo::bar 限定名、const/noexcept/override 与构造函数初始化列表。 */
     private static final Pattern C_FUNC = Pattern.compile(
             "(?m)^[ \\t]*(?!#)(?:[A-Za-z_][\\w:<>,*& \\t]*?[ \\t*&]+)?"

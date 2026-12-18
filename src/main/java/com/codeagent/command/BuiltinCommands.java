@@ -355,7 +355,8 @@ public class BuiltinCommands {
         return Command.Result.fail("未知操作：" + action + "。用法：/root add|remove <路径>");
     }
 
-    private Command.Result memoryCmd(AgentSession s, String args, boolean confirmed) {        String scope = args == null || args.isBlank() ? "both" : args.trim();
+    private Command.Result memoryCmd(AgentSession s, String args, boolean confirmed) {
+        String scope = args == null || args.isBlank() ? "both" : args.trim();
         StringBuilder sb = new StringBuilder();
         if (!"project".equals(scope)) {
             sb.append("== 用户级 ").append(memory.userDir()).append(" ==\n")
@@ -521,15 +522,16 @@ public class BuiltinCommands {
                 "memory", b.memory(), "messages", b.messages()));
         m.put("window_percent", String.format("%.1f%%", b.percent()));
         List<Map<String, Object>> ledger = (List<Map<String, Object>>) s.extra.getOrDefault("cost_ledger", List.of());
-        double compactionCost = 0;
-        double turnCost = 0;
+        java.math.BigDecimal compactionCost = java.math.BigDecimal.ZERO;
+        java.math.BigDecimal turnCost = java.math.BigDecimal.ZERO;
         synchronized (ledger) {
             for (Map<String, Object> e : ledger) {
-                double v = e.get("cost") instanceof Number n ? n.doubleValue() : 0;
+                java.math.BigDecimal v = com.codeagent.util.Money.of(
+                        e.get("cost"), java.math.BigDecimal.ZERO);
                 if ("compaction".equals(e.get("kind"))) {
-                    compactionCost += v;
+                    compactionCost = compactionCost.add(v);
                 } else {
-                    turnCost += v;
+                    turnCost = turnCost.add(v);
                 }
             }
         }
@@ -546,11 +548,13 @@ public class BuiltinCommands {
         m.put("cost_basis", pricing.describe(lookupModel(s)));
         m.put("subagent_tokens", s.extra.getOrDefault("subagent_tokens", "无子会话"));
         Map<String, Object> gate = new LinkedHashMap<>();
+        boolean hardPositive = com.codeagent.util.Money.positive(s.hardCost);
         gate.put("hard", s.hardCost);
         gate.put("remind_yuan", s.costRemindedYuan);
-        gate.put("effective", l.price() != null && s.hardCost > 0);
-        gate.put("reason", l.price() == null ? "无单价，金额闸未生效" : s.hardCost <= 0 ? "未配置硬闸阈值（默认关闭，仅整元提醒）" : "生效");
-        gate.put("headroom", s.hardCost > 0 ? s.hardCost - cost.gateAmount(s) : null);
+        gate.put("effective", l.price() != null && hardPositive);
+        gate.put("reason", l.price() == null ? "无单价，金额闸未生效"
+                : !hardPositive ? "未配置硬闸阈值（默认关闭，仅整元提醒）" : "生效");
+        gate.put("headroom", hardPositive ? s.hardCost.subtract(cost.gateAmount(s)) : null);
         m.put("cost_gate", gate);
         m.put("active_time", guard.timeReport(s));
         m.put("elapsed_time_ms", s.elapsedMillis());
@@ -573,16 +577,18 @@ public class BuiltinCommands {
         if (l.price() == null || !l.price().cacheConfigured()) {
             sb.append("缓存节省估算：未配缓存价，无法估算\n");
         } else {
-            double saved = s.cacheHitTokens * (l.price().input() - l.price().inputCacheHit()) / 1_000_000d;
-            double savedRounded = Math.round(saved * 1_000_000d) / 1_000_000d;
+            java.math.BigDecimal saved = com.codeagent.util.Money.perMillion(
+                    l.price().input().subtract(l.price().inputCacheHit()), s.cacheHitTokens);
+            java.math.BigDecimal savedRounded = com.codeagent.util.Money.round(saved, 6);
             String priceCur = l.currency() == null ? "" : l.currency();
             if ("USD".equalsIgnoreCase(priceCur)) {
-                double fx = pricing.fxUsdCny();
-                if (fx > 0) {
-                    double cny = Math.round(saved * fx * 1_000_000d) / 1_000_000d;
+                java.math.BigDecimal fx = pricing.fxUsdCny();
+                if (com.codeagent.util.Money.positive(fx)) {
+                    java.math.BigDecimal cny = com.codeagent.util.Money.round(
+                            com.codeagent.util.Money.multiply(saved, fx), 6);
                     sb.append("缓存节省估算：≈").append(cny).append(" CNY（按命中 ").append(s.cacheHitTokens)
                             .append(" tokens × (input − input_cache_hit) 单价估算，原币 ").append(savedRounded)
-                            .append(" USD × fx ").append(fx).append("）\n");
+                            .append(" USD × fx ").append(com.codeagent.util.Money.plain(fx)).append("）\n");
                 } else {
                     sb.append("缓存节省估算：").append(savedRounded)
                             .append(" USD（未配 fx_usd_cny，无法折算 ≈CNY；按命中 tokens × (input − input_cache_hit) 单价估算）\n");
@@ -599,17 +605,19 @@ public class BuiltinCommands {
         String cur = (String) m.get("currency");
         String displayCur = (String) m.get("display_currency");
         Object displayTotal = m.get("display_cost_total");
-        if (Boolean.TRUE.equals(m.get("display_converted")) && displayTotal instanceof Number dn) {
-            sb.append("金额：≈").append(dn.doubleValue()).append(' ').append(displayCur)
-                    .append("（含子会话归集 ").append(s.childCost).append("；")
+        java.math.BigDecimal displayAmount = com.codeagent.util.Money.of(displayTotal);
+        if (Boolean.TRUE.equals(m.get("display_converted")) && displayAmount != null) {
+            sb.append("金额：≈").append(com.codeagent.util.Money.plain(displayAmount)).append(' ').append(displayCur)
+                    .append("（含子会话归集 ").append(com.codeagent.util.Money.plain(s.childCost)).append("；")
                     .append(m.get("display_basis")).append("）");
         } else if (displayTotal == null && "MIXED".equals(cur)) {
             sb.append("金额：混合币种，无法折算为单一金额（")
                     .append(m.get("display_basis")).append("；原始累加 ")
-                    .append(s.totalCost()).append("）");
-        } else if (l.price() != null || s.totalCost() > 0) {
-            sb.append("金额：").append(s.totalCost()).append(cur == null ? "" : " " + cur)
-                    .append("（含子会话归集 ").append(s.childCost).append("）");
+                    .append(com.codeagent.util.Money.plain(s.totalCost())).append("）");
+        } else if (l.price() != null || com.codeagent.util.Money.positive(s.totalCost())) {
+            sb.append("金额：").append(com.codeagent.util.Money.plain(s.totalCost()))
+                    .append(cur == null ? "" : " " + cur)
+                    .append("（含子会话归集 ").append(com.codeagent.util.Money.plain(s.childCost)).append("）");
         } else {
             sb.append("金额：未配置单价，无法折算（不是 0）");
         }

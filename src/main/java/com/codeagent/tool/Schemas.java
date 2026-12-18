@@ -4,6 +4,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+/** 工具 JSON Schema 构建辅助：统一 name/description/parameters 结构。 */
 public final class Schemas {
 
     private Schemas() {

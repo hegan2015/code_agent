@@ -2,8 +2,10 @@ package com.codeagent.context;
 
 import com.codeagent.config.AppProps;
 import com.codeagent.util.Json;
+import com.codeagent.util.Money;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
@@ -17,7 +19,12 @@ import java.util.Map;
 @Component
 public class PricingTable {
 
-    public record Price(double input, double inputCacheHit, double output, boolean cacheConfigured) {
+    public record Price(BigDecimal input, BigDecimal inputCacheHit, BigDecimal output, boolean cacheConfigured) {
+        public Price {
+            input = Money.safe(input);
+            inputCacheHit = Money.safe(inputCacheHit);
+            output = Money.safe(output);
+        }
     }
 
     public record Lookup(Price price, String currency, String warning, boolean stale) {
@@ -55,12 +62,12 @@ public class PricingTable {
             return new Lookup(null, currency, "单价表无模型 " + model + "，无法折算金额；金额闸未生效", false);
         }
         Map<String, Object> m = (Map<String, Object>) raw;
-        Double in = num(m.get("input"));
-        Double out = num(m.get("output"));
+        BigDecimal in = num(m.get("input"));
+        BigDecimal out = num(m.get("output"));
         if (in == null || out == null) {
             return new Lookup(null, currency, "模型 " + model + " 的 input/output 单价缺失或非法；金额闸未生效", false);
         }
-        Double hit = num(m.get("input_cache_hit"));
+        BigDecimal hit = num(m.get("input_cache_hit"));
         boolean stale = false;
         String warning = null;
         Object fetched = root.get("fetched_at");
@@ -102,31 +109,21 @@ public class PricingTable {
     }
 
     /** 历史 USD 金额的展示折算汇率；未声明返回 0（不做折算，不猜汇率）。 */
-    public double fxUsdCny() {
+    public BigDecimal fxUsdCny() {
         Path f = file();
         if (!Files.exists(f)) {
-            return 0;
+            return Money.ZERO;
         }
         try {
-            Double v = num(Json.readMap(Files.readString(f)).get("fx_usd_cny"));
-            return v != null && v > 0 ? v : 0;
+            BigDecimal v = num(Json.readMap(Files.readString(f)).get("fx_usd_cny"));
+            return v != null && v.signum() > 0 ? v : Money.ZERO;
         } catch (Exception e) {
-            return 0;
+            return Money.ZERO;
         }
     }
 
-    private Double num(Object o) {
-        if (o instanceof Number n) {
-            return n.doubleValue();
-        }
-        if (o instanceof String s) {
-            try {
-                return Double.parseDouble(s.trim());
-            } catch (NumberFormatException e) {
-                return null;
-            }
-        }
-        return null;
+    private BigDecimal num(Object o) {
+        return Money.of(o);
     }
 
     public Map<String, Object> describe(String model) {

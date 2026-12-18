@@ -379,15 +379,15 @@ class SymbolIndexTest {
         write("src/demo/A.java", "class A {\n    void first() {}\n}\n");
         assertTrue(index.find(temp, "first", 5).stream().anyMatch(s -> s.name().equals("first")));
         write("src/demo/B.java", "class B {\n    void secondMarker() {}\n}\n");
-        long deadline = System.currentTimeMillis() + 8000;
-        boolean found = false;
-        while (System.currentTimeMillis() < deadline && !found) {
-            found = index.find(temp, "secondMarker", 5).stream().anyMatch(s -> s.name().equals("secondMarker"));
-            if (!found) {
-                Thread.sleep(100);
-            }
-        }
-        assertTrue(found, "新增文件后符号索引应在 TTL 内立即可见");
+        java.util.concurrent.atomic.AtomicBoolean found = new java.util.concurrent.atomic.AtomicBoolean();
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(8))
+                .pollInterval(java.time.Duration.ofMillis(100))
+                .until(() -> {
+                    found.set(index.find(temp, "secondMarker", 5).stream()
+                            .anyMatch(s -> s.name().equals("secondMarker")));
+                    return found.get();
+                });
+        assertTrue(found.get(), "新增文件后符号索引应在 TTL 内立即可见");
     }
 
     @Test

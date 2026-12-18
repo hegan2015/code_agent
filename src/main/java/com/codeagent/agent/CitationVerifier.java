@@ -22,7 +22,8 @@ import java.util.regex.Pattern;
 final class CitationVerifier {
 
     private static final Pattern CITATION_PATTERN = Pattern.compile(
-            "([A-Za-z0-9_./\\-]+\\.(?:java|kt|py|js|ts|tsx|jsx|go|rs|c|cc|cpp|h|md|json|ya?ml|xml|sh|properties|html|css))"
+            "([A-Za-z0-9_./\\-]+\\.(?:java|kt|py|js|ts|tsx|jsx|go|rs|c|cc|cpp|h|md|json|ya?ml"
+                    + "|xml|sh|properties|html|css))"
                     + "(?::(\\d{1,6})|#L(\\d{1,6}))?(?![A-Za-z0-9_])");
     private static final int MAX_CITATIONS = 20;
     /** 证据锚点条目：`path:line #8位hex`（或 `path:line #?`，哈希不可用）。 */

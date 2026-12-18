@@ -21,7 +21,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
  * 团队运行态与消息总线（详细设计 §12.4 / §12.6）。
@@ -40,7 +39,7 @@ public class TeamRunner {
     private final ObjectProvider<com.codeagent.agent.AgentLoop> loop;
     /** 可选：父会话 auto 时给 default 成员按职责显式选具体模型，避免成员会话拿到虚拟模型名 AUTO。 */
     private volatile ModelRouter router;
-    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService pool = com.codeagent.util.Threads.virtual("team-run");
 
     private final Map<String, TeamLoader.Team> teams = new ConcurrentHashMap<>();
     private final Map<String, Map<String, AgentSession>> members = new ConcurrentHashMap<>();
@@ -255,18 +254,21 @@ public class TeamRunner {
             return;
         }
         long tokens = 0;
-        double money = 0;
+        java.math.BigDecimal money = java.math.BigDecimal.ZERO;
         long active = 0;
         for (AgentSession s : members.get(teamId).values()) {
             tokens += s.promptTokens + s.completionTokens;
-            money += s.totalCost();
+            money = money.add(s.totalCost());
             active += s.activeMillis();
         }
         String why = null;
+        java.math.BigDecimal costBudget = def.limits().totalCostBudget();
         if (def.limits().totalTokenBudget() > 0 && tokens >= def.limits().totalTokenBudget()) {
             why = "团队总 token " + tokens + " 触硬闸 " + def.limits().totalTokenBudget();
-        } else if (def.limits().totalCostBudget() > 0 && money >= def.limits().totalCostBudget()) {
-            why = "团队总金额 " + money + " 触硬闸 " + def.limits().totalCostBudget();
+        } else if (com.codeagent.util.Money.positive(costBudget)
+                && money.compareTo(costBudget) >= 0) {
+            why = "团队总金额 " + com.codeagent.util.Money.plain(money) + " 触硬闸 "
+                    + com.codeagent.util.Money.plain(costBudget);
         } else if (def.limits().totalWallClockMinutes() > 0
                 && active >= def.limits().totalWallClockMinutes() * 60_000L) {
             why = "团队活跃时长 " + active + "ms 触硬闸 " + def.limits().totalWallClockMinutes() + " 分钟";
@@ -291,7 +293,7 @@ public class TeamRunner {
         Map<String, AgentEventListener> watchers = budgetWatchers.remove(teamId);
         List<Map<String, Object>> summary = new ArrayList<>();
         long tokens = 0;
-        double money = 0;
+        java.math.BigDecimal money = java.math.BigDecimal.ZERO;
         for (Map.Entry<String, AgentSession> e : members.get(teamId).entrySet()) {
             AgentSession s = e.getValue();
             s.interruptRequested.set(true);
@@ -307,7 +309,7 @@ public class TeamRunner {
             row.put("owns", s.owns);
             summary.add(row);
             tokens += s.promptTokens + s.completionTokens;
-            money += s.totalCost();
+            money = money.add(s.totalCost());
         }
         out.put("members", summary);
         out.put("total_tokens", tokens);
@@ -322,7 +324,7 @@ public class TeamRunner {
                     "stop_reason", StopReason.team_terminated.name(), "team_summary", out));
             AgentSession parent = sessions.all().stream().filter(x -> x.id.equals(parentId)).findFirst().orElse(null);
             if (parent != null) {
-                parent.childCost += money;
+                parent.childCost = parent.childCost.add(money);
                 sessions.deliverReceipt(parent, "[团队 " + teamId + " 汇总]\n" + com.codeagent.util.Json.write(out));
             }
         }

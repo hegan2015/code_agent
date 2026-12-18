@@ -174,10 +174,10 @@ public class ModelCatalog {
             out.add(m);
         }
         /* 设置面板与模型选择器统一按便宜到贵：输入+输出单价之和；无单价的排最后，同价保持声明顺序。 */
-        out.sort(java.util.Comparator.comparingDouble(m -> {
+        out.sort(java.util.Comparator.comparing((Map<String, Object> m) -> {
             com.codeagent.context.PricingTable.Lookup l = pricing.lookup(String.valueOf(m.get("name")));
-            return l.price() == null ? Double.MAX_VALUE : l.price().input() + l.price().output();
-        }));
+            return l.price() == null ? null : l.price().input().add(l.price().output());
+        }, java.util.Comparator.nullsLast(java.util.Comparator.naturalOrder())));
         return out;
     }
 
@@ -187,7 +187,8 @@ public class ModelCatalog {
         return o instanceof Map<?, ?> m ? new LinkedHashMap<>((Map<String, Object>) m) : new LinkedHashMap<>();
     }
 
-    private static final java.util.regex.Pattern NAME = java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
+    private static final java.util.regex.Pattern NAME =
+            java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,63}");
     private static final java.util.regex.Pattern ENV = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
 
     /** 新增/更新自定义模型（写用户级 settings.json）。密钥不入界面，只声明环境变量名或落盘文件。 */

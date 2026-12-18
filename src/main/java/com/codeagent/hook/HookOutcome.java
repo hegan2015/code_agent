@@ -1,5 +1,6 @@
 package com.codeagent.hook;
 
+/** Hook 执行结果：是否拦截、原因、来源以及需追加给模型的上下文。 */
 public record HookOutcome(boolean blocked, String reason, String source, String additionalContext) {
 
     public static HookOutcome pass() {

@@ -7,9 +7,11 @@ import com.codeagent.error.ErrorCode;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.llm.ChatModel;
 import com.codeagent.llm.ChatResponse;
+import com.codeagent.util.Money;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -17,6 +19,7 @@ import java.util.Map;
 final class TurnBudgetGuard {
 
     private static final Logger log = LoggerFactory.getLogger(TurnBudgetGuard.class);
+    private static final int EVENT_SCALE = 6;
 
     private final AppProps props;
     private final CostAccountant cost;
@@ -34,14 +37,18 @@ final class TurnBudgetGuard {
         if (s.toolsWithdrawn) {
             return;
         }
-        double hard = s.hardCost > 0 ? s.hardCost : props.getSessionHardCost();
-        if (hard > 0 && cost.gateAmount(s) >= hard) {
+        BigDecimal hard = effectiveHardCost(s);
+        if (Money.positive(hard) && cost.gateAmount(s).compareTo(hard) >= 0) {
             error(t.out, ErrorCode.E_COST_BUDGET_EXCEEDED,
-                    "累计金额已触硬闸 " + hard + "（调用前检查），已摘工具强制收敛。可调闸或新开会话。");
+                    "累计金额已触硬闸 " + Money.plain(hard) + "（调用前检查），已摘工具强制收敛。可调闸或新开会话。");
             s.toolsWithdrawn = true;
             s.history.add(ChatMessage.user(SystemPrompts.CONVERGE));
             t.reason = StopReason.cost_exceeded;
         }
+    }
+
+    private BigDecimal effectiveHardCost(AgentSession s) {
+        return Money.positive(s.hardCost) ? s.hardCost : Money.safe(props.getSessionHardCost());
     }
 
     /**
@@ -53,19 +60,21 @@ final class TurnBudgetGuard {
         if (s.toolsWithdrawn || !t.workTurn() || Boolean.TRUE.equals(s.extra.get("turn_budget_exempt"))) {
             return;
         }
-        double softCost = props.getTurnSoftCost();
+        BigDecimal softCost = Money.safe(props.getTurnSoftCost());
         int softRounds = props.getTurnSoftRounds();
         long softTokens = props.getTurnSoftTokens();
-        double spentCost = Math.max(0, cost.gateAmount(s) - t.turnStartCost);
+        BigDecimal spentRaw = cost.gateAmount(s).subtract(t.turnStartCost);
+        BigDecimal spentCost = spentRaw.signum() < 0 ? Money.ZERO : spentRaw;
         long spentTokens = Math.max(0, (s.promptTokens - t.startPrompt)
                 + (s.completionTokens - t.startCompletion));
-        boolean costOn = softCost > 0;
+        boolean costOn = Money.positive(softCost);
         boolean roundsOn = softRounds > 0;
         boolean tokensOn = softTokens > 0;
-        boolean full = (costOn && spentCost >= softCost)
+        boolean full = (costOn && spentCost.compareTo(softCost) >= 0)
                 || (roundsOn && t.turnRounds >= softRounds)
                 || (tokensOn && spentTokens >= softTokens);
-        boolean half = (costOn && spentCost >= softCost / 2d)
+        BigDecimal twiceSpent = spentCost.multiply(BigDecimal.valueOf(2));
+        boolean half = (costOn && twiceSpent.compareTo(softCost) >= 0)
                 || (roundsOn && t.turnRounds >= Math.max(1, softRounds / 2))
                 || (tokensOn && spentTokens >= softTokens / 2d);
         if (full && !t.turnSoftFullWarned) {
@@ -85,12 +94,12 @@ final class TurnBudgetGuard {
         }
     }
 
-    private void emitTurnBudget(TurnState t, String level, double spentCost, long spentTokens,
-                                double softCost, int softRounds, long softTokensLimit) {
+    private void emitTurnBudget(TurnState t, String level, BigDecimal spentCost, long spentTokens,
+                                BigDecimal softCost, int softRounds, long softTokensLimit) {
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("level", level);
         ev.put("round", t.turnRounds);
-        ev.put("spent_cost", Math.round(spentCost * 1_000_000d) / 1_000_000d);
+        ev.put("spent_cost", Money.round(spentCost, EVENT_SCALE));
         ev.put("spent_tokens", spentTokens);
         ev.put("soft_cost", softCost);
         ev.put("soft_rounds", softRounds);
@@ -120,14 +129,14 @@ final class TurnBudgetGuard {
         Map<String, Object> ep = new LinkedHashMap<>();
         ep.put("round", t.turnRounds);
         ep.put("priced", est.priced());
-        ep.put("amount", Math.round(est.amount() * 1_000_000d) / 1_000_000d);
+        ep.put("amount", Money.round(est.amount(), EVENT_SCALE));
         ep.put("currency", est.currency());
         ep.put("hit_rate", est.hitRate());
         ep.put("assumed_output_tokens", est.assumedOutputTokens());
         ep.put("occupancy_tokens", occupancy);
         ep.put("spent", cost.gateAmount(s));
-        double hard = s.hardCost > 0 ? s.hardCost : props.getSessionHardCost();
-        if (hard > 0) {
+        BigDecimal hard = effectiveHardCost(s);
+        if (Money.positive(hard)) {
             ep.put("hard", hard);
         }
         if (est.warning() != null) {

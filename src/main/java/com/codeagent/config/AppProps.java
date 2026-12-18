@@ -2,6 +2,7 @@ package com.codeagent.config;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+/** codeagent.* 配置属性绑定：路径、模型、上下文压缩、预算、超时与各类开关。 */
 @ConfigurationProperties(prefix = "codeagent")
 public class AppProps {
 
@@ -39,14 +40,14 @@ public class AppProps {
     private int maxWorktrees = 5;
     private int maxSubagents = 5;
     private int maxSubagentDepth = 2;
-    private double sessionHardCost = -1;
+    private java.math.BigDecimal sessionHardCost = new java.math.BigDecimal("-1");
     private boolean headless = false;
     private String defaultMode = "ASK";
     /** ASK 模式下工作区内 L1 写入（可回滚的文件改动）是否免询问；false 恢复逐条询问。 */
     private boolean autoAllowLocalWrites = true;
     private String pricingFile = "";
     /** 单轮软预算（CNY，0=关闭）：过半提示收敛，到顶按 turnStopTools 决定是否摘工具。 */
-    private double turnSoftCost = 5.0;
+    private java.math.BigDecimal turnSoftCost = new java.math.BigDecimal("5.0");
     /** 单轮软预算（轮次，0=关闭）。 */
     private int turnSoftRounds = 50;
     /** 单轮软预算（累计 token，0=关闭）。 */
@@ -296,11 +297,11 @@ public class AppProps {
         this.maxSubagentDepth = v;
     }
 
-    public double getSessionHardCost() {
+    public java.math.BigDecimal getSessionHardCost() {
         return sessionHardCost;
     }
 
-    public void setSessionHardCost(double v) {
+    public void setSessionHardCost(java.math.BigDecimal v) {
         this.sessionHardCost = v;
     }
 
@@ -337,11 +338,11 @@ public class AppProps {
         this.pricingFile = v;
     }
 
-    public double getTurnSoftCost() {
+    public java.math.BigDecimal getTurnSoftCost() {
         return turnSoftCost;
     }
 
-    public void setTurnSoftCost(double v) {
+    public void setTurnSoftCost(java.math.BigDecimal v) {
         this.turnSoftCost = v;
     }
 

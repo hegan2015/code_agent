@@ -13,10 +13,12 @@ public final class FailureTriage {
     }
 
     private static final Pattern COMMAND_NOT_FOUND = Pattern.compile(
-            "(?is)command not found|no such file or directory[^\\n]*(?:command|exec|spawn)|not recognized as an internal"
+            "(?is)command not found|no such file or directory[^\\n]*(?:command|exec|spawn)"
+                    + "|not recognized as an internal"
                     + "|executable file not found|spawn [^\\n]* ENOENT|\\bENOENT\\b.*spawn");
     private static final Pattern PERMISSION = Pattern.compile(
-            "(?is)permission denied|\\bEACCES\\b|operation not permitted|access denied|not authorized|\\b403\\b.*forbidden");
+            "(?is)permission denied|\\bEACCES\\b|operation not permitted|access denied|not authorized"
+                    + "|\\b403\\b.*forbidden");
     private static final Pattern DEPENDENCY = Pattern.compile(
             "(?is)could not resolve dependencies|failed to read artifact descriptor|non-resolvable"
                     + "|could not find artifact|could not transfer artifact|failed to collect dependencies"
@@ -27,11 +29,13 @@ public final class FailureTriage {
             "(?is)timed out|timeout(?:exception|expired|s)?\\b|\\bETIMEDOUT\\b|killed[^\\n]*timeout");
     private static final Pattern TEST_FAILURE = Pattern.compile(
             "(?is)failed tests|tests? failed|failures: [1-9]|errors: [1-9]|tests run: \\d+, failures: [1-9]"
-                    + "|assertion(?:error|failed|failure)|expected[:<].{0,80}(?:but was|to be)|there (?:were|was) \\d+ failures"
+                    + "|assertion(?:error|failed|failure)|expected[:<].{0,80}(?:but was|to be)"
+                    + "|there (?:were|was) \\d+ failures"
                     + "|\\b[1-9]\\d* failed\\b|\\bFAILED\\b[^\\n]*(?:test|spec)|pytest[^\\n]*failed");
     private static final Pattern COMPILE = Pattern.compile(
             "(?is)compilation (?:error|failed)|failed to compile|compile (?:error|failed)|cannot find symbol"
-                    + "|incompatible types|unexpected token|syntax error|build failure|\\berror\\b[^\\n]*\\.(?:java|kt|ts|tsx|go|rs|py):\\d+");
+                    + "|incompatible types|unexpected token|syntax error|build failure"
+                    + "|\\berror\\b[^\\n]*\\.(?:java|kt|ts|tsx|go|rs|py):\\d+");
 
     private FailureTriage() {
     }

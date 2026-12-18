@@ -78,7 +78,7 @@ class SessionStoreTest {
         assertEquals("tail", r.history().get(2).content);
         assertEquals(10, r.promptTokens());
         assertEquals(3, r.completionTokens());
-        assertEquals(1.5, r.cost());
+        assertEquals(0, new java.math.BigDecimal("1.5").compareTo(r.cost()));
         assertEquals(1200, r.activeMs());
         assertEquals(2, r.rounds());
         assertEquals("CNY", r.costCurrency());

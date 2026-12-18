@@ -16,12 +16,14 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+/** Bash 工具：在沙箱或宿主环境执行命令，限时、限输出并受权限链约束。 */
 @Component
 public class BashTool implements Tool {
 
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(BashTool.class);
 
-    private static final List<String> ENV_WHITELIST = List.of("PATH", "HOME", "LANG", "LC_ALL", "TZ", "JAVA_HOME", "TMPDIR");
+    private static final List<String> ENV_WHITELIST = List.of(
+            "PATH", "HOME", "LANG", "LC_ALL", "TZ", "JAVA_HOME", "TMPDIR");
     private static final int OUTPUT_CAP = 30_000;
 
     private final AppProps props;
@@ -159,7 +161,7 @@ public class BashTool implements Tool {
     }
 
     private Thread drain(InputStream in, StringBuilder sink) {
-        Thread t = new Thread(() -> {
+        Thread t = Thread.ofPlatform().daemon().name("bash-drain").unstarted(() -> {
             try (InputStream s = in) {
                 byte[] buf = new byte[8192];
                 int n;
@@ -172,7 +174,6 @@ public class BashTool implements Tool {
                 // 进程被销毁时流会关闭，已读部分仍作为排障证据返回
             }
         });
-        t.setDaemon(true);
         t.start();
         return t;
     }

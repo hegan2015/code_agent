@@ -23,10 +23,11 @@ import java.util.Set;
 public class ModelRouter {
 
     /** 名义单价折算到「一次调用」时假设的输入/输出 token 量，仅用于与实测均次成本同尺度比较。 */
-    private static final double ASSUMED_INPUT_TOKENS = 8000d;
-    private static final double ASSUMED_OUTPUT_TOKENS = 1000d;
+    private static final long ASSUMED_INPUT_TOKENS = 8_000L;
+    private static final long ASSUMED_OUTPUT_TOKENS = 1_000L;
     /** 默认假设的输入缓存命中率：未配置缓存价时退化回未命中价，与旧口径结果一致。 */
-    private static final double DEFAULT_CACHE_HIT_RATE = 0.9d;
+    private static final java.math.BigDecimal DEFAULT_CACHE_HIT_RATE = new java.math.BigDecimal("0.9");
+    private static final java.math.BigDecimal PROFILE_PRICE_BAND = new java.math.BigDecimal("1.15");
     /** 窗口余量：压缩、尾注入还会再加一段，不留余量就会在下一轮撑爆。 */
     private static final double WINDOW_MARGIN = 1.2d;
 
@@ -61,8 +62,9 @@ public class ModelRouter {
     }
 
     /** 候选：窗口达标、已配 Key、有单价。成本字段用于排序。 */
-    public record Candidate(String name, int contextWindow, double nominalPerCall, Double measuredPerCall) {
-        public double estPerCall() {
+    public record Candidate(String name, int contextWindow, java.math.BigDecimal nominalPerCall,
+                            java.math.BigDecimal measuredPerCall) {
+        public java.math.BigDecimal estPerCall() {
             return measuredPerCall != null ? measuredPerCall : nominalPerCall;
         }
     }
@@ -110,8 +112,8 @@ public class ModelRouter {
         return c.contextWindow() > 0 ? "，窗口 " + c.contextWindow() : "";
     }
 
-    private static String round(double v) {
-        return String.valueOf(Math.round(v * 10000d) / 10000d);
+    private static String round(java.math.BigDecimal v) {
+        return com.codeagent.util.Money.plain(com.codeagent.util.Money.round(v, 4));
     }
 
     /** 按当前占用 token 过滤候选并按成本升序（实测优先）；excluded 为本轮流式失败的模型。 */
@@ -134,17 +136,17 @@ public class ModelRouter {
             if (onlyHealthy && !health.healthy(name)) {
                 continue;
             }
-            if (!Boolean.TRUE.equals(m.get("key_configured")) || !(m.get("input_price") instanceof Number in)) {
+            java.math.BigDecimal inputPrice = com.codeagent.util.Money.of(m.get("input_price"));
+            if (!Boolean.TRUE.equals(m.get("key_configured")) || inputPrice == null) {
                 continue;
             }
             int window = m.get("context_window") instanceof Number n ? n.intValue() : 0;
             if (window > 0 && window < minWindow) {
                 continue;
             }
-            Object outp = m.get("output_price");
-            double inputPrice = in.doubleValue();
-            double outPrice = outp instanceof Number on ? on.doubleValue() : 0d;
-            double hitPrice = inputPrice;
+            java.math.BigDecimal outPrice = com.codeagent.util.Money.of(
+                    m.get("output_price"), java.math.BigDecimal.ZERO);
+            java.math.BigDecimal hitPrice = inputPrice;
             com.codeagent.context.PricingTable pt = pricing;
             if (pt != null) {
                 com.codeagent.context.PricingTable.Lookup lk = pt.lookup(name);
@@ -156,11 +158,12 @@ public class ModelRouter {
             }
             /* 名义成本按「输入×期望命中率 + 未命中输入 + 输出」估算；未配缓存价时
                hitPrice==inputPrice，退化回 (input+output 按 8k/1k token 折算) 的旧口径。 */
-            double blendedInput = DEFAULT_CACHE_HIT_RATE * hitPrice
-                    + (1 - DEFAULT_CACHE_HIT_RATE) * inputPrice;
-            double nominal = (ASSUMED_INPUT_TOKENS * blendedInput
-                    + ASSUMED_OUTPUT_TOKENS * outPrice) / 1_000_000d;
-            Double measured = cost.measuredCostPerCall(s, name);
+            java.math.BigDecimal missRate = java.math.BigDecimal.ONE.subtract(DEFAULT_CACHE_HIT_RATE);
+            java.math.BigDecimal blendedInput = hitPrice.multiply(DEFAULT_CACHE_HIT_RATE)
+                    .add(inputPrice.multiply(missRate));
+            java.math.BigDecimal nominal = com.codeagent.util.Money.tokenCost(
+                    blendedInput, blendedInput, outPrice, ASSUMED_INPUT_TOKENS, 0L, ASSUMED_OUTPUT_TOKENS);
+            java.math.BigDecimal measured = cost.measuredCostPerCall(s, name);
             if (measured == null) {
                 com.codeagent.llm.ModelLedger ml = cost.modelLedger();
                 if (ml != null) {
@@ -169,7 +172,7 @@ public class ModelRouter {
             }
             out.add(new Candidate(name, window, nominal, measured));
         }
-        out.sort(Comparator.comparingDouble(Candidate::estPerCall).thenComparing(Candidate::name));
+        out.sort(Comparator.comparing(Candidate::estPerCall).thenComparing(Candidate::name));
         return out;
     }
 
@@ -203,12 +206,13 @@ public class ModelRouter {
             return null;
         }
         Candidate cheapest = pool.get(0);
-        double band = cheapest.estPerCall() * 1.15d;
+        java.math.BigDecimal band = com.codeagent.util.Money.multiply(
+                cheapest.estPerCall(), PROFILE_PRICE_BAND);
         double cheapestRate = profile.rate("edit", cheapest.name());
         Candidate best = null;
         double bestRate = Math.max(0.6d, cheapestRate + 0.05d);
         for (Candidate c : pool) {
-            if (c.estPerCall() > band) {
+            if (c.estPerCall().compareTo(band) > 0) {
                 continue;
             }
             double r = profile.rate("edit", c.name());

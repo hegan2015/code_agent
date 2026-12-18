@@ -39,7 +39,8 @@ public final class ProjectRules {
         StringBuilder sig = new StringBuilder();
         for (Path f : files) {
             try {
-                sig.append(f).append(':').append(Files.size(f)).append(':').append(Files.getLastModifiedTime(f).toMillis()).append(';');
+                sig.append(f).append(':').append(Files.size(f)).append(':')
+                        .append(Files.getLastModifiedTime(f).toMillis()).append(';');
             } catch (Exception e) {
                 sig.append(f).append(":?;");
             }

@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 import java.util.List;
 import java.util.Map;
 
+/** TaskStop 工具：终止指定后台任务及其子进程树。 */
 @Component
 public class TaskStopTool implements Tool {
 

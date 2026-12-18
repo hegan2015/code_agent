@@ -112,7 +112,8 @@ public class CheckpointService {
                         files.add(row);
                         createdAt = Math.max(createdAt, rec.get("created_at") instanceof Number n ? n.longValue() : 0);
                     }
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    log.warn("checkpoint list dir fail session={} round={} msg={}", sessionId, round, e.getMessage());
                 }
                 Map<String, Object> m = new LinkedHashMap<>();
                 m.put("round", round);
@@ -120,7 +121,8 @@ public class CheckpointService {
                 m.put("files", files);
                 out.add(m);
             });
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log.warn("checkpoint list fail session={} msg={}", sessionId, e.getMessage());
         }
         out.sort(Comparator.comparingInt(m -> (int) m.get("round")));
         return out;
@@ -245,7 +247,8 @@ public class CheckpointService {
             log.info("checkpoint revert session={} from_round={} rounds={} restored={} skipped={}",
                     s.id, fromRound, rounds, restored.size(), skipped.size());
         } else {
-            log.warn("checkpoint revert partial session={} from_round={} rounds={} restored={} skipped={} errors={} first={}",
+            log.warn("checkpoint revert partial session={} from_round={} rounds={} restored={} skipped={} "
+                    + "errors={} first={}",
                     s.id, fromRound, rounds, restored.size(), skipped.size(), errors.size(), errors.get(0));
         }
         return out;

@@ -2,10 +2,13 @@ package com.codeagent.llm;
 
 import com.codeagent.config.AppProps;
 import com.codeagent.util.Json;
+import com.codeagent.util.Money;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -24,6 +27,7 @@ import java.util.Map;
 public class ModelLedger {
 
     private static final Logger log = LoggerFactory.getLogger(ModelLedger.class);
+    private static final int LEDGER_SCALE = 6;
 
     private final Path file;
     private final int windowDays;
@@ -46,7 +50,7 @@ public class ModelLedger {
     }
 
     /** 追加一条调用记录；costCny 为折算后的 CNY 金额。写盘失败只记 debug，不影响主流程。 */
-    public synchronized void record(String model, String kind, double costCny, int promptTokens,
+    public synchronized void record(String model, String kind, BigDecimal costCny, int promptTokens,
                                     int completionTokens, int cacheHitTokens, int cacheMissTokens) {
         if (!enabled || model == null || model.isBlank()) {
             return;
@@ -60,7 +64,7 @@ public class ModelLedger {
             entry.put("ts", Instant.now().toString());
             entry.put("model", model);
             entry.put("kind", kind);
-            entry.put("cost_cny", Math.round(costCny * 1_000_000d) / 1_000_000d);
+            entry.put("cost_cny", Money.round(costCny, LEDGER_SCALE));
             entry.put("prompt_tokens", promptTokens);
             entry.put("completion_tokens", completionTokens);
             entry.put("cache_hit_tokens", cacheHitTokens);
@@ -73,12 +77,12 @@ public class ModelLedger {
     }
 
     /** 最近 windowDays 天内该模型该类型调用的均次成本（最近 maxSamples 条）；无样本返回 null。 */
-    public Double avgCostPerCall(String model, String kind) {
+    public BigDecimal avgCostPerCall(String model, String kind) {
         if (!enabled || !Files.exists(file)) {
             return null;
         }
         long cutoff = Instant.now().minusSeconds(windowDays * 86400L).toEpochMilli();
-        Deque<Double> recent = new ArrayDeque<>();
+        Deque<BigDecimal> recent = new ArrayDeque<>();
         try {
             for (String line : Files.readAllLines(file)) {
                 if (line == null || line.isBlank()) {
@@ -89,7 +93,8 @@ public class ModelLedger {
                         || (kind != null && !kind.equals(m.get("kind")))) {
                     continue;
                 }
-                if (!(m.get("cost_cny") instanceof Number c)) {
+                BigDecimal c = Money.of(m.get("cost_cny"));
+                if (c == null) {
                     continue;
                 }
                 long ts = Instant.now().toEpochMilli();
@@ -103,7 +108,7 @@ public class ModelLedger {
                 if (ts < cutoff) {
                     continue;
                 }
-                recent.addLast(c.doubleValue());
+                recent.addLast(c);
                 if (recent.size() > maxSamples) {
                     recent.removeFirst();
                 }
@@ -115,11 +120,11 @@ public class ModelLedger {
         if (recent.isEmpty()) {
             return null;
         }
-        double sum = 0;
-        for (double v : recent) {
-            sum += v;
+        BigDecimal sum = BigDecimal.ZERO;
+        for (BigDecimal v : recent) {
+            sum = sum.add(v);
         }
-        return Math.round(sum / recent.size() * 1_000_000d) / 1_000_000d;
+        return sum.divide(BigDecimal.valueOf(recent.size()), LEDGER_SCALE, RoundingMode.HALF_UP);
     }
 
     /** 清空历史台账（诊断/重置用）。 */

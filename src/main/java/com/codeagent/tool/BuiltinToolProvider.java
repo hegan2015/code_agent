@@ -4,6 +4,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.List;
 
+/** 内置工具提供者：以最低优先级合并各内置 Tool 实现。 */
 @Component
 public class BuiltinToolProvider implements ToolProvider {
 

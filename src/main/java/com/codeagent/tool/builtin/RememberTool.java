@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 import java.util.List;
 import java.util.Map;
 
+/** Remember 工具：把会话中确认的用户偏好、规则或事实写入长期记忆。 */
 @Component
 public class RememberTool implements Tool {
 

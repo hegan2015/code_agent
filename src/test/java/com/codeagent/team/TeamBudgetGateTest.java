@@ -59,7 +59,8 @@ class TeamBudgetGateTest {
 
         TeamLoader.Loaded l = loader.load(s, "demo", new ToolContext(s, ws, List.of()));
         assertNull(l.error());
-        assertEquals(5.0, l.team().limits().totalCostBudget(), "金额预算缺省必须是正值闸，不能是 -1 无闸");
+        assertEquals(0, new java.math.BigDecimal("5.0").compareTo(l.team().limits().totalCostBudget()),
+                "金额预算缺省必须是正值闸，不能是 -1 无闸");
 
         Files.writeString(ws.resolve(".codeagent/teams/demo.json"), """
                 {"name":"demo","lead":"lead","limits":{"total_cost_budget":9},
@@ -67,7 +68,8 @@ class TeamBudgetGateTest {
                 """);
         TeamLoader.Loaded explicit = loader.load(s, "demo", new ToolContext(s, ws, List.of()));
         assertNull(explicit.error());
-        assertEquals(9.0, explicit.team().limits().totalCostBudget(), "显式配置优先于默认值");
+        assertEquals(0, new java.math.BigDecimal("9.0").compareTo(explicit.team().limits().totalCostBudget()),
+                "显式配置优先于默认值");
     }
 
     @Test
@@ -91,7 +93,7 @@ class TeamBudgetGateTest {
         when(sessions.all()).thenReturn(List.of(parent));
         TeamLoader.Team def = new TeamLoader.Team("demo", "lead",
                 List.of(new TeamLoader.Member("lead", "统筹", List.of("ReadFile"), List.of(), "default")),
-                new TeamLoader.Limits(5, 50, 100L, -1, -1), List.of());
+                new TeamLoader.Limits(5, 50, 100L, new java.math.BigDecimal("-1"), -1), List.of());
         when(loader.load(eq(parent), eq("demo"), any())).thenReturn(new TeamLoader.Loaded(def, null));
 
         TeamRunner.Started st = runner.start(parent, "demo", "目标");
@@ -132,7 +134,7 @@ class TeamBudgetGateTest {
         when(sessions.all()).thenReturn(List.of(parent));
         TeamLoader.Team def = new TeamLoader.Team("demo", "lead",
                 List.of(new TeamLoader.Member("lead", "统筹", List.of("ReadFile"), List.of(), "default")),
-                new TeamLoader.Limits(5, 50, 100L, -1, -1), List.of());
+                new TeamLoader.Limits(5, 50, 100L, new java.math.BigDecimal("-1"), -1), List.of());
         when(loader.load(eq(parent), eq("demo"), any())).thenReturn(new TeamLoader.Loaded(def, null));
 
         TeamRunner.Started st = runner.start(parent, "demo", "目标");

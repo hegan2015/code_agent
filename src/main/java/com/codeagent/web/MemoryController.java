@@ -104,7 +104,8 @@ public class MemoryController {
     @DeleteMapping("/memory/{scope}/{name:.+}")
     public Map<String, Object> delete(@PathVariable String scope, @PathVariable String name,
                                       @RequestParam(value = "session_id", required = false) String sessionId,
-                                      @RequestParam(value = "workspace", required = false) String workspace) throws Exception {
+                                      @RequestParam(value = "workspace", required = false) String workspace)
+            throws Exception {
         Path ws = workspaceOf(sessionId, workspace);
         if (!memory.delete(ws, scope, name)) {
             throw new IllegalArgumentException("记忆不存在：" + scope + "/" + name);

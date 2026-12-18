@@ -6,10 +6,12 @@ import com.codeagent.config.AppProps;
 import com.codeagent.error.ErrorCode;
 import com.codeagent.llm.ChatMessage;
 import com.codeagent.util.Json;
+import com.codeagent.util.Money;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,7 +24,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -50,11 +51,7 @@ public class SessionStore {
     /** 常驻 writer：避免每事件 open/write/close 四次 syscall；200ms 或 256KB 触发 flush。 */
     private static final int FLUSH_BYTES = 256 * 1024;
     private final Map<String, SessionWriter> writers = new ConcurrentHashMap<>();
-    private final ScheduledExecutorService flushTicker = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "session-flush");
-        t.setDaemon(true);
-        return t;
-    });
+    private final ScheduledExecutorService flushTicker = com.codeagent.util.Threads.scheduled("session-flush", 1);
 
     private static final class SessionWriter {
         final Path path;
@@ -626,7 +623,7 @@ public class SessionStore {
     }
 
     public record Restored(List<ChatMessage> history, long promptTokens, long completionTokens,
-                           long cacheHit, long cacheMiss, double cost, long activeMs, int rounds,
+                           long cacheHit, long cacheMiss, BigDecimal cost, long activeMs, int rounds,
                            List<String> loadedSkills, String mode, String model, String workspace,
                            String worktreePath, String worktreeBranch, String worktreeRepo, String worktreeBase,
                            List<String> warnings, boolean incomplete, String costCurrency) {
@@ -703,7 +700,7 @@ public class SessionStore {
         long completion = 0;
         long hit = 0;
         long miss = 0;
-        double cost = 0;
+        BigDecimal cost = BigDecimal.ZERO;
         long active = 0;
         int rounds = 0;
         String mode = null;
@@ -749,8 +746,9 @@ public class SessionStore {
                     completion += longVal(r.get("completion_tokens"));
                     hit += longVal(r.get("cache_hit_tokens"));
                     miss += longVal(r.get("cache_miss_tokens"));
-                    if (r.get("cost_total") instanceof Number n) {
-                        cost = n.doubleValue();
+                    BigDecimal parsedCost = Money.of(r.get("cost_total"));
+                    if (parsedCost != null) {
+                        cost = parsedCost;
                     }
                     if (r.get("currency") instanceof String c && !c.isBlank()) {
                         costCurrencies.add(c);
@@ -998,8 +996,9 @@ public class SessionStore {
                     Map<String, Object> rec = Json.readMap(
                             new String(window, start, end - start, StandardCharsets.UTF_8));
                     if ("result".equals(rec.get("event"))) {
-                        if (rec.get("cost_total") instanceof Number n) {
-                            out.put("cost", n.doubleValue());
+                        BigDecimal cost = Money.of(rec.get("cost_total"));
+                        if (cost != null) {
+                            out.put("cost", cost);
                         }
                         if (rec.get("currency") instanceof String cur && !cur.isBlank()) {
                             out.put("cost_currency", cur);

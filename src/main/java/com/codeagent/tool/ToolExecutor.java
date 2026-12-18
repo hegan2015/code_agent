@@ -21,7 +21,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -39,7 +38,7 @@ public class ToolExecutor {
     private final ApprovalHost approvalHost;
     private final HookBus hooks;
     private final CheckpointService checkpoints;
-    private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
+    private final ExecutorService pool = com.codeagent.util.Threads.virtual("tool-exec");
     private volatile com.codeagent.observability.MetricsRegistry metrics;
 
     /** 可选：进程内指标注册表；单测直接 new 时可为 null。 */

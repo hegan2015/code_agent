@@ -196,18 +196,17 @@ class VectorIndexTest {
         VectorIndex index = index(home);
         index.refresh(ws);
         Files.writeString(ws.resolve("b.txt"), "betaFreshMarker document\n");
-        List<VectorIndex.Hit> hits = List.of();
-        long deadline = System.currentTimeMillis() + 8000;
-        while (System.currentTimeMillis() < deadline) {
-            index.refresh(ws);
-            hits = index.search(ws, "betaFreshMarker", 5);
-            if (hits.stream().anyMatch(h -> h.path().equals("b.txt"))) {
-                break;
-            }
-            Thread.sleep(100);
-        }
-        assertTrue(hits.stream().anyMatch(h -> h.path().equals("b.txt")),
-                "工作区新增文件后应绕过 TTL 立即刷新：" + hits);
+        java.util.concurrent.atomic.AtomicReference<List<VectorIndex.Hit>> hits =
+                new java.util.concurrent.atomic.AtomicReference<>(List.of());
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(8))
+                .pollInterval(java.time.Duration.ofMillis(100))
+                .until(() -> {
+                    index.refresh(ws);
+                    hits.set(index.search(ws, "betaFreshMarker", 5));
+                    return hits.get().stream().anyMatch(h -> h.path().equals("b.txt"));
+                });
+        assertTrue(hits.get().stream().anyMatch(h -> h.path().equals("b.txt")),
+                "工作区新增文件后应绕过 TTL 立即刷新：" + hits.get());
     }
 
     private static void assertSymChunk(VectorIndex index, Path ws, String marker, String header) {

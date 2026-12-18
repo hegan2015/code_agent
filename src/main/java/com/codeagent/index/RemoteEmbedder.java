@@ -27,6 +27,9 @@ public final class RemoteEmbedder implements Embedder {
     private static final int DEFAULT_BATCH_SIZE = 10;
     /** 批间并发上限：保持向量顺序与 L2 归一不变，只缩短批间串行等待。 */
     private static final int BATCH_CONCURRENCY = 3;
+    private static final int BATCH_QUEUE_CAPACITY = 64;
+    private static final java.util.concurrent.ExecutorService BATCH_POOL =
+            com.codeagent.util.Threads.fixed("embed-batch", BATCH_CONCURRENCY, BATCH_QUEUE_CAPACITY);
 
     private final String model;
     private final String baseUrl;
@@ -132,33 +135,27 @@ public final class RemoteEmbedder implements Embedder {
         if (batches.size() == 1) {
             return callAdaptive(batches.get(0), 0);
         }
-        // 批间并发（≤3）：future 按提交顺序收集，向量顺序与输入一一对应不变
-        java.util.concurrent.ExecutorService pool =
-                java.util.concurrent.Executors.newFixedThreadPool(Math.min(BATCH_CONCURRENCY, batches.size()));
-        try {
-            List<java.util.concurrent.Future<List<float[]>>> futures = new ArrayList<>(batches.size());
-            for (List<String> b : batches) {
-                futures.add(pool.submit(() -> callAdaptive(b, 0)));
-            }
-            List<float[]> out = new ArrayList<>(texts.size());
-            for (java.util.concurrent.Future<List<float[]>> f : futures) {
-                try {
-                    out.addAll(f.get());
-                } catch (java.util.concurrent.ExecutionException e) {
-                    Throwable c = e.getCause();
-                    if (c instanceof RuntimeException re) {
-                        throw re;
-                    }
-                    throw new IllegalStateException("embedding 批量失败：" + c.getMessage(), c);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException("embedding 批量被中断");
-                }
-            }
-            return out;
-        } finally {
-            pool.shutdownNow();
+        // 批间并发（≤3）：future 按提交顺序收集，向量顺序与输入一一对应不变；共享有界线程池避免每次请求重建
+        List<java.util.concurrent.Future<List<float[]>>> futures = new ArrayList<>(batches.size());
+        for (List<String> b : batches) {
+            futures.add(BATCH_POOL.submit(() -> callAdaptive(b, 0)));
         }
+        List<float[]> out = new ArrayList<>(texts.size());
+        for (java.util.concurrent.Future<List<float[]>> f : futures) {
+            try {
+                out.addAll(f.get());
+            } catch (java.util.concurrent.ExecutionException e) {
+                Throwable c = e.getCause();
+                if (c instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new IllegalStateException("embedding 批量失败：" + c.getMessage(), c);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("embedding 批量被中断");
+            }
+        }
+        return out;
     }
 
     /**

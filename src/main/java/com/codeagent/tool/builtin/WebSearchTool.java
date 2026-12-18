@@ -32,7 +32,8 @@ public class WebSearchTool implements Tool {
     private static final Pattern DDG_SNIPPET = Pattern.compile(
             "<a[^>]*class=\"result__snippet\"[^>]*>(.*?)</a>", Pattern.DOTALL);
     private static final Pattern BING_BLOCK = Pattern.compile(
-            "<li class=\"b_algo\".*?<h2[^>]*><a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a></h2>(.*?)(?=<li class=\"b_algo\"|</ol>)",
+            "<li class=\"b_algo\".*?<h2[^>]*><a[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a></h2>"
+                    + "(.*?)(?=<li class=\"b_algo\"|</ol>)",
             Pattern.DOTALL);
     private static final Pattern BING_SNIPPET = Pattern.compile("<p[^>]*>(.*?)</p>", Pattern.DOTALL);
 

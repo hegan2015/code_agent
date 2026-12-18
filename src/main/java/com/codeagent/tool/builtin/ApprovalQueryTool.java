@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 import java.util.List;
 import java.util.Map;
 
+/** ApprovalQuery 工具：查询本会话挂起或已处理的审批请求状态。 */
 @Component
 public class ApprovalQueryTool implements Tool {
 

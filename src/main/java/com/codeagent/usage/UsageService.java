@@ -3,10 +3,13 @@ package com.codeagent.usage;
 import com.codeagent.config.AppProps;
 import com.codeagent.context.PricingTable;
 import com.codeagent.util.Json;
+import com.codeagent.util.Money;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -61,23 +64,23 @@ public class UsageService {
         Map<String, long[]> toolCalls = new LinkedHashMap<>();
         Map<String, long[]> toolChars = new LinkedHashMap<>();
         Map<String, Integer> reads = new LinkedHashMap<>();
-        Map<String, Double> costByCurrency = new LinkedHashMap<>();
+        Map<String, BigDecimal> costByCurrency = new LinkedHashMap<>();
         long[] totals = new long[8];
-        double totalCny = 0;
-        double unconverted = 0;
-        double fx = pricing == null ? 0 : pricing.fxUsdCny();
+        BigDecimal totalCny = BigDecimal.ZERO;
+        BigDecimal unconverted = BigDecimal.ZERO;
+        BigDecimal fx = pricing == null ? BigDecimal.ZERO : pricing.fxUsdCny();
         boolean anyConverted = false;
 
         /* P2-11 扩口径聚合：只消费新轨迹事件（model_usage / result.intent / turn_rounds /
            subagent_done.summary.cost）；旧轨迹没有这些事件时保持空列表或零值结构，不影响既有 totals/sessions。 */
         Map<String, long[]> modelAgg = new LinkedHashMap<>(); // model -> [calls, prompt, completion, hit, miss]
-        Map<String, Double> modelCost = new LinkedHashMap<>(); // model -> 估算 CNY（缺价或无法折算的调用不计）
+        Map<String, BigDecimal> modelCost = new LinkedHashMap<>(); // model -> 估算 CNY（缺价或无法折算的调用不计）
         Map<String, long[]> intentAgg = new LinkedHashMap<>(); // intent -> [turns, rounds, prompt, completion, hit]
         long[][] buckets = new long[4][4]; // [turns, prompt, completion, miss]
         long[] compaction = new long[3]; // [calls, prompt, completion]
-        double compactionCost = 0;
+        BigDecimal compactionCost = BigDecimal.ZERO;
         long subagentTasks = 0;
-        double subagentCost = 0;
+        BigDecimal subagentCost = BigDecimal.ZERO;
         Map<String, long[]> missGroups = new LinkedHashMap<>(); // 归因分组 -> [calls, miss]
         for (String k : List.of("normal", "after_evict", "after_summary", "after_switch")) {
             missGroups.put(k, new long[2]);
@@ -137,17 +140,18 @@ public class UsageService {
                     }
                     case "subagent_done" -> {
                         /* 旧轨迹的 summary 可能没有 cost/currency，缺字段或无法折算的跳过，不猜币种 */
-                        if (r.get("summary") instanceof Map<?, ?> summary
-                                && summary.get("cost") instanceof Number c) {
-                            String cur = summary.get("currency") instanceof String cs && !cs.isBlank() ? cs : null;
-                            if (cur == null && pricing != null) {
-                                cur = pricing.legacyCurrency();
-                            }
-                            double v = c.doubleValue();
-                            if ("CNY".equalsIgnoreCase(cur)) {
-                                subagentCost += v;
-                            } else if ("USD".equalsIgnoreCase(cur) && fx > 0) {
-                                subagentCost += v * fx;
+                        if (r.get("summary") instanceof Map<?, ?> summary) {
+                            BigDecimal v = Money.of(summary.get("cost"));
+                            if (v != null) {
+                                String cur = summary.get("currency") instanceof String cs && !cs.isBlank() ? cs : null;
+                                if (cur == null && pricing != null) {
+                                    cur = pricing.legacyCurrency();
+                                }
+                                if ("CNY".equalsIgnoreCase(cur)) {
+                                    subagentCost = subagentCost.add(v);
+                                } else if ("USD".equalsIgnoreCase(cur) && Money.positive(fx)) {
+                                    subagentCost = subagentCost.add(Money.multiply(v, fx));
+                                }
                             }
                         }
                     }
@@ -164,7 +168,7 @@ public class UsageService {
                         ma[2] += completionInc;
                         ma[3] += hitInc;
                         ma[4] += missInc;
-                        Double cny = null;
+                        BigDecimal cny = null;
                         if (pricing != null) {
                             PricingTable.Lookup lk;
                             if (lookups.containsKey(model)) {
@@ -176,14 +180,14 @@ public class UsageService {
                             cny = estimateCny(lk, promptInc, completionInc, hitInc, missInc, fx);
                         }
                         if (cny != null) {
-                            modelCost.merge(model, cny, Double::sum);
+                            modelCost.merge(model, cny, BigDecimal::add);
                         }
                         if ("compaction".equals(kind)) {
                             compaction[0]++;
                             compaction[1] += promptInc;
                             compaction[2] += completionInc;
                             if (cny != null) {
-                                compactionCost += cny;
+                                compactionCost = compactionCost.add(cny);
                             }
                         } else if ("turn".equals(kind)) {
                             /* 多个标记同时为 true 时按 after_summary > after_evict > after_switch > normal 归因 */
@@ -217,8 +221,9 @@ public class UsageService {
                         s.completion += completionInc;
                         s.hit += hitInc;
                         s.miss += missInc;
-                        if (r.get("cost_total") instanceof Number cost) {
-                            s.cost = Math.max(s.cost, cost.doubleValue());
+                        BigDecimal cost = Money.of(r.get("cost_total"));
+                        if (cost != null && cost.compareTo(s.cost) > 0) {
+                            s.cost = cost;
                         }
                         if (r.get("currency") instanceof String cur && !cur.isBlank()) {
                             s.currency = cur;
@@ -257,11 +262,11 @@ public class UsageService {
             String cur = s.currency != null ? s.currency
                     : (pricing == null ? null : pricing.legacyCurrency());
             s.currency = cur;
-            costByCurrency.merge(cur == null ? "UNKNOWN" : cur, s.cost, Double::sum);
+            costByCurrency.merge(cur == null ? "UNKNOWN" : cur, s.cost, BigDecimal::add);
             /* 与 /cost 展示口径一致：USD 按 fx_usd_cny 折算后相加；
                MIXED 缺少分币种明细时不硬凑，单列「未折算」而不是混进总额。 */
-            if ("USD".equals(cur) && fx > 0) {
-                s.displayCost = s.cost * fx;
+            if ("USD".equals(cur) && Money.positive(fx)) {
+                s.displayCost = Money.multiply(s.cost, fx);
                 anyConverted = true;
             } else if ("CNY".equals(cur)) {
                 s.displayCost = s.cost;
@@ -269,20 +274,21 @@ public class UsageService {
                 s.displayCost = null;
             }
             if (s.displayCost == null) {
-                unconverted += s.cost;
+                unconverted = unconverted.add(s.cost);
             } else {
-                totalCny += s.displayCost;
+                totalCny = totalCny.add(s.displayCost);
             }
             // row() 是快照：必须在币种与折算金额算完之后再取，否则 display_cost 永远不进结果
             sessions.add(s.row());
         }
-        sessions.sort(Comparator.comparingDouble((Map<String, Object> m) ->
-                m.get("display_cost") instanceof Number n ? n.doubleValue()
-                        : ((Number) m.get("cost")).doubleValue()).reversed());
+        sessions.sort(Comparator.comparing((Map<String, Object> m) -> {
+            BigDecimal d = Money.of(m.get("display_cost"));
+            return d != null ? d : Money.of(m.get("cost"), BigDecimal.ZERO);
+        }).reversed());
 
         long prompt = totals[3];
         long hit = totals[7];
-        double totalCostCny = Math.round(totalCny * 1_000_000d) / 1_000_000d;
+        BigDecimal totalCostCny = Money.round(totalCny, 6);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("generated_at", Instant.now().toString());
         out.put("days", days);
@@ -298,9 +304,9 @@ public class UsageService {
         t.put("cost", totalCostCny);
         t.put("cost_currency", "CNY");
         Map<String, Object> byCur = new LinkedHashMap<>();
-        costByCurrency.forEach((k, v) -> byCur.put(k, Math.round(v * 1_000_000d) / 1_000_000d));
+        costByCurrency.forEach((k, v) -> byCur.put(k, Money.round(v, 6)));
         t.put("cost_by_currency", byCur);
-        t.put("cost_unconverted", Math.round(unconverted * 1_000_000d) / 1_000_000d);
+        t.put("cost_unconverted", Money.round(unconverted, 6));
         if (anyConverted) {
             t.put("fx_usd_cny", fx);
         }
@@ -346,7 +352,7 @@ public class UsageService {
     }
 
     /** 按 model_usage 的 model 字段聚合，调用次数降序；cost 按单价表估算并折算 CNY，缺价或无法折算记 0。 */
-    private static List<Map<String, Object>> byModel(Map<String, long[]> agg, Map<String, Double> cost) {
+    private static List<Map<String, Object>> byModel(Map<String, long[]> agg, Map<String, BigDecimal> cost) {
         return agg.entrySet().stream()
                 .sorted((a, b) -> {
                     int c = Long.compare(b.getValue()[0], a.getValue()[0]);
@@ -362,7 +368,7 @@ public class UsageService {
                     m.put("cache_hit_tokens", v[3]);
                     m.put("cache_miss_tokens", v[4]);
                     m.put("cache_hit_rate", v[1] == 0 ? null : round4((double) v[3] / v[1]));
-                    m.put("cost", round6(cost.getOrDefault(e.getKey(), 0d)));
+                    m.put("cost", Money.round(cost.getOrDefault(e.getKey(), BigDecimal.ZERO), 6));
                     return m;
                 })
                 .toList();
@@ -404,21 +410,23 @@ public class UsageService {
         return out;
     }
 
-    private static Map<String, Object> compactionView(long[] compaction, double cost, double totalCostCny) {
+    private static Map<String, Object> compactionView(long[] compaction, BigDecimal cost, BigDecimal totalCostCny) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("calls", compaction[0]);
         m.put("prompt_tokens", compaction[1]);
         m.put("completion_tokens", compaction[2]);
-        m.put("cost", round6(cost));
-        m.put("share_of_total_cost", totalCostCny <= 0 ? null : round6(cost / totalCostCny));
+        m.put("cost", Money.round(cost, 6));
+        m.put("share_of_total_cost", totalCostCny.signum() <= 0 ? null
+                : Money.round(cost.divide(totalCostCny, 8, RoundingMode.HALF_UP), 6));
         return m;
     }
 
-    private static Map<String, Object> subagentView(long tasks, double cost, double totalCostCny) {
+    private static Map<String, Object> subagentView(long tasks, BigDecimal cost, BigDecimal totalCostCny) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("tasks", tasks);
-        m.put("cost", round6(cost));
-        m.put("share_of_total_cost", totalCostCny <= 0 ? null : round6(cost / totalCostCny));
+        m.put("cost", Money.round(cost, 6));
+        m.put("share_of_total_cost", totalCostCny.signum() <= 0 ? null
+                : Money.round(cost.divide(totalCostCny, 8, RoundingMode.HALF_UP), 6));
         return m;
     }
 
@@ -439,17 +447,17 @@ public class UsageService {
     }
 
     /** 按单价表估算一次调用的 CNY 金额；缺价、非 CNY/USD 或 USD 缺汇率时返回 null（跳过不猜）。 */
-    private static Double estimateCny(PricingTable.Lookup l, long prompt, long completion, long hit,
-                                      long miss, double fx) {
+    private static BigDecimal estimateCny(PricingTable.Lookup l, long prompt, long completion, long hit,
+                                          long miss, BigDecimal fx) {
         if (l == null || l.price() == null) {
             return null;
         }
         String cur = l.currency();
         PricingTable.Price p = l.price();
         long m = miss > 0 ? miss : Math.max(0L, prompt - hit);
-        double amount = (m * p.input() + hit * p.inputCacheHit() + completion * p.output()) / 1_000_000d;
+        BigDecimal amount = Money.tokenCost(p.input(), p.inputCacheHit(), p.output(), hit, m, completion);
         if ("USD".equalsIgnoreCase(cur)) {
-            return fx > 0 ? amount * fx : null;
+            return Money.positive(fx) ? Money.multiply(amount, fx) : null;
         }
         if ("CNY".equalsIgnoreCase(cur)) {
             return amount;
@@ -463,10 +471,6 @@ public class UsageService {
 
     private static double round4(double v) {
         return Math.round(v * 10_000d) / 10_000d;
-    }
-
-    private static double round6(double v) {
-        return Math.round(v * 1_000_000d) / 1_000_000d;
     }
 
     private static List<Map<String, Object>> top(Map<String, long[]> counts, int limit) {
@@ -530,9 +534,9 @@ public class UsageService {
         long toolCalls;
         long toolChars;
         long subagents;
-        double cost;
+        BigDecimal cost = BigDecimal.ZERO;
         String currency;
-        Double displayCost;
+        BigDecimal displayCost;
 
         Session(String id) {
             this.id = id;
@@ -547,9 +551,9 @@ public class UsageService {
             m.put("prompt_tokens", prompt);
             m.put("completion_tokens", completion);
             m.put("cache_hit_rate", prompt == 0 ? null : Math.round((double) hit * 1000 / prompt) / 1000.0);
-            m.put("cost", Math.round(cost * 1_000_000d) / 1_000_000d);
+            m.put("cost", Money.round(cost, 6));
             m.put("currency", currency);
-            m.put("display_cost", displayCost == null ? null : Math.round(displayCost * 1_000_000d) / 1_000_000d);
+            m.put("display_cost", displayCost == null ? null : Money.round(displayCost, 6));
             m.put("compressions", compressions);
             m.put("tool_calls", toolCalls);
             m.put("tool_result_chars", toolChars);

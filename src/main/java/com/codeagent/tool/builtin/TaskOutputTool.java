@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
 
+/** TaskOutput 工具：读取后台任务的增量输出与运行状态。 */
 @Component
 public class TaskOutputTool implements Tool {
 
